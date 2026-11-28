@@ -713,7 +713,14 @@ async fn ask_inner<C: Courier>(
                 return Ok(None);
             };
             find.bytes.push((txid.clone(), bytes));
-            if let Some(height) = claimed {
+            // A spender of exactly 64 bytes is never latched mined by a
+            // proof (the size of a merkle inner node, CVE-2017-12842; bsv-rs
+            // 0.8.15, GHSA-jjhc-7hvh-c3hm): its bytes are kept, no
+            // `proofmined:` latch is written.
+            let ambiguous = raw
+                .as_deref()
+                .is_some_and(|r| overlay_engine::beef_limits::is_ambiguous_merkle_leaf(r.len()));
+            if let Some(height) = claimed.filter(|_| !ambiguous) {
                 if let Some(root) = db.canonical_root(height).await {
                     if let Some((200, body)) = gate.get(crate::routes::belt_proof_url(&txid)).await
                     {

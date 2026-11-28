@@ -134,6 +134,25 @@ pub fn parse_arcade_word(status: u16, body: &str, now_ms: i64) -> ArcadeWord {
     }
 }
 
+/// PURE: Arcade's word for a txid the index HOLDS, under the 64-byte rule
+/// (`overlay_engine::beef_limits::is_ambiguous_merkle_leaf`, CVE-2017-12842):
+/// a transaction whose held raw is exactly 64 bytes is never served
+/// `confirmed` on the word of a merkle path, so Arcade's MINED word for it is
+/// read as what it says without the path, Arcade holds it: presence
+/// ([`ArcadeWord::SeenFresh`], `confirmed: false`), the hint tier. Every
+/// other word, and every other length, passes as it is.
+pub fn held_arcade_word(word: ArcadeWord, held_raw_hex: Option<&str>) -> ArcadeWord {
+    match word {
+        ArcadeWord::Mined { .. }
+            if held_raw_hex
+                .is_some_and(overlay_engine::beef_limits::hex_is_ambiguous_merkle_leaf) =>
+        {
+            ArcadeWord::SeenFresh
+        }
+        other => other,
+    }
+}
+
 /// Bind the hint to the asked subject before using its word.
 pub fn parse_arcade_subject_word(status: u16, body: &[u8], txid: &str, now_ms: i64) -> ArcadeWord {
     let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) else {
@@ -1105,6 +1124,52 @@ pub fn spent_any_body_sourced(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+
+    /// COINBASE-100-C-FOLD: the `/tx-any` Arcade leg for a txid the index HOLDS. A held raw of exactly 64
+    /// bytes is never served `confirmed` on Arcade's MINED path: the word read is presence (`SeenFresh`), so the
+    /// answer is present, unconfirmed (the hint tier), through the same `decide_tx_any` the route runs. A held raw
+    /// of 63 or 65 bytes, and no held raw, pass the MINED word as before; a word that is not MINED passes as it is.
+    #[test]
+    fn cb100cf_a_held_64_byte_raw_is_never_confirmed_on_arcades_path() {
+        let mined = ArcadeWord::Mined {
+            bump_hex: "ab".repeat(40),
+            height: 900_000,
+        };
+        for bytes in [63usize, 64, 65] {
+            let raw = "11".repeat(bytes);
+            let word = held_arcade_word(mined.clone(), Some(&raw));
+            if bytes == 64 {
+                assert_eq!(word, ArcadeWord::SeenFresh, "{bytes} bytes");
+                let answer = decide_tx_any(
+                    Some(raw.clone()),
+                    None,
+                    Some(&TxObservation::Present {
+                        confirmed: false,
+                        raw_hex: None,
+                    }),
+                    AbsenceCorroboration::Unknown,
+                );
+                assert_eq!(
+                    answer.confirmed,
+                    Some(false),
+                    "{bytes} bytes: never confirmed"
+                );
+            } else {
+                assert_eq!(word, mined, "{bytes} bytes: the MINED word as before");
+            }
+        }
+        assert_eq!(held_arcade_word(mined.clone(), None), mined);
+        let raw = "11".repeat(64);
+        for word in [ArcadeWord::SeenFresh, ArcadeWord::Unknown] {
+            assert_eq!(held_arcade_word(word.clone(), Some(&raw)), word);
+        }
+        // The route reads the word through it, with the held raw.
+        let routes = include_str!("routes.rs");
+        let look = &routes[routes.find("async fn arcade_confirmation_look(").unwrap()..];
+        let look = &look[..look.find("\n}\n").unwrap()];
+        assert!(look.contains("crate::txany::held_arcade_word(word, held_raw_hex)"));
+        assert!(routes.contains("arcade_confirmation_look(key, index_raw.as_deref(), caller, env)"));
+    }
     /// LOCK-0814: the rule the three TSC converters read, at its edges: a tree of n levels spans 2^n leaves, so
     /// 2^n - 1 is inside and 2^n is not; 64 levels or more leave every u64 inside (no shift overflow).
     #[test]

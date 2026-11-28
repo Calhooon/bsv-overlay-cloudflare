@@ -727,12 +727,18 @@ pub struct ReorgTrigger {
     pub limit: u64,
     /// Where an earlier answer stopped (its `nextCursor`).
     pub after: Option<overlay_discovery::pot::reorg::RowKey>,
+    /// Where an earlier answer's `transactions` leg stopped (its
+    /// `transactions.nextCursor`).
+    pub transactions_after: Option<overlay_discovery::pot::reorg::RowKey>,
 }
 
-/// PURE: `{"fromHeight": n, "toHeight"?: m, "limit"?: k, "cursor"?: {"height": h, "rowid": r}}`.
+/// PURE: `{"fromHeight": n, "toHeight"?: m, "limit"?: k, "cursor"?: {"height": h, "rowid": r},
+/// "transactionsCursor"?: {"height": h, "rowid": r}}`.
 /// `toHeight` defaults to `fromHeight` and may not be below it; `limit` is
-/// clamped to [`REORG_DEMOTE_LIMIT`]; `cursor` is the `nextCursor` a previous
-/// answer handed back. `None` for anything else.
+/// clamped to [`REORG_DEMOTE_LIMIT`] (each leg reads at most that many rows
+/// a call); `cursor` is the `nextCursor` a previous answer handed back and
+/// `transactionsCursor` its `transactions.nextCursor`. `None` for anything
+/// else.
 pub fn parse_reorg_trigger(raw: &[u8]) -> Option<ReorgTrigger> {
     let v: serde_json::Value = serde_json::from_slice(raw).ok()?;
     let from_height = v.get("fromHeight")?.as_u64().filter(|h| *h > 0)?;
@@ -745,18 +751,21 @@ pub fn parse_reorg_trigger(raw: &[u8]) -> Option<ReorgTrigger> {
         .and_then(serde_json::Value::as_u64)
         .filter(|l| *l > 0)
         .map_or(REORG_DEMOTE_LIMIT, |l| l.min(REORG_DEMOTE_LIMIT));
-    let after = match v.get("cursor") {
-        None | Some(serde_json::Value::Null) => None,
-        Some(c) => Some(overlay_discovery::pot::reorg::RowKey {
+    let key = |name: &str| match v.get(name) {
+        None | Some(serde_json::Value::Null) => Some(None),
+        Some(c) => Some(Some(overlay_discovery::pot::reorg::RowKey {
             height: c.get("height")?.as_u64()?,
             rowid: c.get("rowid")?.as_i64()?,
-        }),
+        })),
     };
+    let after = key("cursor")?;
+    let transactions_after = key("transactionsCursor")?;
     Some(ReorgTrigger {
         from_height,
         to_height,
         limit,
         after,
+        transactions_after,
     })
 }
 
@@ -770,6 +779,21 @@ pub fn parse_reorg_trigger(raw: &[u8]) -> Option<ReorgTrigger> {
 /// untouched and counted. Bounded per call; `drained` says the window is
 /// exhausted, else pass `nextCursor` back as `cursor`. No header source:
 /// 503, nothing demoted.
+///
+/// THE `transactions` ROWS OF THE WINDOW (lane COINBASE-100): the same call
+/// also re-verifies each PROVEN `transactions` row anchored in the window by
+/// its OWN stored bump ([`crate::reorg_sweep::handle_reorg_transactions`],
+/// the routine sweep's leg, which reaches only its last heights by itself):
+/// a row whose own bump verifies stands, one the header source refuses is
+/// un-proven as the sweep un-proves it, a row with no stored height is in no
+/// window. At most `limit` rows a call, answered under `transactions`
+/// (`scanned`, `standing`, `unproved`, `noBump`, `ambiguousUnproved`,
+/// `faults`, `errors`, `drained`, `nextCursor`; `ambiguousUnproved` counts
+/// the proven rows whose own entry is exactly 64 bytes and names a BUMP, a
+/// latch the 64-byte rule never takes as proof, un-proven by the same
+/// statement); a window wider than a page is resumed by
+/// passing `transactions.nextCursor` back as `transactionsCursor`. The two
+/// legs page apart: a window is done when both say `drained`.
 ///
 /// The heal for the event: `{"fromHeight": 965771, "toHeight": 965771}`.
 pub async fn internal_reorg(
@@ -788,7 +812,7 @@ pub async fn internal_reorg(
     let raw = req.bytes().await?;
     let Some(trigger) = parse_reorg_trigger(&raw) else {
         return Response::error(
-            "body must be {\"fromHeight\": <positive integer>, \"toHeight\"?: <integer >= fromHeight>, \"limit\"?: <positive integer>, \"cursor\"?: {\"height\", \"rowid\"}}",
+            "body must be {\"fromHeight\": <positive integer>, \"toHeight\"?: <integer >= fromHeight>, \"limit\"?: <positive integer>, \"cursor\"?: {\"height\", \"rowid\"}, \"transactionsCursor\"?: {\"height\", \"rowid\"}}",
             400,
         );
     };
@@ -810,7 +834,27 @@ pub async fn internal_reorg(
         trigger.limit,
     )
     .await;
+    let transactions = match ops_db {
+        Some(db) => {
+            crate::reorg_sweep::handle_reorg_transactions(
+                &crate::reorg_sweep::D1ProvenTxStore(db),
+                tracker.as_deref(),
+                trigger.from_height,
+                trigger.to_height,
+                trigger.transactions_after,
+                trigger.limit,
+            )
+            .await
+        }
+        None => crate::reorg_sweep::ProofLegSummary::default(),
+    };
     if let Some(db) = ops_db {
+        crate::ops::bump_counter(
+            db,
+            crate::ops::COUNTER_REORG_STALE_TX_PROOFS,
+            transactions.stale as u64,
+        )
+        .await;
         // review L2: the OPERATOR's manual heal is counted apart from
         // `chain_reorgs_detected_total`, so "zero detected on a healthy
         // stream" stays a true invariant.
@@ -847,6 +891,19 @@ pub async fn internal_reorg(
         pass.errors,
         pass.exhausted
     );
+    console_log!(
+        "POST /internal/reorg {}..={} transactions: scanned={} standing={} unproved={} no_bump={} ambiguous_unproved={} faults={} errors={} drained={}",
+        trigger.from_height,
+        trigger.to_height,
+        transactions.scanned,
+        transactions.standing,
+        transactions.stale,
+        transactions.no_bump,
+        transactions.ambiguous_unproved,
+        transactions.faults,
+        transactions.errors,
+        transactions.exhausted
+    );
     // a demotion is a served-state change: ship the pot-changed webhook
     crate::pot_changes::flush(env, |fut| ctx.wait_until(fut));
     Response::from_json(&serde_json::json!({
@@ -864,6 +921,19 @@ pub async fn internal_reorg(
         "drained": pass.exhausted,
         "nextCursor": if pass.exhausted { serde_json::Value::Null } else {
             pass.next_cursor.map_or(serde_json::Value::Null, |c| serde_json::json!({ "height": c.height, "rowid": c.rowid }))
+        },
+        "transactions": {
+            "scanned": transactions.scanned,
+            "standing": transactions.standing,
+            "unproved": transactions.stale,
+            "noBump": transactions.no_bump,
+            "ambiguousUnproved": transactions.ambiguous_unproved,
+            "faults": transactions.faults,
+            "errors": transactions.errors,
+            "drained": transactions.exhausted,
+            "nextCursor": if transactions.exhausted { serde_json::Value::Null } else {
+                transactions.next_cursor.map_or(serde_json::Value::Null, |c| serde_json::json!({ "height": c.height, "rowid": c.rowid }))
+            },
         },
     }))
 }
@@ -954,7 +1024,8 @@ mod tests {
                 from_height: 965771,
                 to_height: 965771,
                 limit: REORG_DEMOTE_LIMIT,
-                after: None
+                after: None,
+                transactions_after: None,
             }),
             "toHeight defaults to fromHeight: the event's heal is one height"
         );
@@ -970,7 +1041,23 @@ mod tests {
                     height: 965772,
                     rowid: 40
                 }),
+                transactions_after: None,
             })
+        );
+        assert_eq!(
+            t(r#"{"fromHeight":965771,"transactionsCursor":{"height":965771,"rowid":7}}"#)
+                .unwrap()
+                .transactions_after,
+            Some(overlay_discovery::pot::reorg::RowKey {
+                height: 965771,
+                rowid: 7
+            }),
+            "the transactions leg pages by its own cursor"
+        );
+        assert_eq!(
+            t(r#"{"fromHeight":965771,"transactionsCursor":{"height":965771}}"#),
+            None,
+            "a malformed transactions cursor is a 400"
         );
         assert_eq!(
             t(r#"{"fromHeight":965771,"limit":100000}"#).unwrap().limit,

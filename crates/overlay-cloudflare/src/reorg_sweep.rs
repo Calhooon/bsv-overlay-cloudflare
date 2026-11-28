@@ -283,6 +283,11 @@ fn pushed_anchor(hex: &str, txid: &str) -> Option<BumpAnchor> {
 /// a verified proof that lands nothing is re-checked against the stored
 /// anchor: the store already holding it means someone else landed it and
 /// the row is canonical, never a demotion.
+///
+/// THE 64-BYTE RULE: the re-anchor goes through
+/// `apply_pushed_proof_to_pot_stores`, which reads the spender's stored bytes
+/// and lands nothing for a transaction of exactly 64 bytes (its bound where
+/// none are held is stated there).
 async fn reanchor_from_ladder(
     pot_storage: &dyn PotStorage,
     fetcher: &dyn AncestorFetcher,
@@ -796,6 +801,29 @@ pub async fn handle_reorg(
     .await
 }
 
+/// The operator's window (`POST /internal/reorg`) over the engine's
+/// `transactions` rows: the routine sweep's third leg
+/// ([`reverify_transactions_window`]) run over `[from_height, to_height]`,
+/// which the sweep itself reaches only for its last heights. Each PROVEN row
+/// anchored in the window (`has_proof = 1`, its `proofHeight` inside it) has
+/// its OWN stored bump re-verified against the header source: a bump that
+/// verifies leaves the row as it is; one the header source REFUSES un-proves
+/// the row exactly as the sweep does (`has_proof = 0`, bytes and anchor
+/// kept, the completion pass re-fetches); a header fault changes nothing; a
+/// row whose bytes carry no own bump is counted and left. A row with no
+/// stored height is in NO window and is not read. Bounded: at most `limit`
+/// rows a call, resumed from `after` (the answer's `next_cursor`).
+pub async fn handle_reorg_transactions<S: ProvenTxStore>(
+    store: &S,
+    tracker: Option<&dyn ChainTracker>,
+    from_height: u64,
+    to_height: u64,
+    after: Option<RowKey>,
+    limit: u64,
+) -> ProofLegSummary {
+    reverify_transactions_window(store, tracker, from_height, to_height, after, limit).await
+}
+
 /// What one bounded pass over a proof store's window found and did (the
 /// pot_beefs and transactions legs).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -808,6 +836,14 @@ pub struct ProofLegSummary {
     pub stale: usize,
     /// Rows whose bytes carry no bump for their own txid (nothing to verify).
     pub no_bump: usize,
+    /// Proven rows (the transactions leg) whose own entry is exactly 64 bytes
+    /// and names a BUMP: latched from a path the 64-byte rule never takes as
+    /// proof (`beef_limits::own_entry_names_ambiguous_proof`), so un-proved
+    /// exactly as a refuted bump is. Counted apart from `stale`, which also
+    /// counts a row whose own entry names a BUMP that does not carry its txid
+    /// and, on the pot leg, a 64-byte one
+    /// (`beef_limits::own_entry_names_proof_it_lacks`).
+    pub ambiguous_unproved: usize,
     /// Header reads that faulted (not a verdict).
     pub faults: usize,
     /// Storage reads or writes that failed.
@@ -879,6 +915,29 @@ pub async fn reverify_pot_beefs_window_with(
     }
     for (_, txid, beef) in rows {
         let Some(bump_hex) = stored_bump_hex(&beef, &txid) else {
+            // A latched row whose own entry NAMES a BUMP that is no proof of
+            // it (the entry is exactly 64 bytes, or the named BUMP does not
+            // carry its txid) is unlatched and counted (`stale`) as a refuted
+            // bump is: the latch rests on a claim. A row whose entry names no
+            // BUMP is left.
+            if overlay_engine::beef_limits::own_entry_names_proof_it_lacks(&beef, &txid) {
+                let ambiguous =
+                    overlay_engine::beef_limits::own_entry_names_ambiguous_proof(&beef, &txid);
+                match pot_storage.unlatch_pot_beef_proof(&txid).await {
+                    Ok(()) => {
+                        summary.stale += 1;
+                        push_log(&format!(
+                            "[reorg] pot {txid} FALSE PROOF CLAIM: its own entry names a BUMP that is no proof of it ({}); unlatched for the completion pass",
+                            if ambiguous { "exactly 64 bytes, CVE-2017-12842" } else { "the named BUMP does not carry its txid" }
+                        ));
+                    }
+                    Err(e) => {
+                        summary.errors += 1;
+                        push_log(&format!("[reorg] pot {txid} unlatch failed: {e}"));
+                    }
+                }
+                continue;
+            }
             summary.no_bump += 1;
             continue;
         };
@@ -975,7 +1034,49 @@ pub async fn reverify_transactions_window_with<S: ProvenTxStore>(
         summary.next_cursor = Some(*key);
     }
     for (_, txid, beef) in rows {
+        // THE 64-BYTE RULE over a row latched before it (CVE-2017-12842): a
+        // proven row whose own entry is exactly 64 bytes and names a BUMP
+        // rests on a path that is never its proof. Its own bump reads as
+        // absent (`own_bump`); it is un-proved by the same statement a
+        // refuted bump takes (bytes and anchor kept), counted apart.
+        if overlay_engine::beef_limits::own_entry_names_ambiguous_proof(&beef, &txid) {
+            match store.unprove(&txid).await {
+                Ok(()) => {
+                    summary.ambiguous_unproved += 1;
+                    push_log(&format!(
+                        "[reorg] tx {txid} is exactly 64 bytes and was latched proven by a path: un-proved (CVE-2017-12842)"
+                    ));
+                }
+                Err(e) => {
+                    summary.errors += 1;
+                    push_log(&format!("[reorg] tx {txid} un-prove failed: {e}"));
+                }
+            }
+            continue;
+        }
         let Some(bump_hex) = stored_bump_hex(&beef, &txid) else {
+            // A FALSE PROOF CLAIM under a standing latch: the row's own entry
+            // names a BUMP that does not carry its txid (an index the bytes
+            // do not hold included), so its own bump reads as absent. The
+            // latch rests on a claim, not on a proof: un-proved by the
+            // statement a refuted bump takes and counted with them (`stale`,
+            // the answer's `unproved`), with no header question. A row whose
+            // entry names no BUMP is `no_bump` and left as it is.
+            if overlay_engine::beef_limits::own_entry_names_proof_it_lacks(&beef, &txid) {
+                match store.unprove(&txid).await {
+                    Ok(()) => {
+                        summary.stale += 1;
+                        push_log(&format!(
+                            "[reorg] tx {txid} FALSE PROOF CLAIM: its own entry names a BUMP that does not carry its txid; un-proved for the engine's completion pass"
+                        ));
+                    }
+                    Err(e) => {
+                        summary.errors += 1;
+                        push_log(&format!("[reorg] tx {txid} un-prove failed: {e}"));
+                    }
+                }
+                continue;
+            }
             summary.no_bump += 1;
             continue;
         };
@@ -3000,6 +3101,483 @@ mod tests {
             reverify_transactions_window(&txs, Some(&FaultyTracker), 965_771, 965_773, None, 50)
                 .await;
         assert_eq!((f2.scanned, f2.faults, f2.stale), (1, 1, 0));
+    }
+
+    /// The `transactions` table under real SQLite (the shipped migrations)
+    /// as a [`ProvenTxStore`], through the SHIPPED statements
+    /// (`transactions_proven_head_sql`, `transactions_proven_same_height_sql`,
+    /// `TRANSACTION_UNPROVE_SQL`), paged as [`D1ProvenTxStore`] pages them.
+    struct SqliteTxStore(rusqlite::Connection);
+    impl SqliteTxStore {
+        fn page(&self, sql: &str, binds: [i64; 2]) -> Vec<(RowKey, String, Vec<u8>)> {
+            let mut statement = self.0.prepare(sql).unwrap();
+            statement
+                .query_map(binds, |r| {
+                    Ok((
+                        RowKey {
+                            height: r.get::<_, Option<i64>>(1)?.unwrap_or(0) as u64,
+                            rowid: r.get(0)?,
+                        },
+                        r.get::<_, String>(2)?,
+                        hex::decode(r.get::<_, String>(3)?).unwrap(),
+                    ))
+                })
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        }
+        fn insert(&self, txid: &str, beef: &[u8], height: Option<u64>) {
+            self.0
+                .execute(
+                    "INSERT INTO transactions (txid, beef, has_proof, proofHeight) \
+                     VALUES (?1, ?2, 1, ?3)",
+                    rusqlite::params![txid, beef, height.map(|h| h as i64)],
+                )
+                .unwrap();
+        }
+        fn proven(&self, txid: &str) -> bool {
+            self.0
+                .query_row(
+                    "SELECT has_proof FROM transactions WHERE txid = ?1",
+                    [txid],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap()
+                == 1
+        }
+    }
+    impl ProvenTxStore for SqliteTxStore {
+        async fn proven_window_page(
+            &self,
+            lo: u64,
+            hi: u64,
+            after: Option<RowKey>,
+            limit: u64,
+        ) -> Result<Vec<(RowKey, String, Vec<u8>)>, String> {
+            let mut out = Vec::new();
+            if limit == 0 || lo > hi {
+                return Ok(out);
+            }
+            let (below_hi, remaining) = match after {
+                Some(a) => {
+                    out = self.page(
+                        &crate::d1_storage::transactions_proven_same_height_sql(limit),
+                        [a.height as i64, a.rowid],
+                    );
+                    let remaining = limit.saturating_sub(out.len() as u64);
+                    if remaining == 0 || a.height <= lo {
+                        return Ok(out);
+                    }
+                    (a.height - 1, remaining)
+                }
+                None => (hi, limit),
+            };
+            out.extend(self.page(
+                &crate::d1_storage::transactions_proven_head_sql(remaining),
+                [lo as i64, below_hi as i64],
+            ));
+            Ok(out)
+        }
+        async fn unprove(&self, txid: &str) -> Result<(), String> {
+            self.0
+                .execute(crate::d1_storage::TRANSACTION_UNPROVE_SQL, [txid])
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }
+    }
+
+    /// Lane COINBASE-100, the operator's lever (`POST /internal/reorg`): its
+    /// `transactions` leg ([`handle_reorg_transactions`]) over the shipped
+    /// statements under real SQLite. In the window: a row latched from a
+    /// bump the header source does NOT hold is un-proven (bytes kept); an
+    /// honest row beside it (its own bump verifies) stands. Outside it: a
+    /// row at another height and a latched row with NO stored height are not
+    /// read. A call's work is bounded: seven rows in the window at three a
+    /// call are three calls (3, 3, 1), each row read once, the cursor handed
+    /// on, `exhausted` only on the last; a header fault changes nothing.
+    #[tokio::test]
+    async fn cb100_lever_the_operators_window_reverifies_its_transactions_rows_real_sqlite() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        for sql in crate::d1::OVERLAY_MIGRATIONS {
+            if let Err(e) = conn.execute_batch(sql) {
+                let msg = e.to_string().to_ascii_lowercase();
+                assert!(msg.contains("duplicate column"), "migration: {e}\n{sql}");
+            }
+        }
+        let store = SqliteTxStore(conn);
+        let row = |n: u32, height: u32| {
+            let raw = real_spender_raw(&pot(n), 0);
+            let txid = Transaction::from_hex(&raw).unwrap().id();
+            let beef = crate::proof_fetcher::assemble_spender_beef(
+                &raw,
+                &single_tx_bump(&txid, height).to_hex(),
+                &txid,
+            )
+            .unwrap();
+            (txid, beef)
+        };
+        const H: u32 = 965_771;
+        // A single-leaf bump's root is its txid: the header source holds
+        // the honest rows' roots at H and nothing else.
+        let mut valid = std::collections::HashSet::new();
+        let mut honest = Vec::new();
+        for n in 60..66 {
+            let (txid, beef) = row(n, H);
+            store.insert(&txid, &beef, Some(u64::from(H)));
+            valid.insert((H, txid.clone()));
+            honest.push((txid, beef));
+        }
+        let (wrong, wrong_beef) = row(66, H);
+        store.insert(&wrong, &wrong_beef, Some(u64::from(H)));
+        let (elsewhere, elsewhere_beef) = row(67, H - 500);
+        store.insert(&elsewhere, &elsewhere_beef, Some(u64::from(H - 500)));
+        let (unanchored, unanchored_beef) = row(68, H);
+        store.insert(&unanchored, &unanchored_beef, None);
+        let tracker = RecordingTracker {
+            valid,
+            asked: Mutex::new(Vec::new()),
+        };
+
+        // A header fault first: every row read, none changed.
+        let faulted = handle_reorg_transactions(
+            &store,
+            Some(&FaultyTracker),
+            u64::from(H),
+            u64::from(H),
+            None,
+            50,
+        )
+        .await;
+        assert_eq!(
+            (faulted.scanned, faulted.faults, faulted.stale),
+            (7, 7, 0),
+            "{faulted:?}"
+        );
+        assert!(store.proven(&wrong), "a fault un-proves nothing");
+
+        let (mut after, mut calls, mut scanned, mut standing, mut stale) = (None, 0, 0, 0, 0);
+        loop {
+            let leg = handle_reorg_transactions(
+                &store,
+                Some(&tracker),
+                u64::from(H),
+                u64::from(H),
+                after,
+                3,
+            )
+            .await;
+            calls += 1;
+            assert!(leg.scanned <= 3, "a call reads at most its limit: {leg:?}");
+            assert_eq!((leg.faults, leg.errors, leg.no_bump), (0, 0, 0), "{leg:?}");
+            scanned += leg.scanned;
+            standing += leg.standing;
+            stale += leg.stale;
+            if leg.exhausted {
+                break;
+            }
+            assert_eq!(leg.scanned, 3, "a full page is not the window's end");
+            after = leg.next_cursor;
+            assert!(calls < 10);
+        }
+        assert_eq!((calls, scanned, standing, stale), (3, 7, 6, 1));
+        let mut asked = tracker.asked.lock().unwrap().clone();
+        asked.sort();
+        let mut in_window: Vec<String> = honest.iter().map(|(t, _)| t.clone()).collect();
+        in_window.push(wrong.clone());
+        in_window.sort();
+        assert_eq!(asked, in_window, "each row of the window is judged once");
+        assert!(
+            !store.proven(&wrong),
+            "the wrongly latched row is un-proven"
+        );
+        let kept: Vec<u8> = store
+            .0
+            .query_row(
+                "SELECT beef FROM transactions WHERE txid = ?1",
+                [&wrong],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, wrong_beef, "its bytes stay for the completion pass");
+        for (txid, _) in &honest {
+            assert!(store.proven(txid), "an honest row stands");
+        }
+        assert!(
+            store.proven(&elsewhere),
+            "another height: not in the window"
+        );
+        assert!(
+            store.proven(&unanchored),
+            "no stored height: in no window (a stated limit)"
+        );
+        // The route calls this leg with the trigger's window, its own cursor
+        // and the trigger's clamped limit.
+        let route = include_str!("tip_pass.rs");
+        let call = route
+            .find("crate::reorg_sweep::handle_reorg_transactions(")
+            .expect("the route runs the transactions leg");
+        let args: String = route[call..call + 420].split_whitespace().collect();
+        assert!(
+            args.contains(
+                "trigger.from_height,trigger.to_height,trigger.transactions_after,trigger.limit,"
+            ),
+            "{args}"
+        );
+    }
+
+    /// COINBASE-100-C-FOLD: a `transactions` row latched proven BEFORE
+    /// the 64-byte rule, from an entry of exactly 64 bytes that names a BUMP,
+    /// is un-proven by the lever's leg (the same statement a refuted bump
+    /// takes; bytes and anchor kept) and counted apart (`ambiguous_unproved`,
+    /// the answer's `ambiguousUnproved`), with no header question. Only that
+    /// shape: a 64-byte row whose entry names no BUMP, and a 65-byte row with
+    /// no own bump, are `no_bump` and stay proven. Over the shipped migrations
+    /// and statements under real SQLite.
+    #[tokio::test]
+    async fn cb100f_lever_a_64_byte_row_latched_before_the_rule_is_unproved_real_sqlite() {
+        use bsv_rs::script::{LockingScript, Script, UnlockingScript};
+        use bsv_rs::transaction::{
+            MerklePath, MerklePathLeaf, TransactionInput, TransactionOutput,
+        };
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        for sql in crate::d1::OVERLAY_MIGRATIONS {
+            if let Err(e) = conn.execute_batch(sql) {
+                let msg = e.to_string().to_ascii_lowercase();
+                assert!(msg.contains("duplicate column"), "migration: {e}\n{sql}");
+            }
+        }
+        let store = SqliteTxStore(conn);
+        const H: u32 = 965_771;
+        let tx_of = |source: &str, lock_len: usize| {
+            let mut tx = Transaction::new();
+            let mut input = TransactionInput::new(source.to_string(), 0);
+            input.unlocking_script = Some(UnlockingScript::from_script(Script::new()));
+            tx.inputs.push(input);
+            let mut lock = vec![0x61; lock_len - 1];
+            lock.push(0x51);
+            tx.outputs.push(TransactionOutput::new(
+                1_000,
+                LockingScript::from_binary(&lock).unwrap(),
+            ));
+            assert_eq!(tx.to_binary().len(), 60 + lock_len);
+            tx
+        };
+        let beef_of = |tx: &Transaction, proven: bool| {
+            let mut beef = Beef::new();
+            let at = proven.then(|| {
+                beef.merge_bump(
+                    MerklePath::new(
+                        H,
+                        vec![vec![
+                            MerklePathLeaf::new(0, "ee".repeat(32)),
+                            MerklePathLeaf::new_txid(1, tx.id()),
+                        ]],
+                    )
+                    .unwrap(),
+                )
+            });
+            beef.merge_raw_tx(tx.to_binary(), at);
+            beef.to_binary()
+        };
+        let latched = tx_of(&"aa".repeat(32), 4);
+        let bare_64 = tx_of(&"bb".repeat(32), 4);
+        let bare_65 = tx_of(&"cc".repeat(32), 5);
+        for (tx, proven) in [(&latched, true), (&bare_64, false), (&bare_65, false)] {
+            store.insert(&tx.id(), &beef_of(tx, proven), Some(u64::from(H)));
+        }
+        let tracker = RecordingTracker {
+            valid: std::collections::HashSet::new(),
+            asked: Mutex::new(Vec::new()),
+        };
+        let leg =
+            handle_reorg_transactions(&store, Some(&tracker), u64::from(H), u64::from(H), None, 50)
+                .await;
+        assert_eq!(
+            (leg.scanned, leg.ambiguous_unproved, leg.no_bump, leg.stale),
+            (3, 1, 2, 0),
+            "{leg:?}"
+        );
+        assert!(tracker.asked.lock().unwrap().is_empty(), "no header asked");
+        assert!(
+            !store.proven(&latched.id()),
+            "the 64-byte latch is un-proven"
+        );
+        let kept: Vec<u8> = store
+            .0
+            .query_row(
+                "SELECT beef FROM transactions WHERE txid = ?1",
+                [latched.id()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, beef_of(&latched, true), "its bytes are kept");
+        assert!(store.proven(&bare_64.id()), "no BUMP named: left as it is");
+        assert!(store.proven(&bare_65.id()), "another length: left as it is");
+        // The route answers it under its own key, beside the others.
+        let route = include_str!("tip_pass.rs");
+        assert!(route.contains(r#""ambiguousUnproved": transactions.ambiguous_unproved,"#));
+        // The 400's body names the second cursor too.
+        assert!(route.contains(r#"\"transactionsCursor\"?: {\"height\", \"rowid\"}}""#));
+    }
+
+    /// A latched row whose own entry NAMES a BUMP that does not carry its txid
+    /// (another transaction's path, or an index the bytes do not hold) is
+    /// UN-PROVED by the transactions leg, by the statement a refuted bump
+    /// takes (bytes kept), counted with them (`stale`, the answer's
+    /// `unproved`) and with no header question; on the pot leg such a row,
+    /// and one of exactly 64 bytes naming a BUMP, is unlatched. An honest row
+    /// beside each stands, and a row whose entry names no BUMP is `no_bump`
+    /// and left. The transactions leg over the shipped migrations and
+    /// statements under real SQLite.
+    #[tokio::test]
+    async fn prep051_a_latched_row_naming_a_bump_that_does_not_carry_it_is_unproved_real_sqlite()
+    {
+        use bsv_rs::script::{LockingScript, Script, UnlockingScript};
+        use bsv_rs::transaction::{
+            MerklePath, MerklePathLeaf, TransactionInput, TransactionOutput,
+        };
+        const H: u32 = 965_771;
+        let tx_of = |source: &str, lock_len: usize| {
+            let mut tx = Transaction::new();
+            let mut input = TransactionInput::new(source.to_string(), 0);
+            input.unlocking_script = Some(UnlockingScript::from_script(Script::new()));
+            tx.inputs.push(input);
+            let mut lock = vec![0x61; lock_len - 1];
+            lock.push(0x51);
+            tx.outputs.push(TransactionOutput::new(
+                1_000,
+                LockingScript::from_binary(&lock).unwrap(),
+            ));
+            tx
+        };
+        let path_of = |txid: &str| {
+            MerklePath::new(
+                H,
+                vec![vec![
+                    MerklePathLeaf::new(0, "ee".repeat(32)),
+                    MerklePathLeaf::new_txid(1, txid.to_string()),
+                ]],
+            )
+            .unwrap()
+        };
+        // The wire's V1 frame by hand: one BUMP, one entry naming `named`.
+        let wire = |bump: &MerklePath, tx: &Transaction, named: Option<u8>| {
+            let mut out = vec![0x01, 0x00, 0xbe, 0xef, 0x01];
+            out.extend(bump.to_binary());
+            out.push(0x01);
+            out.extend(tx.to_binary());
+            match named {
+                Some(index) => out.extend([0x01, index]),
+                None => out.push(0x00),
+            }
+            out
+        };
+        let other = tx_of(&"99".repeat(32), 30);
+        let honest = tx_of(&"aa".repeat(32), 30);
+        let misnamed = tx_of(&"bb".repeat(32), 30);
+        let past_list = tx_of(&"cc".repeat(32), 30);
+        let unnamed = tx_of(&"dd".repeat(32), 30);
+        let len64 = tx_of(&"ab".repeat(32), 4);
+        assert_eq!(len64.to_binary().len(), 64);
+        let rows = [
+            (&honest, wire(&path_of(&honest.id()), &honest, Some(0))),
+            (&misnamed, wire(&path_of(&other.id()), &misnamed, Some(0))),
+            (&past_list, wire(&path_of(&past_list.id()), &past_list, Some(3))),
+            (&unnamed, wire(&path_of(&other.id()), &unnamed, None)),
+        ];
+        for (tx, beef) in &rows {
+            assert!(
+                overlay_engine::beef_limits::read_beef(beef).is_ok(),
+                "the stored bytes read"
+            );
+            assert_eq!(
+                overlay_engine::beef_limits::own_entry_names_proof_it_lacks(beef, &tx.id()),
+                tx.id() == misnamed.id() || tx.id() == past_list.id()
+            );
+        }
+
+        // The transactions leg, the shipped statements under real SQLite.
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        for sql in crate::d1::OVERLAY_MIGRATIONS {
+            if let Err(e) = conn.execute_batch(sql) {
+                let msg = e.to_string().to_ascii_lowercase();
+                assert!(msg.contains("duplicate column"), "migration: {e}\n{sql}");
+            }
+        }
+        let store = SqliteTxStore(conn);
+        for (tx, beef) in &rows {
+            store.insert(&tx.id(), beef, Some(u64::from(H)));
+        }
+        let honest_root = path_of(&honest.id())
+            .compute_root(Some(&honest.id()))
+            .unwrap();
+        let tracker = RecordingTracker {
+            valid: [(H, honest_root.clone())].into_iter().collect(),
+            asked: Mutex::new(Vec::new()),
+        };
+        let leg =
+            handle_reorg_transactions(&store, Some(&tracker), u64::from(H), u64::from(H), None, 50)
+                .await;
+        assert_eq!(
+            (leg.scanned, leg.standing, leg.stale, leg.no_bump, leg.ambiguous_unproved),
+            (4, 1, 2, 1, 0),
+            "{leg:?}"
+        );
+        assert_eq!(
+            *tracker.asked.lock().unwrap(),
+            vec![honest_root],
+            "only the honest row's root is asked"
+        );
+        assert!(store.proven(&honest.id()));
+        assert!(!store.proven(&misnamed.id()), "another txid's path: un-proved");
+        assert!(!store.proven(&past_list.id()), "an index past the list: un-proved");
+        assert!(store.proven(&unnamed.id()), "no BUMP named: left as it is");
+        let kept: Vec<u8> = store
+            .0
+            .query_row(
+                "SELECT beef FROM transactions WHERE txid = ?1",
+                [misnamed.id()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, rows[1].1, "its bytes are kept");
+
+        // The pot leg: the same two shapes and a 64-byte entry naming a BUMP.
+        let pots = MemoryPotStorage::new();
+        let pot_rows = [
+            (&honest, rows[0].1.clone()),
+            (&misnamed, rows[1].1.clone()),
+            (&len64, wire(&path_of(&len64.id()), &len64, Some(0))),
+            (&unnamed, rows[3].1.clone()),
+        ];
+        for (tx, beef) in &pot_rows {
+            pots.store_beef(&tx.id(), beef).await.unwrap();
+            pots.mark_pot_beef_proven_at(&tx.id(), Some(u64::from(H)))
+                .await
+                .unwrap();
+        }
+        let leg = reverify_pot_beefs_window(
+            &pots,
+            Some(&tracker),
+            u64::from(H),
+            u64::from(H),
+            None,
+            50,
+        )
+        .await;
+        assert_eq!(
+            (leg.scanned, leg.standing, leg.stale, leg.no_bump),
+            (4, 1, 2, 1),
+            "{leg:?}"
+        );
+        assert!(pots.pot_beef_proof_verified(&honest.id()).await.unwrap());
+        assert!(!pots.pot_beef_proof_verified(&misnamed.id()).await.unwrap());
+        assert!(!pots.pot_beef_proof_verified(&len64.id()).await.unwrap());
+        assert!(pots.pot_beef_proof_verified(&unnamed.id()).await.unwrap());
+        assert!(
+            pots.get_beef(&misnamed.id()).await.unwrap().is_some(),
+            "bytes stay for the completion pass"
+        );
     }
 
     /// Review H3b: a 158-row window at 50 rows per pass is covered in four

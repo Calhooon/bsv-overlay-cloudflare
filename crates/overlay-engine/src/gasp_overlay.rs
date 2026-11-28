@@ -173,7 +173,13 @@ impl ChainTracker for FaultNotingTracker<'_> {
     }
 
     async fn current_height(&self) -> Result<u32, ChainTrackerError> {
-        self.inner.current_height().await
+        // A fault of the tip read (the coinbase-maturity question) is a fault
+        // of the moment too, never a verdict on the graph.
+        let answer = self.inner.current_height().await;
+        if answer.is_err() {
+            self.faulted.store(true, Ordering::Relaxed);
+        }
+        answer
     }
 }
 
@@ -1329,6 +1335,30 @@ impl GASPStorage for OverlayGASPStorage<'_> {
     ///   still discarded, but `complete_graph` FAILS the UTXO so the cursor
     ///   gap guard asks for it again. The reference discards and moves on,
     ///   which here would lose the UTXO for good behind an advanced cursor.
+    /// - *A coinbase too young is "not now", not a refusal.* The walk applies
+    ///   the coinbase's maturity (GHSA-grrj-gwrr-v7r3; `engine.rs`
+    ///   `coinbase_maturity`): a proof at level-0 offset 0 fewer than 100
+    ///   blocks below the tracker's tip fails it. The reference at its head
+    ///   (ts-stack `57c5f130`, `OverlayGASPStorage.ts` `validateGraphAnchor`,
+    ///   `GASP.ts:763-773` `completeGraph`) throws, discards the graph and
+    ///   moves the cursor past it, so such a graph is lost for good even
+    ///   though the same bytes pass once the coinbase is 100 deep. Here a
+    ///   graph refused for THAT alone (`engine::is_coinbase_immature`) is
+    ///   `GASPError::AnchorUnavailable`: the UTXO fails and the gap guard asks
+    ///   again. Its cost: that peer's cursor is held below the UTXO, and what
+    ///   lies above it and is not yet held is walked again every tick, for at
+    ///   most 100 blocks (about 17 hours) from the coinbase's block, after
+    ///   which the same graph passes; a peer whose only new work is such a
+    ///   graph is counted yieldless meanwhile, under the existing yieldless
+    ///   bounds (past 12 syncs and 3 hours it is a failed attempt and can be
+    ///   quarantined, re-admitted by its first yield once the coinbase is
+    ///   deep). The walk asks each path's ROOT first and the depth only of a
+    ///   path whose root the tracker accepted, so a root the tracker REFUSES
+    ///   is the bad-proof refusal, whatever its offset or height, and the
+    ///   cursor moves past it; a height the tracker cannot answer for is a
+    ///   fault, and a fault is held, as before. Of the paths whose root was
+    ///   accepted only a young coinbase holds a cursor. A fault of the tip
+    ///   read is a fault of the moment (`AnchorUnavailable`) too.
     /// - *A manager error in the replay is "not now", not a refusal.* The
     ///   replay is where a manager is shown the coins, so it is where one
     ///   whose own state lags can say it cannot place a transaction YET. An
@@ -1475,6 +1505,11 @@ impl GASPStorage for OverlayGASPStorage<'_> {
                 .is_some_and(|t| t.faulted.load(Ordering::Relaxed))
             {
                 return Err(unavailable(format!("the chain tracker faulted: {e}")));
+            }
+            // A proof that is only too young (the coinbase's maturity) is
+            // valid with time alone: held, never refused (the doc above).
+            if crate::engine::is_coinbase_immature(&e) {
+                return Err(unavailable(format!("not yet: {e}")));
             }
             return Err(refused(format!(
                 "The graph is not well-anchored according to the rules of Bitcoin: {e}"

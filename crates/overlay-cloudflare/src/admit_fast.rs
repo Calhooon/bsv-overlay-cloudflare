@@ -3621,6 +3621,16 @@ pub async fn confirm_spend_now_with(
 
 /// The step after the spender lookup (the rows already read once — the delta-verify's N2: the wiring reads them
 /// for the memo and hands them here, never a second read).
+///
+/// THE 64-BYTE RULE (lane COINBASE-100, Part C) is not applied here: the pending watch holds the spender's txid and
+/// the couriers' verified path, not its bytes, and no read is added at the watch's end for them. The bound is the
+/// transaction format, stated at `proof_fetcher::apply_pushed_proof_to_pot_stores`' step 2: the rows are selected by
+/// `spendingTxid = txid`, a pointer written for bytes that hash to `txid` and consume an indexed outpoint (`ls_pot`
+/// after the engine's walk, or the discovery pass after its content-addressed binding read; a pointer the re-point on
+/// the broadcaster's word wrote (`repoint_arcade_named`) names a txid whose bytes were not read, and its confirmation
+/// rests on that word); a forged 64-byte entry's outpoint (its bytes 5..41) is fixed by two hash outputs and never
+/// names one, and a genuine 64-byte transaction that a true path proves is mined (a false path for it needs its
+/// bytes to be an inner node, which is the forged case).
 pub async fn confirm_spend_now_rows(
     pot_storage: &dyn overlay_discovery::pot::storage::PotStorage,
     fetcher: &dyn overlay_engine::gasp::AncestorFetcher,

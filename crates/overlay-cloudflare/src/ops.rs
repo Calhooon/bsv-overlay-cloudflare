@@ -285,6 +285,10 @@ pub const COUNTER_ARC_INGEST_REORG_EVENTS: &str = "arc_ingest_reorg_events_total
 /// named a different block than the stored confirmation (a re-anchor is a
 /// REPLACEMENT, never a `cas_missed`).
 pub const COUNTER_ARC_INGEST_REANCHORED: &str = "arc_ingest_reanchored_total";
+/// THE 64-BYTE RULE (lane COINBASE-100, Part C): a verified push whose
+/// spender's stored bytes are a transaction of exactly 64 bytes, so no pot
+/// row was confirmed or re-anchored on its path's word.
+pub const COUNTER_ARC_INGEST_AMBIGUOUS_SPENDER: &str = "arc_ingest_ambiguous_spender_total";
 /// admit-fast (2026-09-15): a SEEN+ callback latched `network_seen` (the witness by push).
 pub const COUNTER_ARC_INGEST_SEEN_LATCHED: &str = "arc_ingest_seen_latched_total";
 /// admit-fast: a txid evicted everywhere (a double spend at once, or a corroborated refusal).
@@ -1765,6 +1769,8 @@ async fn read_counters(db: &D1Database) -> serde_json::Value {
         COUNTER_ARC_INGEST_READMITTED,
         COUNTER_ARC_INGEST_REFUSAL_UNCORROBORATED,
         COUNTER_ARC_INGEST_PUSH_UNVERIFIED,
+        // The 64-byte rule: served from 0 until a verified push names such a spender.
+        COUNTER_ARC_INGEST_AMBIGUOUS_SPENDER,
         COUNTER_SUBMIT_FAST_ADMITTED,
         COUNTER_SUBMIT_DUPLICATE_IN_FLIGHT,
         COUNTER_SUBMIT_FAST_ADMITTED_ECHO,
@@ -2490,6 +2496,45 @@ mod tests {
         assert!(src.contains(
             "bump_counter(&db, &d1_rows_read_counter(\"health_invariants\"), t.reads).await"
         ));
+    }
+
+    /// PREP-051: the 64-byte rule's push counter is served from 0
+    /// (`read_counters` seeds it), and the route bumps it for a verified push
+    /// whose spender's stored bytes are exactly 64 bytes, before it answers;
+    /// such a push lands nothing in the pot stores, so the answer is the
+    /// engine's own arm (the stitch's 200, or the acknowledged unknown txid).
+    #[test]
+    fn prep051_the_ambiguous_spender_counter_is_seeded_and_bumped_before_the_answer() {
+        let src = include_str!("ops.rs");
+        let read = &src[src.find("async fn read_counters(").unwrap()..];
+        let read = &read[..read.find("\n}\n").unwrap()];
+        assert!(
+            read.contains("        COUNTER_ARC_INGEST_AMBIGUOUS_SPENDER,\n"),
+            "read_counters seeds the counter"
+        );
+        assert_eq!(
+            COUNTER_ARC_INGEST_AMBIGUOUS_SPENDER,
+            "arc_ingest_ambiguous_spender_total"
+        );
+        let route: String = include_str!("routes.rs").split_whitespace().collect();
+        let bump = route
+            .find("ifpot.spender_ambiguous{crate::ops::bump_counter(db,crate::ops::COUNTER_ARC_INGEST_AMBIGUOUS_SPENDER,1).await;}")
+            .expect("the route counts an ambiguous spender");
+        let fan_out = route
+            .find("crate::proof_fetcher::apply_pushed_proof_to_pot_stores(pot_storage,&txid,&merkle_path)")
+            .expect("the pot fan-out");
+        let answer = route[bump..]
+            .find("matchengine_res{")
+            .expect("the answer follows the count");
+        assert!(fan_out < bump && answer > 0);
+        let summary = crate::proof_fetcher::PushedPotSummary {
+            spender_ambiguous: true,
+            ..Default::default()
+        };
+        assert!(
+            !summary.landed_anything(),
+            "an ambiguous spender's push landed nothing: the answer is the engine's arm"
+        );
     }
 
     /// NS-COST-BAR-1: a migrated SQLite connection with `recursive_triggers` as given (D1's setting is not

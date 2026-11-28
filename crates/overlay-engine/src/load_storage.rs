@@ -113,6 +113,17 @@ impl Storage for MeteredStorage {
         crate::meter::storage_write();
         self.0.update_transaction_beef(txid, beef).await
     }
+    async fn update_transaction_beef_keeping_proof(
+        &self,
+        txid: &str,
+        beef: &[u8],
+    ) -> Result<(), StorageError> {
+        self.barrier(false).await?;
+        crate::meter::storage_write();
+        self.0
+            .update_transaction_beef_keeping_proof(txid, beef)
+            .await
+    }
     async fn mark_transaction_proven(&self, txid: &str) -> Result<(), StorageError> {
         self.barrier(false).await?;
         crate::meter::storage_write();
