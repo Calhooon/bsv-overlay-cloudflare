@@ -98,7 +98,13 @@
 //! the gated mark (`OVER-PROOF .. letter=unmarked`); each is settled,
 //! re-driven or discarded on the build that still reads it before such a
 //! deploy. Every other `kind=over_proof` row is counted apart and never the
-//! run's failure.
+//! run's failure. It FAILS too on a stored body that holds a FALSE PROOF
+//! CLAIM on any entry (`FALSE-CLAIM .. kind=false_claim`: an entry naming a
+//! BUMP that does not carry its txid; `door=refused` where the walk's read
+//! refuses the body whole) and on a LATCHED row (`transactions.has_proof`,
+//! `pot_beefs.proof_verified`) whose own entry is exactly 64 bytes
+//! (`LEN64-LATCHED .. kind=len64_latched`), each counted in the `SUMMARY`
+//! (`false_claim=`, `len64_latched=`).
 //!
 //! Inputs, named by `STORED_ROWS_INPUT` (comma-separated paths):
 //! - `*.sql`: `wrangler d1 export <db> --remote --output <file>.sql`, loaded
@@ -162,6 +168,19 @@ pub(crate) struct Summary {
     /// INTAKE-BOUND-FOLD-2 (L1): parked letters past the proof limb WITHOUT
     /// the gated mark. The run FAILS on any.
     pub over_proof_unmarked_letters: u64,
+    /// Stored bodies (a stored BEEF, a parked letter, a keyed object, a
+    /// deferred job) holding a FALSE PROOF CLAIM on any entry: an entry that
+    /// names a BUMP which does not carry its txid at level 0 (`FALSE-CLAIM
+    /// .. kind=false_claim`). The walk's read refuses such a body whole when
+    /// the claim names a BUMP the body does not hold or no BUMP carries the
+    /// txid (`door=refused`), and where the entry is reached otherwise. The
+    /// run FAILS on any.
+    pub false_claims: u64,
+    /// Rows LATCHED proven (`transactions.has_proof`,
+    /// `pot_beefs.proof_verified`) whose own entry is exactly 64 bytes
+    /// (`LEN64-LATCHED .. kind=len64_latched`): the 64-byte rule takes no
+    /// path as that row's proof. The run FAILS on any.
+    pub len64_latched: u64,
     pub census: std::collections::BTreeMap<&'static str, u64>,
     /// Every line printed, in order.
     pub lines: Vec<String>,
@@ -194,6 +213,41 @@ impl Summary {
         self.line(format!(
             "OVER-PROOF table={table} key={key} kind=over_proof{note} detail={detail}"
         ));
+    }
+
+    /// A stored body's false proof claims, named (one line a body: its first
+    /// claim, the count, and whether the walk's read refuses the body whole).
+    fn note_false_claims(&mut self, table: &str, key: &str, bytes: &[u8]) {
+        let claims = false_proof_claims(bytes);
+        let Some((txid, named)) = claims.first() else {
+            return;
+        };
+        self.false_claims += 1;
+        let door = if beef_limits::false_proof_claim_of(bytes).is_some() {
+            "refused"
+        } else {
+            "reads"
+        };
+        self.line(format!(
+            "FALSE-CLAIM table={table} key={key} kind=false_claim door={door} detail={} entr{} name a BUMP that does not carry the txid; the first: {txid} names BUMP {named}",
+            claims.len(),
+            if claims.len() == 1 { "y" } else { "ies" }
+        ));
+    }
+
+    /// A latched row whose own entry is exactly 64 bytes, named.
+    fn note_len64_latched(&mut self, table: &str, key: &str, bytes: &[u8]) {
+        if beef_limits::held_entry_is_ambiguous_merkle_leaf(bytes, key) {
+            self.len64_latched += 1;
+            self.line(format!(
+                "LEN64-LATCHED table={table} key={key} kind=len64_latched detail=the row is latched proven and its own entry is exactly 64 bytes{}",
+                if beef_limits::own_entry_names_ambiguous_proof(bytes, key) {
+                    " and names a BUMP"
+                } else {
+                    ""
+                }
+            ));
+        }
     }
 
     fn differs(&mut self, table: &str, key: &str, kind: &str, detail: &str) {
@@ -264,7 +318,7 @@ impl Summary {
             let _ = write!(census, " {verdict}:{n}");
         }
         format!(
-            "SUMMARY rows={} beefs={} raw_txs={} bytes={} refusals={} unread={} differs={} over_memory={} over_proof={} over_proof_posted_jobs={} over_proof_unmarked_letters={} largest_body={} ({}) largest_estimate={} ({}) deferred_records={} deferred_nodes={} census=[{}]",
+            "SUMMARY rows={} beefs={} raw_txs={} bytes={} refusals={} unread={} differs={} over_memory={} over_proof={} over_proof_posted_jobs={} over_proof_unmarked_letters={} false_claim={} len64_latched={} largest_body={} ({}) largest_estimate={} ({}) deferred_records={} deferred_nodes={} census=[{}]",
             self.rows,
             self.beefs,
             self.raw_txs,
@@ -276,6 +330,8 @@ impl Summary {
             self.over_proof,
             self.over_proof_posted_jobs,
             self.over_proof_unmarked_letters,
+            self.false_claims,
+            self.len64_latched,
             self.largest_body.0,
             self.largest_body.1,
             self.largest_estimate.0,
@@ -286,25 +342,31 @@ impl Summary {
         )
     }
 
-    /// THE RUN'S VERDICT: clean only with no refusal, no unread row, and
-    /// neither class a deploy of the proof limb would strand (a deferred job
-    /// past it whose earlier run posted its subject, an unmarked letter past
-    /// it; INTAKE-BOUND-FOLD-2, L1).
+    /// THE RUN'S VERDICT: clean only with no refusal, no unread row, neither
+    /// class a deploy of the proof limb would strand (a deferred job past it
+    /// whose earlier run posted its subject, an unmarked letter past it;
+    /// INTAKE-BOUND-FOLD-2, L1), no stored body holding a false proof claim
+    /// and no latched row of exactly 64 bytes.
     pub(crate) fn verdict(&self) -> Result<(), String> {
         if self.refusals == 0
             && self.unread == 0
             && self.over_proof_posted_jobs == 0
             && self.over_proof_unmarked_letters == 0
+            && self.false_claims == 0
+            && self.len64_latched == 0
         {
             Ok(())
         } else {
             Err(format!(
                 "{} refused and {} unread rows, {} deferred jobs past the proof limb whose earlier run posted their \
-                 subject, {} unmarked letters past the proof limb: {}",
+                 subject, {} unmarked letters past the proof limb, {} bodies holding a false proof claim, {} latched \
+                 rows of exactly 64 bytes: {}",
                 self.refusals,
                 self.unread,
                 self.over_proof_posted_jobs,
                 self.over_proof_unmarked_letters,
+                self.false_claims,
+                self.len64_latched,
                 self.summary_line()
             ))
         }
@@ -363,6 +425,7 @@ impl Summary {
             );
             return false;
         }
+        self.note_false_claims(table, key, bytes);
         if let Some(txid) = txid {
             if let Err(refusal) = beef_limits::own_proof(bytes, txid) {
                 self.refused(
@@ -396,6 +459,38 @@ impl Summary {
             }
         }
         true
+    }
+}
+
+/// Every entry of the body that names a BUMP which does not carry its txid at
+/// level 0 (an index the body does not hold included), in the body's order:
+/// its txid and the index it names. One pass of the house's stream reader;
+/// bytes that do not read answer none (the door's refusal names them).
+fn false_proof_claims(bytes: &[u8]) -> Vec<(String, u64)> {
+    use bsv_rs::transaction::beef_stream::{display_hex, Element, Hash32};
+    let mut carried: Vec<std::collections::HashSet<Hash32>> = Vec::new();
+    let mut claims = Vec::new();
+    let read = beef_limits::fold_held(bytes, |element| match element {
+        Element::Bump(bump) => carried.push(bump.proven().copied().collect()),
+        Element::Tx {
+            txid,
+            bump_index: Some(named),
+            ..
+        } => {
+            let carries = usize::try_from(named)
+                .ok()
+                .and_then(|i| carried.get(i))
+                .is_some_and(|set| set.contains(&txid));
+            if !carries {
+                claims.push((display_hex(&txid), named));
+            }
+        }
+        _ => {}
+    });
+    if read.is_ok() {
+        claims
+    } else {
+        Vec::new()
     }
 }
 
@@ -690,24 +785,46 @@ pub(crate) fn read_export(inputs: &[PathBuf], r2_dir: Option<&Path>) -> Result<S
 
     // The Worker's read-back of a stored BEEF: `hex(beef) AS beef`, decoded
     // by `d1::beef_of_hex_column` (empty or undecodable: no bytes).
-    for (table, sql) in [
+    // Beside it the row's proof latch (`has_proof`, `proof_verified`), for
+    // the 64-byte rule; an export whose table lacks the column is read
+    // without it (no row of it is latched as far as the export says).
+    for (table, sql, latch) in [
         (
             "transactions",
             "SELECT txid, hex(beef) AS beef FROM transactions",
+            Some("has_proof"),
         ),
         (
             "transactions_evicted",
             "SELECT txid, hex(beef) AS beef FROM transactions_evicted",
+            None,
         ),
-        ("pot_beefs", "SELECT txid, hex(beef) AS beef FROM pot_beefs"),
+        (
+            "pot_beefs",
+            "SELECT txid, hex(beef) AS beef FROM pot_beefs",
+            Some("proof_verified"),
+        ),
     ] {
-        for row in rows(&db, sql, &[]).unwrap_or_default() {
+        let latched = latch.and_then(|column| {
+            rows(
+                &db,
+                &sql.replace(" FROM ", &format!(", {column} FROM ")),
+                &[],
+            )
+        });
+        let with_latch = latched.is_some();
+        for row in latched.or_else(|| rows(&db, sql, &[])).unwrap_or_default() {
             s.rows += 1;
             let txid = text(&row[0]).unwrap_or_default();
             let Some(bytes) = crate::d1::beef_of_hex_column(text(&row[1])) else {
                 continue;
             };
-            s.read_beef(table, &txid, &bytes, Some(&txid));
+            if s.read_beef(table, &txid, &bytes, Some(&txid))
+                && with_latch
+                && matches!(row.get(2), Some(Value::Integer(1)))
+            {
+                s.note_len64_latched(table, &txid, &bytes);
+            }
         }
     }
 
@@ -1194,6 +1311,194 @@ mod self_test {
     fn reader_source() -> &'static str {
         let whole = include_str!("stored_rows.rs");
         &whole[..whole.find("mod self_test {").unwrap()]
+    }
+
+    /// PREP-051: the reader names a stored body that holds a FALSE PROOF
+    /// CLAIM on any entry (`FALSE-CLAIM .. kind=false_claim`, with whether
+    /// the walk's read refuses the body whole) and a LATCHED row whose own
+    /// entry is exactly 64 bytes (`LEN64-LATCHED .. kind=len64_latched`);
+    /// both are counted in the `SUMMARY` and the run's `VERDICT` fails on
+    /// either. An honest proven row, a 64-byte row that is not latched and a
+    /// 65-byte latched row are named by neither.
+    #[test]
+    fn prep051_the_reader_names_a_false_proof_claim_and_a_latched_64_byte_row() {
+        use bsv_rs::script::{LockingScript, Script, UnlockingScript};
+        use bsv_rs::transaction::{
+            MerklePath, MerklePathLeaf, Transaction, TransactionInput, TransactionOutput,
+        };
+        let tx_of = |source: &str, lock_len: usize| {
+            let mut tx = Transaction::new();
+            let mut input = TransactionInput::new(source.to_string(), 0);
+            input.unlocking_script = Some(UnlockingScript::from_script(Script::new()));
+            tx.inputs.push(input);
+            let mut lock = vec![0x61; lock_len - 1];
+            lock.push(0x51);
+            tx.outputs.push(TransactionOutput::new(
+                1_000,
+                LockingScript::from_binary(&lock).unwrap(),
+            ));
+            assert_eq!(tx.to_binary().len(), 60 + lock_len);
+            tx
+        };
+        let path_of = |txid: &str, height: u32| {
+            MerklePath::new(
+                height,
+                vec![vec![
+                    MerklePathLeaf::new(0, "ee".repeat(32)),
+                    MerklePathLeaf::new_txid(1, txid.to_string()),
+                ]],
+            )
+            .unwrap()
+        };
+        // The wire's V1 frame by hand, the entries in the order given.
+        let wire = |bumps: &[MerklePath], txs: &[(&Transaction, Option<u8>)]| {
+            let mut out = vec![0x01, 0x00, 0xbe, 0xef, u8::try_from(bumps.len()).unwrap()];
+            for bump in bumps {
+                out.extend(bump.to_binary());
+            }
+            out.push(u8::try_from(txs.len()).unwrap());
+            for (tx, named) in txs {
+                out.extend(tx.to_binary());
+                match named {
+                    Some(index) => out.extend([0x01, *index]),
+                    None => out.push(0x00),
+                }
+            }
+            out
+        };
+        let run = |rows: &[(&str, &Transaction, &[u8], u8)]| {
+            let mut sql = String::from(
+                "CREATE TABLE transactions (txid TEXT PRIMARY KEY, beef BLOB, has_proof INTEGER NOT NULL DEFAULT 0);\n\
+                 CREATE TABLE pot_beefs (txid TEXT PRIMARY KEY, beef BLOB NOT NULL, createdAt INTEGER, proof_verified INTEGER NOT NULL DEFAULT 0);\n",
+            );
+            for (table, tx, beef, latched) in rows {
+                let columns = if *table == "transactions" {
+                    "(txid, beef, has_proof)"
+                } else {
+                    "(txid, beef, proof_verified)"
+                };
+                sql.push_str(&format!(
+                    "INSERT INTO \"{table}\" {columns} VALUES({},{},{latched});\n",
+                    sql_text(&tx.id()),
+                    sql_blob(beef)
+                ));
+            }
+            read_sql("prep051", &sql, None)
+        };
+
+        let grand = tx_of(&"aa".repeat(32), 9);
+        let parent = tx_of(&grand.id(), 9);
+        let subject = tx_of(&parent.id(), 9);
+        let other = tx_of(&"bb".repeat(32), 9);
+        let small = tx_of(&grand.id(), 4);
+        let bumps = [
+            path_of(&grand.id(), 800_000),
+            path_of(&parent.id(), 800_001),
+        ];
+
+        // The honest shapes: named by neither kind, the run clean.
+        let honest = wire(
+            &bumps,
+            &[(&grand, Some(0)), (&parent, Some(1)), (&subject, None)],
+        );
+        let proven_65 = wire(&[path_of(&other.id(), 800_000)], &[(&other, Some(0))]);
+        let unlatched_64 = wire(
+            &[path_of(&grand.id(), 800_000), path_of(&small.id(), 800_001)],
+            &[(&grand, Some(0)), (&small, Some(1))],
+        );
+        let s = run(&[
+            ("transactions", &subject, &honest, 0),
+            ("transactions", &other, &proven_65, 1),
+            ("pot_beefs", &other, &proven_65, 1),
+            ("transactions", &small, &unlatched_64, 0),
+        ]);
+        assert_eq!(
+            (s.false_claims, s.len64_latched, s.refusals),
+            (0, 0, 0),
+            "{:?}",
+            s.lines
+        );
+        assert!(s.summary_line().contains(" false_claim=0 len64_latched=0 "));
+        assert_eq!(s.verdict(), Ok(()));
+
+        // A false claim on an ANCESTOR's entry: no BUMP carries the parent.
+        let no_carrier = wire(
+            &bumps[..1],
+            &[(&grand, Some(0)), (&parent, Some(0)), (&subject, None)],
+        );
+        // The parent names another BUMP than the one that carries it: the
+        // walk's read takes the body, the roots check refuses the entry.
+        let misnamed = wire(
+            &bumps,
+            &[(&grand, Some(0)), (&parent, Some(0)), (&subject, None)],
+        );
+        assert!(beef_limits::false_proof_claim_of(&no_carrier).is_some());
+        assert!(beef_limits::false_proof_claim_of(&misnamed).is_none());
+        assert!(beef_limits::false_proof_claim_of(&honest).is_none());
+        let s = run(&[
+            ("transactions", &subject, &no_carrier, 0),
+            ("pot_beefs", &subject, &misnamed, 0),
+            ("transactions", &other, &proven_65, 1),
+        ]);
+        assert_eq!((s.false_claims, s.len64_latched), (2, 0), "{:?}", s.lines);
+        let named = |line: &str| s.lines.iter().any(|l| l.starts_with(line));
+        assert!(
+            named(&format!(
+                "FALSE-CLAIM table=transactions key={} kind=false_claim door=refused detail=1 entry name a BUMP that does not carry the txid; the first: {} names BUMP 0",
+                subject.id(),
+                parent.id()
+            )),
+            "{:?}",
+            s.lines
+        );
+        assert!(
+            named(&format!(
+                "FALSE-CLAIM table=pot_beefs key={} kind=false_claim door=reads",
+                subject.id()
+            )),
+            "{:?}",
+            s.lines
+        );
+        assert!(s.summary_line().contains(" false_claim=2 len64_latched=0 "));
+        let failed = s.verdict().expect_err("a false claim fails the run");
+        assert!(
+            failed.contains(
+                "2 bodies holding a false proof claim, 0 latched rows of exactly 64 bytes"
+            ),
+            "{failed}"
+        );
+
+        // A LATCHED row of exactly 64 bytes, in each table.
+        let s = run(&[
+            ("transactions", &small, &unlatched_64, 1),
+            ("pot_beefs", &small, &unlatched_64, 1),
+            ("transactions", &other, &proven_65, 1),
+        ]);
+        assert_eq!((s.false_claims, s.len64_latched), (0, 2), "{:?}", s.lines);
+        for table in ["transactions", "pot_beefs"] {
+            assert!(
+                s.lines.iter().any(|l| l
+                    == &format!(
+                        "LEN64-LATCHED table={table} key={} kind=len64_latched detail=the row is latched proven and its own entry is exactly 64 bytes and names a BUMP",
+                        small.id()
+                    )),
+                "{:?}",
+                s.lines
+            );
+        }
+        assert!(s.summary_line().contains(" false_claim=0 len64_latched=2 "));
+        assert!(s
+            .verdict()
+            .expect_err("a latched 64-byte row fails the run")
+            .contains("2 latched rows of exactly 64 bytes"));
+        // The printed run reads the same verdict.
+        let whole = include_str!("stored_rows.rs");
+        let verdict = &whole[whole.find("pub(crate) fn verdict(").unwrap()..];
+        let verdict = &verdict[..verdict.find("Ok(())").unwrap()];
+        assert!(
+            verdict.contains("self.false_claims == 0")
+                && verdict.contains("self.len64_latched == 0")
+        );
     }
 
     /// An export as `wrangler d1 export` writes it (the schema, then one

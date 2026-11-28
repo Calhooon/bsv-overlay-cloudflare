@@ -3669,6 +3669,9 @@ pub async fn arc_ingest(
             .await;
 
     if let Some(db) = ops_db {
+        if pot.spender_ambiguous {
+            crate::ops::bump_counter(db, crate::ops::COUNTER_ARC_INGEST_AMBIGUOUS_SPENDER, 1).await;
+        }
         if pot.spends_reanchored > 0 {
             crate::ops::bump_counter(
                 db,

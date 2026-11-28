@@ -4678,6 +4678,7 @@ impl<'a> GASPSync<'a> {
                 }
             }
         }
+        unprove_ambiguous_node(&mut node);
         self.root_proofs
             .borrow_mut()
             .insert(node.graph_id.clone(), node.proof.is_some());
@@ -4934,7 +4935,8 @@ impl<'a> GASPSync<'a> {
 
     /// The node of `item`, fetched: append it to the graph and name its
     /// needed inputs.
-    async fn absorb(&self, item: &PendingInput, node: GASPNode) -> Result<StepOut, GASPError> {
+    async fn absorb(&self, item: &PendingInput, mut node: GASPNode) -> Result<StepOut, GASPError> {
+        unprove_ambiguous_node(&mut node);
         // Key by the node's own TXID (computed from raw_tx), NOT graph_id (which
         // is constant across a whole graph) and NOT the raw_tx hex. Mirrors TS
         // @bsv/gasp processIncomingNode: nodeId = `${computeTXID(rawTx)}.${oi}`
@@ -5171,6 +5173,21 @@ pub enum GASPError {
     /// Generic error.
     #[error("{0}")]
     Other(String),
+}
+
+/// THE 64-BYTE RULE at the peer-sync walk
+/// ([`crate::beef_limits::is_ambiguous_merkle_leaf`], CVE-2017-12842): a
+/// node whose raw transaction is exactly 64 bytes is never proven by the
+/// path a peer serves with it. Its proof is dropped as it arrives, so the
+/// walk treats it as it treats an UNPROVEN node (every input requested, each
+/// an SPV necessity, within the walk's budgets), the graph's assembly
+/// carries its sources, and the anchor judges it by its scripts as the
+/// submit's walk does. Measured by the hex's length (a raw that is not hex
+/// fails its parse later, as before).
+fn unprove_ambiguous_node(node: &mut GASPNode) {
+    if node.proof.is_some() && crate::beef_limits::hex_is_ambiguous_merkle_leaf(&node.raw_tx) {
+        node.proof = None;
+    }
 }
 
 // ============================================================================

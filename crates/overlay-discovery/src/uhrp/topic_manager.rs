@@ -992,7 +992,10 @@ mod tests {
         use std::{collections::HashMap, rc::Rc};
         let key = PrivateKey::from_hex(&format!("{:064x}", 7)).unwrap();
         let mut nodes = Vec::new();
-        let mut tracker = bsv_rs::transaction::MockChainTracker::new(10);
+        // The nodes' one-leaf proofs sit at offset 0 (a coinbase's place): the
+        // tip past their 100 blocks, which the engine's walk reads
+        // (GHSA-grrj-gwrr-v7r3; it was 10).
+        let mut tracker = bsv_rs::transaction::MockChainTracker::new(110);
         for (i, expiry) in [1, u64::MAX, 2].into_iter().enumerate() {
             let raw = format!(
                 "0100000001{}0000000000ffffffff010100000000000000015100000000",
@@ -1109,7 +1112,10 @@ mod tests {
         use std::{collections::HashMap, rc::Rc};
         let key = PrivateKey::from_hex(&format!("{:064x}", 7)).unwrap();
         let mut nodes = Vec::new();
-        let mut tracker = bsv_rs::transaction::MockChainTracker::new(10);
+        // The nodes' one-leaf proofs sit at offset 0 (a coinbase's place): the
+        // tip past their 100 blocks, which the engine's walk reads
+        // (GHSA-grrj-gwrr-v7r3; it was 10).
+        let mut tracker = bsv_rs::transaction::MockChainTracker::new(110);
         for (i, expiry) in [1, u64::MAX, 2].into_iter().enumerate() {
             let raw = format!(
                 "0100000001{}0000000000ffffffff010100000000000000015100000000",

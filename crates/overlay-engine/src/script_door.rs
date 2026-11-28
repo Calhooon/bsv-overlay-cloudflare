@@ -387,6 +387,115 @@ pub(crate) fn script_parse_charge(unlocking: &[u8], locking: &[u8]) -> u64 {
         )
 }
 
+/// The serialized length at which a transaction cannot be told from an
+/// inner node of a block's merkle tree (two 32-byte child hashes, hashed the
+/// way a txid is): 64 bytes (CVE-2017-12842; bsv-rs 0.8.15,
+/// GHSA-jjhc-7hvh-c3hm). Public through
+/// [`crate::beef_limits::AMBIGUOUS_MERKLE_LEAF_LEN`].
+pub const AMBIGUOUS_MERKLE_LEAF_LEN: usize = 64;
+
+/// THE 64-BYTE RULE, the one predicate of this repository (public through
+/// [`crate::beef_limits::is_ambiguous_merkle_leaf`], which the workers call):
+/// a merkle path proves that a 32-byte hash is in a block, and a transaction
+/// of exactly this length has the size of an inner node, so a path over a
+/// tree of another depth can carry its txid. Such a transaction is never
+/// TRUSTED, served or latched as proven by a path: where this code reads
+/// its bytes it is judged as an unproven transaction (the rule of
+/// `Transaction::verify` in bsv-rs 0.8.15, the advisory's). Not a refusal of
+/// the length: an honest holder of such a transaction supplies its input's
+/// source, as for any unproven transaction.
+pub fn is_ambiguous_merkle_leaf(serialized_len: usize) -> bool {
+    serialized_len == AMBIGUOUS_MERKLE_LEAF_LEN
+}
+
+/// [`is_ambiguous_merkle_leaf`] of a parsed transaction. Only a transaction
+/// of one input and one output can be 64 bytes (60 bytes of frame and four
+/// of scripts; a second input or output passes 64), so no other is
+/// serialized to be measured.
+pub fn tx_is_ambiguous_merkle_leaf(tx: &bsv_rs::transaction::Transaction) -> bool {
+    tx.inputs.len() == 1 && tx.outputs.len() == 1 && is_ambiguous_merkle_leaf(tx.to_binary().len())
+}
+
+/// [`is_ambiguous_merkle_leaf`] of a BEEF entry: its raw bytes where the
+/// BEEF holds them, else its parse; a txid-only entry has no bytes to
+/// measure and is never one.
+pub fn entry_is_ambiguous_merkle_leaf(entry: &bsv_rs::transaction::BeefTx) -> bool {
+    match entry.raw_tx() {
+        Some(raw) => is_ambiguous_merkle_leaf(raw.len()),
+        None => entry.tx().is_some_and(tx_is_ambiguous_merkle_leaf),
+    }
+}
+
+/// The words of a FALSE PROOF CLAIM: an entry that names BUMP `named` while
+/// that BUMP does not carry its txid at level 0 (or is not in the BEEF). One
+/// spelling for the walk, the roots check and the structural hatch: the
+/// bad-proof refusal, whatever the entry's length and before the 64-byte
+/// rule is asked.
+pub(crate) fn false_proof_claim_words(txid: &str, named: u64) -> String {
+    format!(
+        "invalid merkle path for transaction {txid}: its entry names BUMP {named}, which does \
+         not carry its txid"
+    )
+}
+
+/// The BUMP `txid`'s own entry names when that BUMP does NOT carry `txid`
+/// at level 0 (`None`: it names none, or the one it names carries it). One
+/// streaming pass that keeps the positions of the BUMPs carrying `txid` and
+/// nothing else; asked only for an entry the 64-byte rule meets, so the false
+/// claim is refused before the length rule. The walk read these bytes
+/// already, so the stream refuses none of them here.
+fn misnamed_bump(beef_bytes: &[u8], txid: &Hash32) -> Option<u64> {
+    let mut carrying: Vec<u64> = Vec::new();
+    let mut position: u64 = 0;
+    let mut named: Option<u64> = None;
+    let mut stream = BeefStream::new(beef_bytes);
+    loop {
+        match stream.next_element() {
+            Ok(Some(Element::Bump(bump))) => {
+                if bump.proven().any(|h| h == txid) {
+                    carrying.push(position);
+                }
+                position += 1;
+            }
+            Ok(Some(Element::Tx {
+                txid: id,
+                bump_index,
+                ..
+            })) if id == *txid => named = bump_index,
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => break,
+        }
+    }
+    named.filter(|n| !carrying.contains(n))
+}
+
+/// The FALSE PROOF CLAIM the walk's own read of these bytes refuses the body
+/// for, in the claim's words (the walk's index read: an entry, reached or not,
+/// that names a BUMP the BEEF does not hold, or a BUMP index while no BUMP of
+/// the BEEF carries its txid). `None`: the read finds none, or the bytes do
+/// not read (that is the parse's refusal, not this one). For a reader of
+/// bytes at rest: a stored body this names answers the bad-proof refusal
+/// when it is replayed through a walking door.
+#[must_use]
+pub fn false_proof_claim_of(beef_bytes: &[u8]) -> Option<String> {
+    match DoorIndex::read(beef_bytes) {
+        Err(EngineError::ScriptWalkInconclusive { reason, .. }) => Some(reason),
+        _ => None,
+    }
+}
+
+/// The words a walk's fault carries when the transaction it stopped at
+/// carries a merkle path that was not used because of its length
+/// ([`is_ambiguous_merkle_leaf`]). One spelling: the walk writes them, the
+/// roots check writes them, the GASP anchor reads nothing from them (the
+/// fault is a refusal there like any structural one).
+pub(crate) fn ambiguous_leaf_words(txid: &str) -> String {
+    format!(
+        "transaction {txid} serializes to exactly {AMBIGUOUS_MERKLE_LEAF_LEN} bytes, the size \
+         of a merkle inner node, so its merkle path is not taken as proof (CVE-2017-12842)"
+    )
+}
+
 /// Where a raw transaction lies in the body.
 #[derive(Debug, Clone, Copy)]
 struct Place {
@@ -410,6 +519,7 @@ struct DoorIndex {
 impl DoorIndex {
     fn read(beef_bytes: &[u8]) -> Result<Self, EngineError> {
         let mut index = Self::default();
+        let mut bumps: u64 = 0;
         let mut stream = BeefStream::new(beef_bytes);
         while let Some(element) = stream
             .next_element()
@@ -417,6 +527,7 @@ impl DoorIndex {
         {
             match element {
                 Element::Bump(bump) => {
+                    bumps += 1;
                     let old = bump.block_height < GENESIS_HEIGHT;
                     for txid in bump.proven() {
                         if index.proven.insert(*txid) && old {
@@ -425,8 +536,30 @@ impl DoorIndex {
                     }
                 }
                 Element::Tx {
-                    offset, txid, body, ..
+                    offset,
+                    txid,
+                    bump_index,
+                    body,
                 } => {
+                    // A FALSE PROOF CLAIM, refused before the length rule and
+                    // whatever the length: an entry that names a BUMP which
+                    // is not in the BEEF, or a BUMP index while no BUMP of
+                    // the BEEF carries its txid, names a proof that does not
+                    // prove it.
+                    // A BUMP index naming another BUMP than the one that
+                    // carries the txid is refused where the path would be
+                    // used: the roots check, and the walk for a 64-byte entry
+                    // ([`misnamed_bump`]).
+                    if let Some(named) = bump_index {
+                        if named >= bumps || !index.proven.contains(&txid) {
+                            let id = display_hex(&txid);
+                            return Err(EngineError::ScriptWalkInconclusive {
+                                at_txid: id.clone(),
+                                subject_judged: false,
+                                reason: false_proof_claim_words(&id, named),
+                            });
+                        }
+                    }
                     if let Ok(offset) = usize::try_from(offset) {
                         index.txs.entry(txid).or_insert(Place {
                             offset,
@@ -446,6 +579,25 @@ impl DoorIndex {
     fn heap_bytes(&self) -> usize {
         self.txs.capacity() * (std::mem::size_of::<(Hash32, Place)>() + 1)
             + self.proven.capacity() * (std::mem::size_of::<Hash32>() + 1)
+    }
+
+    /// Whether a BUMP of the BEEF carries `txid` AND that path is taken as
+    /// proof. A transaction that serializes to exactly
+    /// [`AMBIGUOUS_MERKLE_LEAF_LEN`] bytes is never proven by a path
+    /// ([`DoorIndex::ambiguous`]): the walk judges it as an unproven
+    /// transaction, its inputs' sources required and its scripts run.
+    fn path_trusted(&self, txid: &Hash32) -> bool {
+        self.proven.contains(txid) && !self.ambiguous(txid)
+    }
+
+    /// A transaction a BUMP carries whose raw bytes are exactly
+    /// [`AMBIGUOUS_MERKLE_LEAF_LEN`] long: its path is not used.
+    fn ambiguous(&self, txid: &Hash32) -> bool {
+        self.proven.contains(txid)
+            && self
+                .txs
+                .get(txid)
+                .is_some_and(|place| is_ambiguous_merkle_leaf(place.len))
     }
 
     fn raw<'a>(&self, beef_bytes: &'a [u8], txid: &Hash32) -> Option<&'a [u8]> {
@@ -737,13 +889,26 @@ pub(crate) fn walk_trusting(
                 format!("transaction {txid} is not in the BEEF"),
             ));
         };
-        if index.proven.contains(&wire_txid) {
+        if index.path_trusted(&wire_txid) {
             // 'scripts only': a proven transaction is trusted as-is, no root
             // computed, no tracker asked. The caller's bar is the network's
             // acceptance, never this proof. The engine's submit asks the
             // tracker for its root once the walk passed (bsv-low #592).
             trace.proven.push(txid);
             continue;
+        }
+        // A transaction of exactly 64 bytes that a BUMP carries: its path is
+        // not used ([`is_ambiguous_merkle_leaf`]); it is judged below as
+        // unproven, and a fault at it says why its path did not stand.
+        let ambiguous = index.ambiguous(&wire_txid);
+        // The false proof claim before the length rule: a 64-byte entry
+        // whose named BUMP does not carry it is the bad-proof refusal, not an
+        // unproven transaction to be judged by its sources.
+        if let Some(named) = ambiguous
+            .then(|| misnamed_bump(beef_bytes, &wire_txid))
+            .flatten()
+        {
+            return Err(fault(&txid, judged, false_proof_claim_words(&txid, named)));
         }
 
         // Unproven: the value rule and every input's script, sources by txid.
@@ -762,11 +927,12 @@ pub(crate) fn walk_trusting(
         let mut input_total: u64 = 0;
         for (vin, input) in tx.inputs.iter().enumerate() {
             let Some(source_raw) = index.raw(beef_bytes, &input.prev) else {
-                return Err(fault(
-                    &txid,
-                    judged,
-                    format!("input {vin} of transaction {txid} has no source transaction"),
-                ));
+                let mut reason =
+                    format!("input {vin} of transaction {txid} has no source transaction");
+                if ambiguous {
+                    reason = format!("{reason}: {}", ambiguous_leaf_words(&txid));
+                }
+                return Err(fault(&txid, judged, reason));
             };
             let source_output = if let Some(offsets) = sources.get(&input.prev) {
                 offsets.get(input.vout as usize).copied()
@@ -800,7 +966,7 @@ pub(crate) fn walk_trusting(
                     format!("satoshi total overflows in transaction {txid}"),
                 )
             })?;
-            if index.proven.contains(&input.prev) {
+            if index.path_trusted(&input.prev) {
                 trace.proven_sources.push(display_hex(&input.prev));
             }
             let unlocking_bytes = &raw[input.script.clone()];
@@ -827,7 +993,7 @@ pub(crate) fn walk_trusting(
             if let Some(why) = era_decline(
                 unlocking_bytes,
                 locking_bytes,
-                index.proven.contains(&input.prev),
+                index.path_trusted(&input.prev),
                 index.pre_genesis.contains(&input.prev),
             ) {
                 return Err(EngineError::ScriptWalkOverBudget {
@@ -1033,7 +1199,7 @@ fn first_not_push_only(
     let mut seen = trusted.clone();
     let mut queue: Vec<Hash32> = vec![subject];
     while let Some(wire_txid) = queue.pop() {
-        if !seen.insert(wire_txid) || index.proven.contains(&wire_txid) {
+        if !seen.insert(wire_txid) || index.path_trusted(&wire_txid) {
             continue;
         }
         let tx = index.raw(beef_bytes, &wire_txid).and_then(|raw| {

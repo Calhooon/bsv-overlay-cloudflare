@@ -441,8 +441,26 @@ pub fn proof_of_held_beef(txid: &str, beef: Option<Vec<u8>>) -> Option<Proof> {
     .and_then(|tx| tx.merkle_path.clone())
     .and_then(|path| Proof::new(txid, path).ok())
 }
-/// Read held bytes only: absence is no evidence and never a terminal word.
-pub async fn held_proof(env: &worker::Env, txid: &str) -> worker::Result<(bool, Option<Proof>)> {
+/// PURE: whether the subject's held raw is exactly 64 bytes (THE 64-BYTE RULE,
+/// `overlay_engine::beef_limits::tx_is_ambiguous_merkle_leaf`, CVE-2017-12842).
+/// Such a subject is never stored `mined` on the word of a merkle path: no path
+/// (pushed, re-asked or held) is stepped as its evidence, so its word stays at
+/// the hint tier (`seen` on a broadcaster's word). Bytes that do not read are
+/// `false` (a subject the host cannot measure is not this shape).
+pub fn held_beef_is_ambiguous(txid: &str, beef: &[u8]) -> bool {
+    overlay_engine::beef_limits::subject_from_beef(
+        beef,
+        Some(txid),
+        &overlay_engine::beef_limits::STORED_BEEF_LIMITS,
+    )
+    .is_ok_and(|tx| overlay_engine::beef_limits::tx_is_ambiguous_merkle_leaf(&tx))
+}
+/// Read held bytes only: absence is no evidence and never a terminal word. The third answer: the held subject is
+/// exactly 64 bytes ([`held_beef_is_ambiguous`]), so no merkle path is its proof.
+pub async fn held_proof(
+    env: &worker::Env,
+    txid: &str,
+) -> worker::Result<(bool, Option<Proof>, bool)> {
     let db = env.d1("OVERLAY_DB")?;
     for sql in HELD_PROOF_READS {
         if let Some(row) = db
@@ -451,10 +469,14 @@ pub async fn held_proof(env: &worker::Env, txid: &str) -> worker::Result<(bool, 
             .counted_first::<BeefRow>()
             .await?
         {
-            return Ok((true, proof_of_held_beef(txid, row.beef)));
+            let ambiguous = row
+                .beef
+                .as_deref()
+                .is_some_and(|bytes| held_beef_is_ambiguous(txid, bytes));
+            return Ok((true, proof_of_held_beef(txid, row.beef), ambiguous));
         }
     }
-    Ok((false, None))
+    Ok((false, None, false))
 }
 /// PURE (bsv-low #621, L5): the source and time of a `seen` event's hint. The overlay's latch ships
 /// `{source, at}` (`ops::latch_network_seen`): a broadcaster's name (`arcade`, `taal`, `gorillapool`; anything else,
@@ -615,8 +637,11 @@ async fn event_held(
             .step(&params, &empty, Input::Host(HostAction::SpendAttempt))
             .expect("owed input reask");
     }
-    let (held, proof) = if kind == "proof" {
-        (true, None)
+    // A `proof` event reads the held bytes for their length alone (THE 64-BYTE RULE): one read, the bytes the
+    // other kinds read.
+    let (held, proof, ambiguous) = if kind == "proof" {
+        let (_, _, ambiguous) = held_proof(env, txid).await?;
+        (true, None, ambiguous)
     } else {
         held_proof(env, txid).await?
     };
@@ -664,6 +689,8 @@ async fn event_held(
         }
     }
     let pushed = pushed_proof(txid, callback);
+    // THE 64-BYTE RULE: a held subject of exactly 64 bytes takes no path as evidence (pushed, held or re-asked).
+    let pushed = pushed.filter(|_| !ambiguous);
     let mut checked = false;
     for proof in [pushed, proof].into_iter().flatten() {
         let headers = super::headers(env, &[proof.height()]).await;
@@ -675,7 +702,7 @@ async fn event_held(
             break;
         }
     }
-    if !checked && hook_may_reask(kind, state.reask().is_some()) {
+    if !checked && !ambiguous && hook_may_reask(kind, state.reask().is_some()) {
         super::pacing::begin_tick(now / 900);
         let proof = super::execute_reask(
             txid,
@@ -1366,5 +1393,79 @@ mod budget_pins {
             !hydrate.contains("runtime::event("),
             "the owed judge's read still writes a word"
         );
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod cb100cf_pins {
+    use bsv_rs::script::{LockingScript, Script, UnlockingScript};
+    use bsv_rs::transaction::{
+        Beef, MerklePath, MerklePathLeaf, Transaction, TransactionInput, TransactionOutput,
+    };
+
+    /// One input (an empty unlock) and one output under a lock of `lock_len` bytes: `60 + lock_len` bytes.
+    fn tx_of(lock_len: usize) -> Transaction {
+        let mut tx = Transaction::new();
+        let mut input = TransactionInput::new("aa".repeat(32), 0);
+        input.unlocking_script = Some(UnlockingScript::from_script(Script::new()));
+        tx.inputs.push(input);
+        let mut lock = vec![0x61; lock_len - 1];
+        lock.push(0x51);
+        tx.outputs.push(TransactionOutput::new(
+            1_000,
+            LockingScript::from_binary(&lock).unwrap(),
+        ));
+        tx
+    }
+
+    /// COINBASE-100-C-FOLD: the tracker host's word ingest. A held subject of exactly 64 bytes is never
+    /// stored `mined` on the word of a path: `held_beef_is_ambiguous` says so from the held bytes (proven or not), so
+    /// the event steps no path (pushed, held or re-asked) as its evidence and its word stays at the hint tier. 63 and
+    /// 65 bytes are not this shape; bytes that do not read are not either. The event reads it and gates both roads.
+    #[test]
+    fn cb100cf_a_held_64_byte_subject_takes_no_path_as_evidence() {
+        for len in [63usize, 64, 65] {
+            let tx = tx_of(len - 60);
+            assert_eq!(tx.to_binary().len(), len);
+            for proven in [false, true] {
+                let mut beef = Beef::new();
+                let at = proven.then(|| {
+                    beef.merge_bump(
+                        MerklePath::new(
+                            900_000,
+                            vec![vec![
+                                MerklePathLeaf::new(0, "ee".repeat(32)),
+                                MerklePathLeaf::new_txid(1, tx.id()),
+                            ]],
+                        )
+                        .unwrap(),
+                    )
+                });
+                beef.merge_raw_tx(tx.to_binary(), at);
+                let bytes = beef.to_binary();
+                assert_eq!(
+                    super::held_beef_is_ambiguous(&tx.id(), &bytes),
+                    len == 64,
+                    "{len} bytes, proven {proven}"
+                );
+                if len == 64 {
+                    assert!(
+                        super::proof_of_held_beef(&tx.id(), Some(bytes)).is_none(),
+                        "no held path either"
+                    );
+                }
+            }
+        }
+        assert!(!super::held_beef_is_ambiguous(
+            &"aa".repeat(32),
+            b"not a beef"
+        ));
+        let runtime = include_str!("runtime.rs");
+        let held = &runtime[runtime.find("async fn event_held(").unwrap()..];
+        let held = &held[..held.find("\npub async fn ingest(").unwrap()];
+        assert!(held.contains("let pushed = pushed.filter(|_| !ambiguous);"));
+        assert!(held.contains("if !checked && !ambiguous && hook_may_reask("));
+        assert!(held.contains("let (_, _, ambiguous) = held_proof(env, txid).await?;"));
     }
 }
