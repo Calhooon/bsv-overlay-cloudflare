@@ -8,15 +8,17 @@ D1 storage, queues and scheduled work. Compatibility witnesses live in
 
 ## Install and workspace layout
 
-The five published crates are all **0.1.0**, on **bsv-rs 0.4.5**. Add the crate
-needed by your application from its Cargo project directory:
+The five published crates share one version; [CHANGELOG.md](CHANGELOG.md) names
+the current release, what it breaks for a consumer, and the bsv-rs line it
+builds on. Add the crate needed by your application from its Cargo project
+directory:
 
 ```sh
-cargo add bsv-overlay-engine@=0.1.0
-cargo add bsv-overlay-discovery@=0.1.0
-cargo add bsv-low-proof-replay@=0.1.0
-cargo add bsv-worker-build-info@=0.1.0
-cargo add bsv-overlay-cloudflare@=0.1.0
+cargo add bsv-overlay-engine
+cargo add bsv-overlay-discovery
+cargo add bsv-low-proof-replay
+cargo add bsv-worker-build-info
+cargo add bsv-overlay-cloudflare
 ```
 
 | Crate | Role | Source |
@@ -31,8 +33,9 @@ There are two workspaces and two lockfiles. [Cargo.toml](Cargo.toml) contains
 the engine, discovery, integration tests and parity harness.
 [workers/Cargo.toml](workers/Cargo.toml) contains the deployable Workers and
 shared replay/build crates. This separation keeps a library consumer independent
-of Worker tooling. Both now resolve without sibling checkouts; both pin bsv-rs
-exactly, and the workspace consistency check keeps their shared versions equal.
+of Worker tooling. Both resolve without sibling checkouts; both name the same
+bsv-rs requirement, and the workspace consistency check keeps their shared
+entries equal.
 A root workspace test does not test the Workers workspace.
 
 ## Build and gate
