@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-For a consumer: this release changes the shape of the walk budget and its limbs, and marks them `#[non_exhaustive]` so that a later limb or budget field is additive. Every crate still requires bsv-rs `"0.8.12"` by caret.
+## [0.5.0] - 2026-11-29
+
+For a consumer: this release changes the shape of the walk budget and its limbs, and marks them `#[non_exhaustive]` so that a later limb or budget field is additive. Every crate still requires bsv-rs `"0.8.12"` by caret. Three verification rules change a verdict (the coinbase's 100 blocks, the 64-byte transaction, the false proof claim: each refuses or leaves unproven a body the engine admitted or marked proven before), and an operator, once after the upgrade, calls `POST /internal/reorg` over the stored height window until it answers drained (the entry "A stored transaction is marked proven only by the proof verified for it" below).
 
 Breaking (each found by `cargo semver-checks` against the published 0.4.0, and the edit a consumer makes):
 - `bsv-overlay-engine`: `engine::DoorBudget` is `#[non_exhaustive]` and has a new field, `max_proof_nodes`. A struct literal outside the crate, with or without `..DoorBudget::DEFAULT`, no longer compiles: build the budget as `DoorBudget::DEFAULT` and its new `const` setters, one per field, `with_memory_limit`, `with_max_work_bytes`, `with_sig_check_floor`, `with_max_memory_bytes` and `with_max_proof_nodes` (for example `DoorBudget::DEFAULT.with_max_memory_bytes(1024)`). A struct pattern on `DoorBudget` outside the crate adds `..`. Reading a field is unchanged.
