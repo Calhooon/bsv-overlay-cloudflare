@@ -216,6 +216,14 @@ pub const UPDATE_TX_BEEF_SQL: &str =
              CASE WHEN ?3 = 1 THEN NULL ELSE (SELECT retired_ms FROM transactions WHERE txid = ?1) END, \
              CASE WHEN ?3 = 1 THEN NULL ELSE (SELECT retired_reason FROM transactions WHERE txid = ?1) END, ?4, COALESCE((SELECT admission_origin FROM transactions WHERE txid=?1), 'submit'))";
 
+/// The consumed-by write-back of an ANCESTOR's proof (lane COINBASE-100,
+/// Part B): the row's bytes alone, its `has_proof`, `proofHeight` and
+/// retire columns kept as they were (a bump the row's BEEF already carried
+/// for itself was not verified by this write). Binds: ?1 txid, ?2 beef. A row
+/// that is gone is not created.
+pub const UPDATE_TX_BEEF_KEEPING_PROOF_SQL: &str =
+    "UPDATE transactions SET beef = ?2 WHERE txid = ?1";
+
 /// The revalidation sweep's transactions leg (bsv-low M19 round 2, review
 /// M4): PROVEN rows anchored in a height window, newest first, keyed by
 /// rowid for the cursor; backed by `idx_transactions_proven_height`. Bind
@@ -504,6 +512,20 @@ impl D1Storage {
         }
     }
 
+    /// The latch `update_transaction_beef` binds (`?3`, `?4` of
+    /// `UPDATE_TX_BEEF_SQL`): `txid`'s OWN bump in `beef`, its flag and the
+    /// height it anchors (bsv-low M19 round 2, review M4). One function: the
+    /// write and its pins read it.
+    pub(crate) fn stitch_latch(txid: &str, beef: &[u8]) -> (i64, Option<f64>) {
+        let has_proof = i64::from(Self::beef_has_proof(txid, beef));
+        let proof_height = if has_proof == 1 {
+            overlay_discovery::pot::storage::pot_beef_bump_height(txid, beef).map(|h| h as f64)
+        } else {
+            None
+        };
+        (has_proof, proof_height)
+    }
+
     /// Parse a serialized BEEF and report whether it carries a merkle proof for
     /// `txid` (the tx's OWN proof, not an ancestor's). Used to keep the
     /// `transactions.has_proof` flag accurate on every BEEF write so the
@@ -714,20 +736,18 @@ impl Storage for D1Storage {
     }
 
     async fn update_transaction_beef(&self, txid: &str, beef: &[u8]) -> Result<(), StorageError> {
-        // This is the proof-completion STITCH write-back — every caller
-        // (`handle_new_merkle_proof` via the `/arc-ingest` callback and the
-        // `complete_missing_proofs` cron) has ALREADY chaintracks-verified the
-        // bump before it reaches here, so the bump stitched into `beef` is a
-        // fact. It is therefore SAFE to latch has_proof from it (this is how a
-        // row legitimately flips proofless → proven). Contrast `insert_output`,
-        // which is the untrusted ADMIT path and always writes has_proof = 0.
-        let has_proof = i64::from(Self::beef_has_proof(txid, beef));
-        // bsv-low M19 round 2 (review M4): the anchor the stitched bump names
-        let proof_height = if has_proof == 1 {
-            overlay_discovery::pot::storage::pot_beef_bump_height(txid, beef).map(|h| h as f64)
-        } else {
-            None
-        };
+        // This is the proof-completion STITCH write-back of `txid`'s OWN
+        // proof: every caller (`handle_new_merkle_proof`'s subject write via
+        // the `/arc-ingest` callback, and `land_peer_proof`) has ALREADY
+        // verified the bump for `txid` and calls here only when the stitch
+        // ATTACHED it to `txid` (lane COINBASE-100, Part B), so `txid`'s own
+        // bump in `beef` is the verified one. It is therefore SAFE to latch
+        // has_proof from it (this is how a row legitimately flips proofless →
+        // proven). A row rewritten for an ANCESTOR's proof goes through
+        // `update_transaction_beef_keeping_proof`, which latches nothing.
+        // Contrast `insert_output`, the untrusted ADMIT path, which always
+        // writes has_proof = 0.
+        let (has_proof, proof_height) = Self::stitch_latch(txid, beef);
 
         // INSERT OR REPLACE — txid is PRIMARY KEY, so this upserts.
         // created_at is preserve-or-stamp (#228): the stitch keeps the row's
@@ -751,6 +771,21 @@ impl Storage for D1Storage {
             crate::owed_events::note("beef", txid);
         }
         Ok(())
+    }
+
+    async fn update_transaction_beef_keeping_proof(
+        &self,
+        txid: &str,
+        beef: &[u8],
+    ) -> Result<(), StorageError> {
+        // An ancestor's proof stitched in: the bytes alone (lane
+        // COINBASE-100, Part B). No proof moved for `txid`, so no owed event.
+        Query::new(UPDATE_TX_BEEF_KEEPING_PROOF_SQL)
+            .bind(txid)
+            .bind(beef)
+            .execute(&self.db)
+            .await
+            .map_err(d1_err)
     }
 
     async fn mark_transaction_proven_at(
@@ -2491,5 +2526,236 @@ mod tests {
         assert_eq!(sqls(&output, false)[1], INSERT_OUTPUT_TX_SQL);
         output.beef = None;
         assert_eq!(sqls(&output, true).len(), 1);
+    }
+    /// Lane COINBASE-100, Part B: a stored row is marked proven only by the
+    /// proof verified for it. Over the SHIPPED statements under real SQLite,
+    /// with the engine's own stitch: (a) a consuming row Y whose stored BEEF
+    /// carries an UNVERIFIED own bump, its parent X's proof completed: X is
+    /// latched by `UPDATE_TX_BEEF_SQL` at its height, Y's write-back
+    /// (`UPDATE_TX_BEEF_KEEPING_PROOF_SQL`) keeps Y's `has_proof` and
+    /// `proofHeight` and its BEEF carries X's path; (b) a pushed proof whose
+    /// leaf for the subject holds its hash without the txid flag is attached
+    /// and latched; (c) the premise: the latch `update_transaction_beef`
+    /// computes for Y's stitched bytes would have marked Y proven.
+    #[test]
+    fn cb100b_the_consuming_row_keeps_its_proof_state_real_sqlite() {
+        use bsv_rs::script::{LockingScript, Script, UnlockingScript};
+        use bsv_rs::transaction::{
+            Beef, MerklePath, MerklePathLeaf, Transaction, TransactionInput, TransactionOutput,
+        };
+        use overlay_engine::engine::Engine;
+        let conn = rusqlite::Connection::open_in_memory().expect("open in-memory sqlite");
+        for sql in crate::d1::OVERLAY_MIGRATIONS {
+            if let Err(e) = conn.execute_batch(sql) {
+                let msg = e.to_string().to_ascii_lowercase();
+                assert!(msg.contains("duplicate column"), "migration: {e}\n{sql}");
+            }
+        }
+        let lock =
+            LockingScript::from_hex("76a914000000000000000000000000000000000000000088ac").unwrap();
+        let tx_of = |salt: u8| {
+            let mut tx = Transaction::new();
+            tx.inputs.push(TransactionInput {
+                source_txid: Some(format!("{salt:02x}").repeat(32)),
+                source_output_index: 0,
+                unlocking_script: Some(UnlockingScript::from_script(Script::new())),
+                ..Default::default()
+            });
+            tx.outputs.push(TransactionOutput::new(1_000, lock.clone()));
+            tx
+        };
+        let path_of = |txid: &str, height: u32, flagged: bool| {
+            let subject = if flagged {
+                MerklePathLeaf::new_txid(0, txid.to_string())
+            } else {
+                MerklePathLeaf::new(0, txid.to_string())
+            };
+            MerklePath::new(
+                height,
+                vec![vec![subject, MerklePathLeaf::new_txid(1, "ee".repeat(32))]],
+            )
+            .unwrap()
+        };
+        let row = |txid: &str| -> (i64, Option<i64>, Vec<u8>) {
+            conn.query_row(
+                "SELECT has_proof, proofHeight, beef FROM transactions WHERE txid = ?1",
+                [txid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap()
+        };
+        let own_height = |beef: &[u8], txid: &str| {
+            let beef = Beef::from_binary(beef).unwrap();
+            let at = beef.find_txid(txid)?.bump_index()?;
+            beef.bumps.get(at).map(|b| b.block_height)
+        };
+
+        // (a)
+        let x = tx_of(0xaa);
+        let mut y = Transaction::new();
+        let mut input = TransactionInput::new(x.id(), 0);
+        input.unlocking_script = Some(UnlockingScript::from_script(Script::new()));
+        input.source_transaction = Some(Box::new(x.clone()));
+        y.inputs.push(input);
+        y.outputs.push(TransactionOutput::new(900, lock.clone()));
+        let (xid, yid) = (x.id(), y.id());
+        let y_beef = Engine::stitch_proof_into_stored_beef(
+            &y.to_beef(true).unwrap(),
+            &yid,
+            &path_of(&yid, 850_001, true),
+        )
+        .unwrap();
+        for (txid, beef) in [(&xid, x.to_beef(true).unwrap()), (&yid, y_beef.clone())] {
+            conn.execute(INSERT_OUTPUT_TX_SQL, rusqlite::params![txid, beef])
+                .unwrap();
+        }
+        assert_eq!(row(&yid).0, 0, "the admit path writes has_proof = 0");
+        let x_proof = path_of(&xid, 850_000, true);
+        let x_stitched =
+            Engine::stitch_proof_into_stored_beef(&x.to_beef(true).unwrap(), &xid, &x_proof)
+                .unwrap();
+        let (latch, height) = D1Storage::stitch_latch(&xid, &x_stitched);
+        conn.execute(
+            UPDATE_TX_BEEF_SQL,
+            rusqlite::params![xid, x_stitched, latch, height],
+        )
+        .unwrap();
+        assert_eq!((row(&xid).0, row(&xid).1), (1, Some(850_000)), "X latched");
+        let y_stitched = Engine::stitch_proof_into_stored_beef(&y_beef, &xid, &x_proof).unwrap();
+        // (c) the premise: the latch of Y's stitched bytes is Y's own
+        // unverified bump, which `update_transaction_beef` would latch.
+        assert_eq!(
+            D1Storage::stitch_latch(&yid, &y_stitched),
+            (1, Some(850_001.0))
+        );
+        conn.execute(
+            UPDATE_TX_BEEF_KEEPING_PROOF_SQL,
+            rusqlite::params![yid, y_stitched],
+        )
+        .unwrap();
+        let (y_flag, y_height, y_bytes) = row(&yid);
+        assert_eq!((y_flag, y_height), (0, None), "Y keeps its own proof state");
+        assert_eq!(
+            own_height(&y_bytes, &xid),
+            Some(850_000),
+            "Y carries X's path"
+        );
+
+        // (b)
+        let s = tx_of(0xcc);
+        let sid = s.id();
+        conn.execute(
+            INSERT_OUTPUT_TX_SQL,
+            rusqlite::params![sid, s.to_beef(true).unwrap()],
+        )
+        .unwrap();
+        let stitched = Engine::stitch_proof_into_stored_beef(
+            &s.to_beef(true).unwrap(),
+            &sid,
+            &path_of(&sid, 850_002, false),
+        )
+        .unwrap();
+        let (latch, height) = D1Storage::stitch_latch(&sid, &stitched);
+        conn.execute(
+            UPDATE_TX_BEEF_SQL,
+            rusqlite::params![sid, stitched, latch, height],
+        )
+        .unwrap();
+        assert_eq!(
+            (row(&sid).0, row(&sid).1),
+            (1, Some(850_002)),
+            "an unflagged leaf holding the subject is attached and latched"
+        );
+    }
+
+    /// Lane COINBASE-100-C-FOLD-2: the latch `update_transaction_beef` binds
+    /// (`stitch_latch`, into `UPDATE_TX_BEEF_SQL`, shipped, under real SQLite)
+    /// and the pot store's compaction gate (`pot_beef_has_proof`) take an
+    /// entry's BUMP index only when that BUMP carries its txid at level 0: a
+    /// row whose bytes make a FALSE PROOF CLAIM (the named BUMP past the
+    /// BEEF's, carrying another txid, or another BUMP carrying it) is written
+    /// `has_proof = 0` with no `proofHeight`; the honest claim latches.
+    #[test]
+    fn cb100f2_c_the_latch_never_takes_a_false_proof_claim_real_sqlite() {
+        use bsv_rs::script::{LockingScript, Script, UnlockingScript};
+        use bsv_rs::transaction::{
+            Beef, MerklePath, MerklePathLeaf, Transaction, TransactionInput, TransactionOutput,
+        };
+        let conn = rusqlite::Connection::open_in_memory().expect("open in-memory sqlite");
+        for sql in crate::d1::OVERLAY_MIGRATIONS {
+            if let Err(e) = conn.execute_batch(sql) {
+                let msg = e.to_string().to_ascii_lowercase();
+                assert!(msg.contains("duplicate column"), "migration: {e}\n{sql}");
+            }
+        }
+        let lock =
+            LockingScript::from_hex("76a914000000000000000000000000000000000000000088ac").unwrap();
+        let mut x = Transaction::new();
+        x.inputs.push(TransactionInput {
+            source_txid: Some("aa".repeat(32)),
+            source_output_index: 0,
+            unlocking_script: Some(UnlockingScript::from_script(Script::new())),
+            ..Default::default()
+        });
+        x.outputs.push(TransactionOutput::new(1_000, lock));
+        let xid = x.id();
+        let path = |txid: &str, height: u32| {
+            MerklePath::new(
+                height,
+                vec![vec![
+                    MerklePathLeaf::new_txid(0, txid.to_string()),
+                    MerklePathLeaf::new(1, "ee".repeat(32)),
+                ]],
+            )
+            .unwrap()
+        };
+        let naming = |bumps: &[MerklePath], named: Option<usize>| {
+            let mut beef = Beef::new();
+            beef.bumps.extend(bumps.iter().cloned());
+            beef.merge_raw_tx(x.to_binary(), named);
+            beef.to_binary()
+        };
+        let carrier = path(&xid, 850_000);
+        let elsewhere = path(&"dd".repeat(32), 850_001);
+        let shapes = [
+            ("names a BUMP past the BEEF's", naming(&[], Some(0)), None),
+            (
+                "no BUMP carries it",
+                naming(std::slice::from_ref(&elsewhere), Some(0)),
+                None,
+            ),
+            (
+                "another BUMP carries it",
+                naming(&[elsewhere.clone(), carrier.clone()], Some(0)),
+                None,
+            ),
+            (
+                "the named BUMP carries it",
+                naming(&[elsewhere, carrier], Some(1)),
+                Some(850_000),
+            ),
+        ];
+        for (what, bytes, height) in shapes {
+            let (latch, at) = D1Storage::stitch_latch(&xid, &bytes);
+            conn.execute(UPDATE_TX_BEEF_SQL, rusqlite::params![xid, bytes, latch, at])
+                .unwrap();
+            let row: (i64, Option<i64>) = conn
+                .query_row(
+                    "SELECT has_proof, proofHeight FROM transactions WHERE txid = ?1",
+                    [&xid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                row,
+                (i64::from(height.is_some()), height),
+                "{what}: the stored latch"
+            );
+            assert_eq!(
+                overlay_discovery::pot::storage::pot_beef_has_proof(&xid, &bytes),
+                height.is_some(),
+                "{what}: the pot store's compaction gate"
+            );
+        }
     }
 }

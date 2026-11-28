@@ -259,6 +259,11 @@ pub fn strip_bumps(beef_bytes: &[u8], subject: &str, refuted: &[usize]) -> Optio
             tx.set_bump_index(remap.get(i).copied().flatten());
         }
     }
+    // A 64-byte entry that still names a BUMP which does not carry its txid
+    // is a false proof claim: the stripped body is not served.
+    if beef_limits::holds_ambiguous_false_claim(&beef) {
+        return None;
+    }
     // Structural validity (bump/leaf consistency, dependency order; txid-only
     // entries tolerated as the format allows) …
     if !beef.is_valid(true) {
@@ -733,6 +738,57 @@ mod tests {
         assert!(!re.is_atomic(), "plain in, plain out");
         assert!(re.is_valid(false), "a verifier can walk it");
         assert_ne!(out, bytes);
+    }
+
+    /// PREP-051: a strip never serves a body whose 64-byte ancestor NAMES a
+    /// BUMP that does not carry it (a false proof claim), its source present:
+    /// the guard refuses, as for a body that does not verify. The same graph
+    /// with the 64-byte ancestor naming no BUMP is stripped and served.
+    #[test]
+    fn prep051_a_strip_never_serves_a_64_byte_ancestors_false_claim() {
+        let spending = |sources: &[(&str, u32)], lock_hex: &str| {
+            let mut s = String::from("01000000");
+            s.push_str(&format!("{:02x}", sources.len()));
+            for (txid, vout) in sources {
+                let mut prev = hex::decode(txid).unwrap();
+                prev.reverse();
+                s.push_str(&hex::encode(prev));
+                s.push_str(&hex::encode(vout.to_le_bytes()));
+                s.push_str("00ffffffff");
+            }
+            s.push_str("01");
+            s.push_str(&hex::encode(1000u64.to_le_bytes()));
+            s.push_str(lock_hex);
+            s.push_str("00000000");
+            Transaction::from_hex(&s).unwrap()
+        };
+        let gp = Transaction::from_hex(RAW_TX).unwrap();
+        let parent = spending(&[(&gp.id(), 0)], "0151");
+        let source = spending(&[(&"cc".repeat(32), 0)], "0151");
+        let small = spending(&[(&source.id(), 0)], "0461616151");
+        assert_eq!(small.to_binary().len(), 64);
+        let child = spending(&[(&parent.id(), 0), (&small.id(), 0)], "0151");
+        let body = |claim: bool| {
+            let mut beef = Beef::new();
+            let b_source = beef.merge_bump(single_leaf_bump(&source.id(), 965_600));
+            let b_parent = beef.merge_bump(single_leaf_bump(&parent.id(), 965_771));
+            let b_gp = beef.merge_bump(single_leaf_bump(&gp.id(), 965_700));
+            beef.merge_raw_tx(gp.to_binary(), Some(b_gp));
+            beef.merge_raw_tx(parent.to_binary(), Some(b_parent));
+            beef.merge_raw_tx(source.to_binary(), Some(b_source));
+            beef.merge_raw_tx(small.to_binary(), claim.then_some(b_source));
+            beef.merge_raw_tx(child.to_binary(), None);
+            (beef.to_binary(), b_parent)
+        };
+        let (claimed, refuted) = body(true);
+        assert_eq!(
+            strip_bumps(&claimed, &child.id(), &[refuted]),
+            None,
+            "a false claim on a 64-byte ancestor: never served"
+        );
+        let (unclaimed, refuted) = body(false);
+        let out = strip_bumps(&unclaimed, &child.id(), &[refuted]).expect("the control is served");
+        assert!(Beef::from_binary(&out).unwrap().is_valid(false));
     }
 
     /// The overlay's TRIMMED store (ancestry dropped once the proof

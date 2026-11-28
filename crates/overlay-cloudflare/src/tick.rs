@@ -629,7 +629,7 @@ async fn run_steps(env: &Env, deadline: i64) -> Result<(), String> {
     worker::console_log!(
         "Scheduled: spend-confirmation (pot_records) ; scanned={} confirmed={} \
          still_unconfirmed={} fetch_failed={} tracker_faults={} cas_missed={} cas_errors={} \
-         displaced={} displace_attempts={} displace_faults={} verdicts={}",
+         displaced={} displace_attempts={} displace_faults={} verdicts={} ambiguous_refused={}",
         spend_summary.scanned,
         spend_summary.confirmed,
         spend_summary.still_unconfirmed,
@@ -641,6 +641,7 @@ async fn run_steps(env: &Env, deadline: i64) -> Result<(), String> {
         spend_summary.displace_attempts,
         spend_summary.displace_faults,
         spend_summary.verdicts,
+        spend_summary.ambiguous_refused,
     );
     // bsv-low W4 (2026-09-04): spends the index never saw ; bounded, oldest
     // initial, on a fetcher of its OWN (the initial tick on beta shared the

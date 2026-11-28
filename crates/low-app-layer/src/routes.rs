@@ -5878,8 +5878,11 @@ pub(crate) fn arcade_url() -> String {
 /// STATED LATENCY (the delta-verify's LOW-D): a tx already mined that Arcade still shows SEEN answers
 /// `confirmed:false` where WoC's `confirmations` would have said true, for the earlier of Arcade's MINED flip and
 /// the 30-minute freshness window (re-asked every 15 s; never a false positive — the fail-safe direction).
+/// THE 64-BYTE RULE (`txany::held_arcade_word`): a held raw of exactly 64 bytes is never served `confirmed` on
+/// Arcade's MINED path; it is answered present, unconfirmed (the hint tier).
 async fn arcade_confirmation_look(
     txid_lc: &str,
+    held_raw_hex: Option<&str>,
     caller: &'static str,
     env: &worker::Env,
 ) -> Option<(crate::txany::TxObservation, Option<u64>)> {
@@ -5887,7 +5890,8 @@ async fn arcade_confirmation_look(
     let url = format!("{}/tx/{txid_lc}", arcade_url());
     let (status, body) = provider_get(caller, &url).await?;
     let now_ms = worker::Date::now().as_millis() as i64;
-    match crate::txany::parse_arcade_subject_word(status, &body, txid_lc, now_ms) {
+    let word = crate::txany::parse_arcade_subject_word(status, &body, txid_lc, now_ms);
+    match crate::txany::held_arcade_word(word, held_raw_hex) {
         ArcadeWord::SeenFresh => Some((
             TxObservation::Present {
                 confirmed: false,
@@ -6878,10 +6882,20 @@ where
     };
     if let Some((confirmed, height)) = confirmation {
         let raw_hex = tx_any_courier_raw_via(txid, &get).await;
+        // THE 64-BYTE RULE (CVE-2017-12842; bsv-rs 0.8.15, GHSA-jjhc-7hvh-c3hm): a raw of exactly 64 bytes in hand
+        // is never served `confirmed` on Arcade's MINED path; it is present, unconfirmed. Where no courier serves
+        // the raw only the txid and the path are in hand (a 64-byte transaction's output lock is at most four bytes,
+        // so it pays no key a wallet holds).
+        let ambiguous = raw_hex
+            .as_deref()
+            .is_some_and(overlay_engine::beef_limits::hex_is_ambiguous_merkle_leaf);
         return (
-            TxObservation::FirstPartyPresent { confirmed, raw_hex },
+            TxObservation::FirstPartyPresent {
+                confirmed: confirmed && !ambiguous,
+                raw_hex,
+            },
             AbsenceCorroboration::Unknown,
-            height,
+            height.filter(|_| !ambiguous),
         );
     }
     // A HELD, proven anchor tests route reachability, never subject absence.
@@ -6926,7 +6940,12 @@ where
     let (mut observation, absence, claimed_height, source) =
         tx_any_courier_leg_via(txid, now_ms, &get).await;
     if let TxObservation::Present { confirmed, raw_hex } = observation {
-        if confirmed {
+        // THE 64-BYTE RULE: a courier's raw of exactly 64 bytes, in hand, is never proven by a path; it is the
+        // hint it would be unproven, and no proof is asked for it.
+        let ambiguous = raw_hex
+            .as_deref()
+            .is_some_and(overlay_engine::beef_limits::hex_is_ambiguous_merkle_leaf);
+        if confirmed && !ambiguous {
             let proven = if let Some(height) = claimed_height {
                 match get(format!("{WOC_BASE}/tx/{txid}/proof/tsc")).await {
                     Some((200, body)) => match crate::txany::courier_tsc_bump(&body, height) {
@@ -7358,7 +7377,7 @@ async fn resolve_tx_any(
         // yet landed). Arcade — the broadcaster whose SEEN is the index's own admission witness — answers presence
         // and confirmation in ONE read (`parse_arcade_word`, pinned); when it does not know or refuses to say, the
         // answer is the honest unknown — never a courier here (slice C (iv)).
-        match arcade_confirmation_look(key, caller, env).await {
+        match arcade_confirmation_look(key, index_raw.as_deref(), caller, env).await {
             Some((external, verified_height)) => {
                 let mut a = crate::txany::decide_tx_any(
                     index_raw,
@@ -8661,6 +8680,87 @@ mod e606_tests {
             decide_tx_any(None, None, Some(&obs), absence).confirmed,
             None
         );
+    }
+
+    /// Lane COINBASE-100-C-FOLD-2, THE 64-BYTE RULE at `/tx-any`'s external leg (CVE-2017-12842; bsv-rs 0.8.15,
+    /// GHSA-jjhc-7hvh-c3hm): a raw of exactly 64 bytes in hand is never served `confirmed` on a path, on the
+    /// couriers' mined claim (a foreign subject: the courier's hint, as an unprovable claim is) or on Arcade's MINED
+    /// word (one of ours: present, unconfirmed, no verified height). At 65 bytes both are confirmed at the path's height, as before.
+    #[test]
+    fn cb100f2_f_tx_any_serves_no_64_byte_raw_confirmed() {
+        for len in [64usize, 65] {
+            let mut t = Transaction::new();
+            t.inputs.push(TransactionInput {
+                source_txid: Some(tx(0x07)),
+                source_output_index: 0,
+                unlocking_script: Some(UnlockingScript::from_script(Script::new())),
+                ..Default::default()
+            });
+            let mut lock = vec![0x61; len - 61];
+            lock.push(0x51);
+            t.outputs.push(TransactionOutput {
+                satoshis: Some(900),
+                locking_script: LockingScript::from_binary(&lock).unwrap(),
+                change: false,
+            });
+            let raw = t.to_binary();
+            assert_eq!(raw.len(), len);
+            let txid = t.id().to_ascii_lowercase();
+            for ours in [false, true] {
+                let get = |url: String| {
+                    let response = if ours && url.starts_with(&arcade_url()) {
+                        (
+                            200,
+                            serde_json::json!({"txid":txid,"txStatus":"MINED",
+                            "blockHeight":970733,"merklePath":"aa"})
+                            .to_string()
+                            .into_bytes(),
+                        )
+                    } else if url.contains("/tx/hash/") {
+                        (200, mined_body(&txid))
+                    } else if url.ends_with("/proof/tsc") {
+                        (
+                            200,
+                            serde_json::json!({"index":0,"txOrId":txid,"nodes":[tx(0x44)]})
+                                .to_string()
+                                .into_bytes(),
+                        )
+                    } else if url.ends_with("/hex") {
+                        (200, hex::encode(&raw).into_bytes())
+                    } else {
+                        (404, vec![])
+                    };
+                    std::future::ready(Some(response))
+                };
+                let (obs, absence, height) = run(tx_any_presence_leg_via(
+                    &txid,
+                    1234,
+                    ours,
+                    None,
+                    get,
+                    |_, _| async { true },
+                ));
+                let a = decide_tx_any(None, None, Some(&obs), absence);
+                let what = format!("{len} bytes, ours {ours}");
+                assert_eq!(
+                    a.present.or(a.hint_source.as_ref().map(|_| true)),
+                    Some(true),
+                    "{what}"
+                );
+                if len == 64 {
+                    assert_ne!(a.confirmed, Some(true), "{what}: never confirmed");
+                    if ours {
+                        assert_eq!(height, None, "{what}: no verified height");
+                    } else {
+                        // the courier's claim rides as an unprovable claim's hint, as before
+                        assert_eq!(a.hint_source, Some("woc"), "{what}");
+                    }
+                } else {
+                    assert_eq!(a.confirmed, Some(true), "{what}");
+                    assert_eq!(height, Some(970733), "{what}");
+                }
+            }
+        }
     }
 
     #[test]

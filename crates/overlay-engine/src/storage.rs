@@ -84,6 +84,38 @@ pub trait Storage {
     /// Update the BEEF data for a transaction (used when merkle proofs arrive).
     async fn update_transaction_beef(&self, txid: &str, beef: &[u8]) -> Result<(), StorageError>;
 
+    /// Rewrite `txid`'s stored BEEF because an ANCESTOR's verified proof was
+    /// stitched into it, keeping the row's own proof state exactly as it was
+    /// (lane COINBASE-100, Part B).
+    ///
+    /// WHAT THE ENGINE CALLS IT FOR: `Engine::handle_new_merkle_proof`'s
+    /// consumed-by loop. A row's stored bytes change because an ancestor's
+    /// proof landed; the row's OWN proof flag and height must NOT change, since
+    /// a bump the BEEF already carried for `txid` itself was not verified by
+    /// this write.
+    ///
+    /// THE DEFAULT forwards to [`Self::update_transaction_beef`], so a backend
+    /// keeps today's behaviour (and the ancestor's path still reaches the
+    /// consuming rows).
+    ///
+    /// A BACKEND WHOSE `update_transaction_beef` SETS A PROOF FLAG OR HEIGHT
+    /// FROM THE BYTES MUST OVERRIDE THIS to write the bytes alone; otherwise a
+    /// consuming row is marked proven from its own bump, which no one
+    /// verified. Both backends of this repository override it (the D1
+    /// storage, `MemoryStorage`).
+    ///
+    /// A STORAGE THAT WRAPS ANOTHER MUST FORWARD THIS METHOD to the inner
+    /// one: a wrapper that takes the default calls its own
+    /// `update_transaction_beef`, which reaches the inner backend's
+    /// flag-setting write.
+    async fn update_transaction_beef_keeping_proof(
+        &self,
+        txid: &str,
+        beef: &[u8],
+    ) -> Result<(), StorageError> {
+        self.update_transaction_beef(txid, beef).await
+    }
+
     /// Mark a transaction as already carrying its own merkle proof, WITHOUT
     /// rewriting its BEEF.
     ///
@@ -661,6 +693,15 @@ impl<T: Storage + ?Sized> Storage for std::rc::Rc<T> {
     }
     async fn update_transaction_beef(&self, txid: &str, beef: &[u8]) -> Result<(), StorageError> {
         (**self).update_transaction_beef(txid, beef).await
+    }
+    async fn update_transaction_beef_keeping_proof(
+        &self,
+        txid: &str,
+        beef: &[u8],
+    ) -> Result<(), StorageError> {
+        (**self)
+            .update_transaction_beef_keeping_proof(txid, beef)
+            .await
     }
     async fn mark_transaction_proven(&self, txid: &str) -> Result<(), StorageError> {
         (**self).mark_transaction_proven(txid).await
@@ -1343,6 +1384,21 @@ pub mod memory {
                 .insert(txid.to_string(), beef.to_vec());
             // Preserve-or-stamp: a rewrite keeps the ORIGINAL first-store
             // time (models the D1 COALESCE), so the backstop age stays real.
+            self.stamp_created(txid);
+            Ok(())
+        }
+
+        async fn update_transaction_beef_keeping_proof(
+            &self,
+            txid: &str,
+            beef: &[u8],
+        ) -> Result<(), StorageError> {
+            // Models the D1 `UPDATE_TX_BEEF_KEEPING_PROOF_SQL`: the bytes
+            // only, the proof flag and its height untouched.
+            self.transactions
+                .lock()
+                .unwrap()
+                .insert(txid.to_string(), beef.to_vec());
             self.stamp_created(txid);
             Ok(())
         }

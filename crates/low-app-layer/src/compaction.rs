@@ -148,6 +148,13 @@ fn verify_compacted(beef: &mut Beef, subject_txid: &str) -> bool {
         return false;
     }
 
+    // A 64-byte entry that names a BUMP which does not carry its txid is a
+    // false proof claim: the trimmed body is not served in the original's
+    // place (the passthrough serves the stored bytes as they are).
+    if beef_limits::holds_ambiguous_false_claim(beef) {
+        return false;
+    }
+
     // Structural validity (txid-only allowed: trimmed proven ancestors may be
     // represented by BUMP + txid). verify_valid returns the roots to verify.
     let result = beef.verify_valid(true);
@@ -269,5 +276,81 @@ mod tests {
             !vr.roots.is_empty(),
             "a BUMP is retained, so a merkle root must compute"
         );
+    }
+
+    /// A raw transaction spending `sources` with `outputs` outputs under
+    /// `lock_hex` (its length byte included).
+    fn build_spending(sources: &[(&str, u32)], outputs: usize, lock_hex: &str) -> Transaction {
+        let mut s = String::from("01000000");
+        s.push_str(&format!("{:02x}", sources.len()));
+        for (txid, vout) in sources {
+            let mut prev = hex::decode(txid).unwrap();
+            prev.reverse();
+            s.push_str(&hex::encode(prev));
+            s.push_str(&hex::encode(vout.to_le_bytes()));
+            s.push_str("00ffffffff");
+        }
+        s.push_str(&format!("{outputs:02x}"));
+        for _ in 0..outputs {
+            s.push_str(&hex::encode(1000u64.to_le_bytes()));
+            s.push_str(lock_hex);
+        }
+        s.push_str("00000000");
+        Transaction::from_hex(&s).unwrap()
+    }
+
+    /// PREP-051: a stored body whose 64-byte ancestor NAMES a BUMP that does
+    /// not carry it (a false proof claim), with that ancestor's source
+    /// present, is not compacted: the stored bytes pass through unchanged.
+    /// The same graph with the 64-byte ancestor naming no BUMP is trimmed as
+    /// before.
+    #[test]
+    fn prep051_a_64_byte_ancestors_false_claim_is_never_compacted() {
+        let bump = |txid: &str, height: u32| {
+            MerklePath::new_unchecked(
+                height,
+                vec![vec![MerklePathLeaf::new_txid(0, txid.to_string())]],
+            )
+            .unwrap()
+        };
+        let gp = Transaction::from_hex(RAW_TX).unwrap();
+        let parent = build_spending(&[(&gp.id(), 0)], 1, "0151");
+        let source = build_spending(&[(&"cc".repeat(32), 0)], 2, "0151");
+        let small = build_spending(&[(&source.id(), 0)], 1, "0461616151");
+        assert_eq!(small.to_binary().len(), 64);
+        let child = build_spending(
+            &[(&parent.id(), 0), (&small.id(), 0), (&source.id(), 1)],
+            1,
+            "0151",
+        );
+        let body = |claim: Option<usize>| {
+            let mut beef = Beef::new();
+            let b_parent = beef.merge_bump(bump(&parent.id(), 800_000));
+            let b_source = beef.merge_bump(bump(&source.id(), 800_001));
+            beef.merge_raw_tx(gp.to_binary(), None);
+            beef.merge_raw_tx(parent.to_binary(), Some(b_parent));
+            beef.merge_raw_tx(source.to_binary(), Some(b_source));
+            beef.merge_raw_tx(small.to_binary(), claim);
+            beef.merge_raw_tx(child.to_binary(), None);
+            beef.to_binary()
+        };
+        // The false claim: the 64-byte entry names the parent's BUMP.
+        let claimed = body(Some(0));
+        assert!(beef_limits::holds_ambiguous_false_claim(
+            &Beef::from_binary(&claimed).unwrap()
+        ));
+        assert_eq!(
+            compact_beef(&child.id(), &claimed),
+            claimed,
+            "a false claim on a 64-byte ancestor: passthrough"
+        );
+        // The control: no claim, the redundant grandparent is trimmed.
+        let unclaimed = body(None);
+        let out = compact_beef(&child.id(), &unclaimed);
+        assert!(out.len() < unclaimed.len(), "the control is compacted");
+        assert!(Beef::from_binary(&out)
+            .unwrap()
+            .find_txid(&gp.id())
+            .is_none());
     }
 }

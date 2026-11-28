@@ -141,6 +141,16 @@ impl PotLookupService {
                 return None;
             }
         };
+        // A spender of exactly 64 bytes is never confirmed by a path (the
+        // size of a merkle inner node: CVE-2017-12842; bsv-rs 0.8.15,
+        // GHSA-jjhc-7hvh-c3hm): recorded unconfirmed, like a 0-conf spend.
+        if beef
+            .find_txid(spending_txid)
+            .is_some_and(overlay_engine::beef_limits::entry_is_ambiguous_merkle_leaf)
+        {
+            debug!("POT: the spender is exactly 64 bytes, its path is not used: unconfirmed");
+            return None;
+        }
         let Some(bump) = beef.find_bump(spending_txid) else {
             // No merkle path for the SPENDING tx itself (0-conf spend).
             return None;
