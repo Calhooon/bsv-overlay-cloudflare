@@ -593,14 +593,20 @@ fn single_tx_block_proof(txid: &str) -> MerklePath {
 }
 
 /// A chain tracker that knows exactly one (height, root): the fabricated
-/// single-transaction block of a fixture's funding tx.
+/// single-transaction block of a fixture's funding tx. Its tip is 100 blocks
+/// above the proof: the funding is the block's only leaf, at offset 0 (a
+/// coinbase's place), and the engine's walk refuses an offset-0 proof under
+/// 100 blocks deep (GHSA-grrj-gwrr-v7r3; it was `HEIGHT + 10`).
 fn tracker_knowing(funding_txid: &str) -> Box<dyn ChainTracker> {
-    let mut tracker = MockChainTracker::new(HEIGHT + 10);
+    let mut tracker = MockChainTracker::new(HEIGHT + 100);
     tracker.add_root(HEIGHT, funding_txid.to_string());
     Box::new(tracker)
 }
 
 /// A chain tracker that knows nothing (every root it is asked is rejected).
+/// Its tip is 10 above the proof, under the coinbase's 100 blocks, on
+/// purpose: a path whose root is refused is the bad-proof refusal whatever
+/// its depth, because the walk asks the root first (COINBASE-100-FOLD).
 fn tracker_knowing_nothing() -> Box<dyn ChainTracker> {
     Box::new(MockChainTracker::new(HEIGHT + 10))
 }

@@ -1806,6 +1806,8 @@ async fn admin_complete_proofs(env: &Env, ctx: &Context) -> worker::Result<Respo
     // none for their live pointer, and the backfill's second candidate set (spent, confirmed, decoded covenant
     // rows with no current verdict whose spender BEEF is held) looked at this tick and those it latched.
     answer["spends_verdicts"] = serde_json::json!(ss.verdicts);
+    // the 64-byte rule: spenders whose held bytes are exactly 64 bytes, never confirmed on a path's word
+    answer["spends_ambiguous_refused"] = serde_json::json!(ss.ambiguous_refused);
     answer["params_spent_unclassified"] = serde_json::json!(bf.spent_unclassified);
     answer["params_spent_classified"] = serde_json::json!(bf.spent_classified);
     answer["hop_marker_backfill"] = crate::hop_marker_backfill::report_json(&hop_markers);

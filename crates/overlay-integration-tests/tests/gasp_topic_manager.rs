@@ -1535,6 +1535,11 @@ struct KnownRoots {
     asked: Arc<AtomicUsize>,
     // While set, every lookup FAILS (an outage), it never answers.
     down: Arc<Mutex<bool>>,
+    // The tip `current_height` answers; unset, 1,000 (every fixture's proof
+    // is then past the coinbase's 100 blocks).
+    tip: Arc<Mutex<Option<u32>>>,
+    // How many times `current_height` was asked.
+    height_reads: Arc<AtomicUsize>,
 }
 
 impl KnownRoots {
@@ -1576,7 +1581,8 @@ impl ChainTracker for KnownRoots {
             .contains(&(height, root.to_string())))
     }
     async fn current_height(&self) -> Result<u32, ChainTrackerError> {
-        Ok(1_000)
+        self.height_reads.fetch_add(1, Ordering::SeqCst);
+        Ok(self.tip.lock().unwrap().unwrap_or(1_000))
     }
 }
 
@@ -2389,6 +2395,305 @@ async fn i551_i_a_tracker_outage_fails_the_utxo_and_the_next_tick_recovers() {
             .await
             .unwrap(),
         1
+    );
+}
+
+// PIN CB100 (lane COINBASE-100, GHSA-grrj-gwrr-v7r3). The chain's proofs sit
+// at offset 0 (a coinbase's place); the tip node's is at height 104. With the
+// tracker's tip at 203 that proof is 99 blocks deep: the anchor's walk refuses
+// it for the coinbase's maturity ALONE, which time cures, so the graph is HELD
+// (`AnchorUnavailable`): nothing admitted, not counted discarded, the cursor
+// does not pass it. The reference at its head discards it and moves on. At
+// tip 204 the same graph is admitted.
+#[tokio::test]
+async fn cb100_anchor_a_young_coinbase_holds_the_graph_and_time_admits_it() {
+    let (_logs, _guard) = capture_logs();
+    let nodes = chain(5);
+    let tracker = KnownRoots::of(&nodes);
+    let state = Rc::new(RefCell::new(HeadState::default()));
+    let store = Rc::new(MemoryStorage::new());
+    *tracker.tip.lock().unwrap() = Some(203);
+    let tick_one = engine_sync(
+        RecordingRemote::new(&nodes, &[4]),
+        Box::new(HeadChainManager(state.clone())),
+        store.clone(),
+        Some(Box::new(tracker.clone())),
+    )
+    .await;
+    assert!(state.borrow().admitted.is_empty(), "nothing admitted");
+    let topic = &tick_one.result.topics_synced[TOPIC];
+    assert_eq!(topic.discarded_graphs, 0, "held, not refused");
+    assert_eq!(
+        store
+            .get_last_interaction("mock://head-chain", TOPIC)
+            .await
+            .unwrap(),
+        0,
+        "the cursor does not pass a graph only time keeps out"
+    );
+
+    *tracker.tip.lock().unwrap() = Some(204);
+    engine_sync(
+        RecordingRemote::new(&nodes, &[4]),
+        Box::new(HeadChainManager(state.clone())),
+        store.clone(),
+        Some(Box::new(tracker.clone())),
+    )
+    .await;
+    assert_eq!(state.borrow().admitted.len(), 5, "100 deep: admitted");
+    assert_eq!(
+        store
+            .get_last_interaction("mock://head-chain", TOPIC)
+            .await
+            .unwrap(),
+        1
+    );
+}
+
+// PIN CB100F (COINBASE-100-FOLD). An offset-0 path on the tip whose root the
+// tracker REFUSES (this tracker answers false for a root it does not hold, at
+// every height) is refused by its root at the anchor, whatever height it
+// claims (below the tip's coinbase window, inside it, and past the tip):
+// discarded and counted, the cursor moves past it, never held. The depth is
+// asked only of a path whose root was accepted, so no tip is read. A height
+// the tracker cannot answer for is a fault, and a fault is held, as before.
+// On `7136e560` the maturity was asked first: the graph inside the window and
+// the one past the tip were held (`AnchorUnavailable`).
+#[tokio::test]
+async fn cb100f_anchor_a_forged_offset_0_proof_is_refused_at_any_height() {
+    let (_logs, _guard) = capture_logs();
+    for claimed in [500u32, 150, 50] {
+        let mut nodes = chain(5);
+        let tracker = KnownRoots::of(&nodes);
+        *tracker.tip.lock().unwrap() = Some(203);
+        nodes[4].proof = Some(fabricated_proof(&node_txid(&nodes[4]), claimed));
+        let state = Rc::new(RefCell::new(HeadState::default()));
+        let store = Rc::new(MemoryStorage::new());
+        let synced = engine_sync(
+            RecordingRemote::new(&nodes, &[4]),
+            Box::new(HeadChainManager(state.clone())),
+            store.clone(),
+            Some(Box::new(tracker.clone())),
+        )
+        .await;
+        assert!(
+            state.borrow().admitted.is_empty(),
+            "height {claimed}: nothing admitted"
+        );
+        let topic = &synced.result.topics_synced[TOPIC];
+        assert_eq!(
+            topic.discarded_graphs, 1,
+            "height {claimed}: refused and counted, not held"
+        );
+        assert_eq!(
+            store
+                .get_last_interaction("mock://head-chain", TOPIC)
+                .await
+                .unwrap(),
+            1,
+            "height {claimed}: the cursor moves past a refused graph"
+        );
+        assert_eq!(
+            tracker.height_reads.load(Ordering::SeqCst),
+            0,
+            "height {claimed}: a refused root reads no tip"
+        );
+    }
+}
+
+// PIN CB100F (the guard). A TRUE young coinbase proof (its root accepted, 3
+// blocks deep) is still HELD at the anchor, and the tip is read once.
+#[tokio::test]
+async fn cb100f_anchor_a_true_young_coinbase_is_still_held() {
+    let (_logs, _guard) = capture_logs();
+    let nodes = chain(5);
+    let tracker = KnownRoots::of(&nodes);
+    *tracker.tip.lock().unwrap() = Some(107);
+    let state = Rc::new(RefCell::new(HeadState::default()));
+    let store = Rc::new(MemoryStorage::new());
+    let synced = engine_sync(
+        RecordingRemote::new(&nodes, &[4]),
+        Box::new(HeadChainManager(state.clone())),
+        store.clone(),
+        Some(Box::new(tracker.clone())),
+    )
+    .await;
+    assert!(state.borrow().admitted.is_empty(), "nothing admitted");
+    assert_eq!(
+        synced.result.topics_synced[TOPIC].discarded_graphs, 0,
+        "held, not refused"
+    );
+    assert_eq!(
+        store
+            .get_last_interaction("mock://head-chain", TOPIC)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(tracker.height_reads.load(Ordering::SeqCst), 1);
+}
+
+// PIN C64 (lane COINBASE-100, Part C; CVE-2017-12842, bsv-rs 0.8.15
+// GHSA-jjhc-7hvh-c3hm; its fold, COINBASE-100-C-FOLD). A graph whose root is
+// a transaction of exactly 64 bytes, served with a proof the tracker holds:
+// the walk does not take the path of such a transaction (the size of a
+// merkle inner node) as its proof, so the root is walked as an UNPROVEN node
+// and its input is requested; the peer cannot serve that input (the genesis
+// input names no coin), so the UTXO fails as any unproven node's does:
+// nothing admitted, nothing discarded, the cursor held below it. One byte
+// shorter or longer, the same graph is admitted by its proof as before.
+#[tokio::test]
+async fn c64_anchor_a_graph_rooted_in_a_proven_64_byte_transaction_is_refused() {
+    let (_logs, _guard) = capture_logs();
+    for (locking, len) in [("6151", 63usize), ("616151", 64), ("61616151", 65)] {
+        let nodes = scripted_chain(1, locking, 1);
+        assert_eq!(nodes[0].raw_tx.len(), 2 * len);
+        assert!(nodes[0].proof.is_some());
+        let tracker = KnownRoots::of(&nodes);
+        let state = Rc::new(RefCell::new(HeadState::default()));
+        let store = Rc::new(MemoryStorage::new());
+        let synced = engine_sync(
+            RecordingRemote::new(&nodes, &[0]),
+            Box::new(AdmitsOutputZero(state.clone())),
+            store.clone(),
+            Some(Box::new(tracker.clone())),
+        )
+        .await;
+        let topic = &synced.result.topics_synced[TOPIC];
+        let admitted = state.borrow().admitted.len();
+        let cursor = store
+            .get_last_interaction("mock://head-chain", TOPIC)
+            .await
+            .unwrap();
+        if len == 64 {
+            assert_eq!(admitted, 0, "64 bytes: nothing admitted");
+            assert_eq!(topic.discarded_graphs, 0, "64 bytes: failed, not discarded");
+            assert!(
+                synced
+                    .requests
+                    .iter()
+                    .any(|(txid, _, _)| *txid == "00".repeat(32)),
+                "64 bytes: its input is requested, as an unproven node's: {:?}",
+                synced.requests
+            );
+            assert_eq!(cursor, 0, "64 bytes: the cursor is held below the UTXO");
+        } else {
+            assert_eq!(admitted, 1, "{len} bytes: admitted by its proof");
+            assert_eq!(topic.discarded_graphs, 0, "{len} bytes");
+            assert_eq!(cursor, 1, "{len} bytes: the cursor moves past the graph");
+        }
+    }
+}
+
+// The graph of the fold's GASP pins: a proven 65-byte ANCESTOR `a` (locked
+// by `a_lock`), a 64-byte transaction `b` spending it with an empty unlock
+// (lock `61616151`: 60 + 4 bytes), served PROVEN by a path the tracker holds,
+// and an unproven tip `c` spending `b`. The peer serves all three.
+fn graph_over_a_64_byte_proven_ancestor(a_lock: &str) -> Vec<GASPNode> {
+    let mut a = Transaction::new();
+    a.inputs.push(coinbase_input());
+    a.outputs.push(TransactionOutput::new(
+        3_000,
+        LockingScript::from_hex(a_lock).unwrap(),
+    ));
+    let mut b = Transaction::new();
+    b.inputs.push(spending(a.id(), 0));
+    b.outputs.push(TransactionOutput::new(
+        2_000,
+        LockingScript::from_hex("61616151").unwrap(),
+    ));
+    assert_eq!(b.to_binary().len(), 64);
+    let mut c = Transaction::new();
+    c.inputs.push(spending(b.id(), 0));
+    c.outputs.push(TransactionOutput::new(
+        1_000,
+        LockingScript::from_hex("51").unwrap(),
+    ));
+    vec![
+        node_of(&a, 0, Some(honest_proof(&a.id(), 100))),
+        node_of(&b, 0, Some(honest_proof(&b.id(), 101))),
+        node_of(&c, 0, None),
+    ]
+}
+
+// PIN C64F (COINBASE-100-C-FOLD). An HONEST graph whose proven
+// ancestor is 64 bytes: its proof is not taken, so the walk requests its
+// input (as an unproven node's, every input an SPV necessity), the peer serves
+// it, and the anchor judges the 64-byte node by its script against that
+// source: the graph converges and finalizes (all three admitted, the cursor
+// moves). On `c58df589` the walk stopped at the 64-byte node, the anchor met
+// it without its source and discarded the graph.
+#[tokio::test]
+async fn c64f_anchor_an_honest_graph_over_a_64_byte_proven_ancestor_converges() {
+    let (_logs, _guard) = capture_logs();
+    let nodes = graph_over_a_64_byte_proven_ancestor("51");
+    let tracker = KnownRoots::of(&nodes);
+    let state = Rc::new(RefCell::new(HeadState::default()));
+    let store = Rc::new(MemoryStorage::new());
+    let synced = engine_sync(
+        RecordingRemote::new(&nodes, &[2]),
+        Box::new(AdmitsOutputZero(state.clone())),
+        store.clone(),
+        Some(Box::new(tracker.clone())),
+    )
+    .await;
+    let topic = &synced.result.topics_synced[TOPIC];
+    assert_eq!(topic.discarded_graphs, 0, "{topic:?}");
+    assert!(
+        synced
+            .requests
+            .iter()
+            .any(|(txid, _, _)| *txid == node_txid(&nodes[0])),
+        "the 64-byte node's input is requested: {:?}",
+        synced.requests
+    );
+    assert_eq!(
+        state.borrow().admitted,
+        vec![
+            node_txid(&nodes[0]),
+            node_txid(&nodes[1]),
+            node_txid(&nodes[2])
+        ],
+        "the graph finalizes, ancestors first"
+    );
+    assert_eq!(
+        store
+            .get_last_interaction("mock://head-chain", TOPIC)
+            .await
+            .unwrap(),
+        1,
+        "the cursor moves past the graph"
+    );
+}
+
+// PIN C64F. The same graph whose 64-byte node's spend is INVALID
+// (the ancestor locked by `OP_0`, which the empty unlock does not satisfy):
+// the anchor runs that script and REFUSES the graph (discarded, counted, the
+// cursor moves); nothing is admitted.
+#[tokio::test]
+async fn c64f_anchor_a_64_byte_node_with_an_invalid_spend_is_refused() {
+    let (_logs, _guard) = capture_logs();
+    let nodes = graph_over_a_64_byte_proven_ancestor("00");
+    let tracker = KnownRoots::of(&nodes);
+    let state = Rc::new(RefCell::new(HeadState::default()));
+    let store = Rc::new(MemoryStorage::new());
+    let synced = engine_sync(
+        RecordingRemote::new(&nodes, &[2]),
+        Box::new(AdmitsOutputZero(state.clone())),
+        store.clone(),
+        Some(Box::new(tracker.clone())),
+    )
+    .await;
+    let topic = &synced.result.topics_synced[TOPIC];
+    assert_eq!(topic.discarded_graphs, 1, "{topic:?}");
+    assert!(state.borrow().admitted.is_empty());
+    assert_eq!(
+        store
+            .get_last_interaction("mock://head-chain", TOPIC)
+            .await
+            .unwrap(),
+        1,
+        "a refusal moves the cursor"
     );
 }
 
@@ -3482,6 +3787,15 @@ impl Storage for ScriptedStore {
     }
     async fn update_transaction_beef(&self, txid: &str, beef: &[u8]) -> Result<(), StorageError> {
         self.inner.update_transaction_beef(txid, beef).await
+    }
+    async fn update_transaction_beef_keeping_proof(
+        &self,
+        txid: &str,
+        beef: &[u8],
+    ) -> Result<(), StorageError> {
+        self.inner
+            .update_transaction_beef_keeping_proof(txid, beef)
+            .await
     }
     async fn insert_applied_transaction(
         &self,

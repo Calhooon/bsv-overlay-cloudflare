@@ -3103,7 +3103,12 @@ impl ChainProofFetcher {
                 .fetch_raw_hex(&id)
                 .await
                 .map_err(|e| format!("{id}: raw unavailable via the couriers ({e:?})"))?;
-            let bump = if id == subject {
+            // An ancestor of exactly 64 bytes is never closed by a proof (the
+            // size of a merkle inner node, CVE-2017-12842; bsv-rs 0.8.15,
+            // GHSA-jjhc-7hvh-c3hm): its path is not asked for, it is carried
+            // as an unproven transaction and its own sources are walked.
+            let ambiguous = overlay_engine::beef_limits::hex_is_ambiguous_merkle_leaf(&raw_hex);
+            let bump = if id == subject || ambiguous {
                 None // the caller established the subject is unmined
             } else {
                 // #451 slice B: an ancestor Arcade still shows SEEN may be mined (the couriers know): ask them all,
@@ -3169,6 +3174,11 @@ pub struct SpendConfirmSummary {
     /// == 0 && cas_errors > 0`. Rows are retried next tick (still
     /// unconfirmed candidates), fail-safe.
     pub cas_errors: usize,
+    /// THE 64-BYTE RULE (lane COINBASE-100, Part C): rows whose spender's
+    /// bytes, held by this pass (the stored BEEF read for the verdict group,
+    /// or the displacement's binding raw), are a transaction of exactly 64
+    /// bytes: nothing confirmed or displaced on a path's word.
+    pub ambiguous_refused: usize,
     /// Rows DISPLACED this tick (the 2026-08-18 index reconcile): the recorded
     /// spend pointer was a CLAIM that never verifiably mined (e.g. a parked
     /// non-final refund a client re-submitted), while the chain's ACTUAL
@@ -3309,6 +3319,35 @@ pub async fn complete_spend_confirmations(
                 ));
             }
             Ok(Some(bump_hex)) => {
+                // THE 64-BYTE RULE at the chase (lane COINBASE-100, Part C).
+                // The spender's stored bytes are read HERE, before the latch,
+                // exactly when this pass reads them for the verdict group
+                // below (a decoded covenant row carrying no current verdict):
+                // no read is added. Bytes of exactly 64 bytes are never
+                // confirmed on a path's word: the row stays the unconfirmed
+                // pointer it is, counted. Where they are not read (a bare
+                // pot, a row whose verdict stands) only the txid and the
+                // path are in hand, and the bound is the transaction format,
+                // stated at `apply_pushed_proof_to_pot_stores`'s step 2.
+                let held = if !has_current_verdict(&rec)
+                    && rec.decoded_covenant_params().is_some()
+                    && rec.pot_sats.is_some()
+                {
+                    pot_storage.get_beef(spending_txid).await.ok().flatten()
+                } else {
+                    None
+                };
+                if held.as_deref().is_some_and(|bytes| {
+                    beef_limits::held_entry_is_ambiguous_merkle_leaf(bytes, spending_txid)
+                }) {
+                    summary.ambiguous_refused += 1;
+                    push_log(&format!(
+                        "[spend-confirm] {}:{} spender {spending_txid} is exactly 64 bytes: its path \
+                         is not its proof, left unconfirmed",
+                        rec.txid, rec.output_index
+                    ));
+                    continue;
+                }
                 // UPGRADE: latch spentConfirmed = 1 — via the #301 GUARDED
                 // CAS (`mark_confirmed_for_spender`), conditional on the
                 // pointer still being the spender THIS proof was verified
@@ -3348,8 +3387,9 @@ pub async fn complete_spend_confirmations(
                         // moved pointer makes it a no-op; nothing else is touched). Still no bytes: the janitor's
                         // second candidate set takes the row once they arrive.
                         if !has_current_verdict(&rec) {
-                            if let Some(group) =
-                                stored_spend_verdict(pot_storage, &rec, spending_txid).await
+                            if let Some(group) = held
+                                .as_deref()
+                                .and_then(|bytes| classify_stored_spend(&rec, spending_txid, bytes))
                             {
                                 match pot_storage
                                     .mark_verdict_for_spender(
@@ -3478,6 +3518,19 @@ pub async fn complete_spend_confirmations(
             }
             Ok(Some(raw)) => raw,
         };
+        // THE 64-BYTE RULE at the displacement (lane COINBASE-100, Part C):
+        // the hinted spender's raw is in hand, so a transaction of exactly 64
+        // bytes is never displaced in as a CONFIRMED spender on a path's
+        // word (no proof is asked for it); nothing written, counted.
+        if beef_limits::hex_is_ambiguous_merkle_leaf(&raw) {
+            summary.ambiguous_refused += 1;
+            push_log(&format!(
+                "[spend-confirm] {}:{} hint {actual} is exactly 64 bytes: its path is not its \
+                 proof, no displacement",
+                rec.txid, rec.output_index
+            ));
+            continue;
+        }
         let bump_hex = match fetcher.verified_proof_for_detailed(&actual).await {
             Err(e) => {
                 summary.displace_faults += 1;
@@ -6215,6 +6268,11 @@ pub struct PushedPotSummary {
     /// bsv-low M19 R2: the stored pot BEEF's bump was REPLACED by this push
     /// because it named a different block (the old anchor was an orphan's).
     pub pot_beef_reanchored: bool,
+    /// THE 64-BYTE RULE (lane COINBASE-100, Part C): the spender's stored
+    /// bytes are a transaction of exactly 64 bytes, so no row was confirmed
+    /// or re-anchored on this path's word (the rows it spends stay as they
+    /// were). The push lands nothing, as for a proof that does not read.
+    pub spender_ambiguous: bool,
 }
 
 impl PushedPotSummary {
@@ -6335,6 +6393,22 @@ pub async fn apply_pushed_proof_to_pot_stores(
             });
     let pushed_height = pushed_anchor.as_ref().map(|a| a.height);
     match pot_storage.get_beef(txid).await {
+        Ok(Some(stored_beef))
+            if beef_limits::held_entry_is_ambiguous_merkle_leaf(&stored_beef, txid) =>
+        {
+            // THE 64-BYTE RULE at the spend latches (CVE-2017-12842; bsv-rs
+            // 0.8.15, GHSA-jjhc-7hvh-c3hm): the spender's own bytes, held,
+            // are exactly 64 bytes, so this path is never its proof. Nothing
+            // is stitched (the compaction's own gate refuses it too), and the
+            // spend confirmation and re-anchor below are not run: every row
+            // it spends stays the unconfirmed (or confirmed) pointer it was.
+            summary.spender_ambiguous = true;
+            push_log(&format!(
+                "[arc-ingest] {txid} the spender's stored bytes are exactly 64 bytes: its path is not \
+                 its proof, nothing latched"
+            ));
+            return summary;
+        }
         Ok(Some(stored_beef)) => {
             let stored_anchor = crate::reorg_sweep::stored_bump_anchor(&stored_beef, txid);
             let reanchor = already_verified
@@ -6372,6 +6446,27 @@ pub async fn apply_pushed_proof_to_pot_stores(
     }
 
     // 2. pot_records spend-confirmation latch (this txid as the spender).
+    //
+    // THE 64-BYTE RULE, where no bytes of the spender are held here (no
+    // `pot_beefs` row, or its read faulted): only a txid and a path are in
+    // hand, and no read is added on this route for them. The bound, from the
+    // transaction format: a transaction of one input and one output
+    // serializes to 60 + (unlocking script) + (locking script) bytes, so one
+    // of 64 bytes holds 4 bytes of script in all, and its input's outpoint
+    // is bytes 5..41. A row is selected here only by `spendingTxid = txid`,
+    // a pointer written for a transaction whose bytes hash to `txid` and
+    // consume an INDEXED outpoint (`ls_pot` after the engine's walk, or the
+    // discovery pass after its content-addressed binding read; a pointer the
+    // re-point on the broadcaster's word wrote (`repoint_arcade_named`) names
+    // a txid whose bytes were not read, and its confirmation rests on that
+    // word). (a) A FORGED
+    // entry (the two child hashes of an inner node of a real block's tree)
+    // has those 36 bytes fixed by the two hash outputs: naming a chosen
+    // outpoint is a preimage of 288 chosen bits, so its bytes never consume
+    // an indexed outpoint, and other bytes hashing to the same `txid` are a
+    // collision. (b) A genuine 64-byte transaction that a true path proves
+    // is mined; a false path for it needs its bytes to be an inner node,
+    // which is (a).
     // #284: a confirm-only latch — no spender raw in hand → verdict = None
     // (the stored verdict/verdictTxid are left UNCHANGED); the spentHeight
     // rides along from the (route-verified, structurally re-checked) bump.
@@ -12380,5 +12475,164 @@ pub(crate) mod tests {
             stitch_and_trim_pot_beef(&small_txid, &small, &small_bump.to_hex()),
             Some(trimmed.to_binary())
         );
+    }
+
+    /// Lane COINBASE-100-C-FOLD-2: THE 64-BYTE RULE at the spend latches
+    /// (CVE-2017-12842; bsv-rs 0.8.15, GHSA-jjhc-7hvh-c3hm). Where the
+    /// spender's bytes are in hand, a transaction of exactly 64 bytes is
+    /// never confirmed, re-anchored or displaced in as a confirmed spender on
+    /// a path's word; at 65 bytes each road latches as before.
+    mod cb100f2 {
+        use super::*;
+        use bsv_rs::script::{LockingScript, Script, UnlockingScript};
+        use bsv_rs::transaction::{Beef, TransactionInput, TransactionOutput};
+        use overlay_discovery::pot::storage::{MemoryPotStorage, PotStorage};
+
+        /// One input spending `source:0` under an empty unlocking script, one
+        /// output under a lock of `len - 60` bytes: `len` bytes.
+        fn tx_of(source: &str, len: usize) -> Transaction {
+            let mut tx = Transaction::new();
+            let mut input = TransactionInput::new(source.to_string(), 0);
+            input.unlocking_script = Some(UnlockingScript::from_script(Script::new()));
+            tx.inputs.push(input);
+            let mut lock = vec![0x61; len - 61];
+            lock.push(0x51);
+            tx.outputs.push(TransactionOutput::new(
+                900,
+                LockingScript::from_binary(&lock).unwrap(),
+            ));
+            assert_eq!(tx.to_binary().len(), len);
+            tx
+        }
+
+        /// The spender's proofless stored BEEF (the bytes `ls_pot` keeps).
+        fn stored_beef(tx: &Transaction) -> Vec<u8> {
+            let mut beef = Beef::new();
+            beef.merge_raw_tx(tx.to_binary(), None);
+            beef.to_binary()
+        }
+
+        /// THE PUSH (`/arc-ingest`'s pot fan-out, the ladder's re-anchor):
+        /// a verified path for a spender whose stored bytes are 64 bytes
+        /// confirms no unconfirmed row it spends and re-anchors no confirmed
+        /// one; the push lands nothing (`spender_ambiguous`). At 65 bytes the
+        /// unconfirmed row is confirmed and the confirmed one re-anchored.
+        #[tokio::test]
+        async fn cb100f2_b_the_push_latches_nothing_for_a_64_byte_spender() {
+            for len in [64usize, 65] {
+                let store = MemoryPotStorage::new();
+                let spender = tx_of(&"aa".repeat(32), len);
+                let sid = spender.id();
+                store
+                    .store_record(&spent_unconfirmed("potA", &sid))
+                    .await
+                    .unwrap();
+                store
+                    .store_record(&spent_unconfirmed("potB", &sid))
+                    .await
+                    .unwrap();
+                store
+                    .mark_spent("potB", 0, &sid, true, None, Some(800_000), None)
+                    .await
+                    .unwrap();
+                store
+                    .store_beef(&sid, &stored_beef(&spender))
+                    .await
+                    .unwrap();
+                let bump = single_tx_bump(&sid, HEIGHT).to_hex();
+                let s = apply_pushed_proof_to_pot_stores(&store, &sid, &bump).await;
+                let a = store.get_spent_status("potA", 0).await.unwrap().unwrap();
+                let b = store.get_spent_status("potB", 0).await.unwrap().unwrap();
+                if len == 64 {
+                    assert!(s.spender_ambiguous, "{s:?}");
+                    assert!(!s.landed_anything(), "{s:?}");
+                    assert!(!a.spent_confirmed, "the unconfirmed row stays unconfirmed");
+                    assert_eq!(a.spending_txid.as_deref(), Some(sid.as_str()));
+                    assert_eq!(b.spent_height, Some(800_000), "no re-anchor");
+                } else {
+                    assert!(!s.spender_ambiguous, "{s:?}");
+                    assert_eq!((s.spends_confirmed, s.spends_reanchored), (1, 1), "{s:?}");
+                    assert!(a.spent_confirmed);
+                    assert_eq!(b.spent_height, Some(u64::from(HEIGHT)));
+                }
+            }
+        }
+
+        /// THE CHASE (`complete_spend_confirmations`): a decoded covenant row
+        /// carrying no verdict, its spender's bytes stored and a verified
+        /// proof served: at 64 bytes the row stays unconfirmed, counted
+        /// `ambiguous_refused`; at 65 it is confirmed.
+        #[tokio::test]
+        async fn cb100f2_d_the_chase_confirms_no_64_byte_spender_whose_bytes_it_holds() {
+            let (_, p) = real_key_params();
+            for len in [64usize, 65] {
+                let store = MemoryPotStorage::new();
+                let pot = "ab".repeat(32);
+                store
+                    .store_record(&pre406_row(&pot, &p, 2500))
+                    .await
+                    .unwrap();
+                let spender = tx_of(&pot, len);
+                let sid = spender.id();
+                store
+                    .mark_spent(&pot, 0, &sid, false, None, None, None)
+                    .await
+                    .unwrap();
+                store
+                    .store_beef(&sid, &stored_beef(&spender))
+                    .await
+                    .unwrap();
+                let fetcher = MockProofFetcher {
+                    minable: [sid.clone()].into_iter().collect(),
+                    real_bumps: [(sid.clone(), single_tx_bump(&sid, HEIGHT).to_hex())]
+                        .into_iter()
+                        .collect(),
+                    ..Default::default()
+                };
+                let s = complete_spend_confirmations(&store, &fetcher, 20, 0).await;
+                let r = store.get_spent_status(&pot, 0).await.unwrap().unwrap();
+                if len == 64 {
+                    assert_eq!((s.confirmed, s.ambiguous_refused), (0, 1), "{s:?}");
+                    assert!(!r.spent_confirmed);
+                } else {
+                    assert_eq!((s.confirmed, s.ambiguous_refused), (1, 0), "{s:?}");
+                    assert!(r.spent_confirmed);
+                }
+            }
+        }
+
+        /// THE DISPLACEMENT (the chase's reconcile): a hinted spender whose
+        /// binding raw is 64 bytes is never displaced in as a confirmed
+        /// spender (no proof is asked); at 65 bytes it is, as before.
+        #[tokio::test]
+        async fn cb100f2_e_no_64_byte_spender_is_displaced_in_confirmed() {
+            for len in [64usize, 65] {
+                let store = MemoryPotStorage::new();
+                let pot = "ac".repeat(32);
+                pot_with_parked_claim(&store, &pot, "refundA").await;
+                let actual = tx_of(&pot, len);
+                let aid = actual.id();
+                let fetcher = MockProofFetcher {
+                    minable: [aid.clone()].into_iter().collect(),
+                    spender_hints: [((pot.clone(), 0u32), aid.clone())].into_iter().collect(),
+                    binding_raw: [(aid.clone(), actual.to_hex())].into_iter().collect(),
+                    real_bumps: [(aid.clone(), single_tx_bump(&aid, HEIGHT).to_hex())]
+                        .into_iter()
+                        .collect(),
+                    ..Default::default()
+                };
+                let s = complete_spend_confirmations(&store, &fetcher, 20, 0).await;
+                let r = store.get_spent_status(&pot, 0).await.unwrap().unwrap();
+                if len == 64 {
+                    assert_eq!((s.displaced, s.ambiguous_refused), (0, 1), "{s:?}");
+                    assert_eq!(r.spending_txid.as_deref(), Some("refundA"));
+                    assert!(!r.spent_confirmed);
+                } else {
+                    assert_eq!((s.displaced, s.ambiguous_refused), (1, 0), "{s:?}");
+                    assert_eq!(r.spending_txid.as_deref(), Some(aid.as_str()));
+                    assert!(r.spent_confirmed);
+                }
+            }
+        }
     }
 }

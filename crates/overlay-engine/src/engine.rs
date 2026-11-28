@@ -3518,37 +3518,73 @@ impl Engine {
         let beef = beef_limits::parse_beef(beef_bytes, &beef_limits::ENGINE_BEEF_LIMITS)
             .map_err(|e| EngineError::BeefParseError(e.to_string()))?;
         let proven_in = proven_index(&beef);
+        // THE 64-BYTE RULE at the roots (CVE-2017-12842; bsv-rs 0.8.15,
+        // GHSA-jjhc-7hvh-c3hm): a transaction of exactly 64 bytes is never
+        // trusted by a path, whatever root that path computes. The walk
+        // already judges such a transaction as unproven and so reaches none
+        // here; this comparison is the rule said where the roots are relied
+        // on, so it does not rest on the walk's index alone.
+        let ambiguous = ambiguous_leaves(&beef);
         let mut checked: HashSet<usize> = HashSet::new();
+        // The tip, asked at most once a walk and only for an offset-0 proof
+        // whose root the tracker ACCEPTED (the coinbase's maturity,
+        // GHSA-grrj-gwrr-v7r3). The root comes first: a path that is not a
+        // proof at all is the bad-proof refusal it always was, whatever its
+        // offset or height, never the maturity words (which the GASP anchor
+        // reads as "hold").
+        let mut tip: Option<u32> = None;
         for txid in reached {
             let Some(&at) = proven_in.get(txid.as_str()) else {
                 return Err(spv(format!("transaction {txid} is not in the BEEF")));
             };
-            if !checked.insert(at) {
-                continue; // its BUMP's root is the chain's, asked once
+            // A FALSE PROOF CLAIM, before the length rule: an entry that names
+            // a BUMP which does not carry its txid (another BUMP of the BEEF
+            // carries it) is the bad-proof refusal, whatever its length.
+            if let Some(named) = misnamed_bump(&beef, txid) {
+                return Err(spv(crate::script_door::false_proof_claim_words(
+                    txid, named,
+                )));
+            }
+            if ambiguous.contains(txid.as_str()) {
+                return Err(spv(format!(
+                    "invalid merkle path for transaction {txid}: {}",
+                    crate::script_door::ambiguous_leaf_words(txid)
+                )));
             }
             let mp = &beef.bumps[at];
-            let root = mp
-                .compute_root(Some(txid))
-                .map_err(|e| spv(format!("invalid merkle path for transaction {txid}: {e}")))?;
-            if let Some(tracker) = chain_tracker {
-                match tracker
-                    .is_valid_root_for_height(&root, mp.block_height)
-                    .await
-                {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        return Err(EngineError::SpvError(format!(
-                            "Invalid merkle path for transaction {txid}: root {root} is not valid for block height {}",
-                            mp.block_height
-                        )));
-                    }
-                    Err(e) => {
-                        return Err(EngineError::SpvError(format!(
-                            "Chain tracker error at height {}: {e}",
-                            mp.block_height
-                        )));
+            // A repeat of a BUMP asks no root again: the first transaction
+            // of it reached had its root accepted, or the walk would have
+            // ended there.
+            if checked.insert(at) {
+                let root = mp
+                    .compute_root(Some(txid))
+                    .map_err(|e| spv(format!("invalid merkle path for transaction {txid}: {e}")))?;
+                if let Some(tracker) = chain_tracker {
+                    match tracker
+                        .is_valid_root_for_height(&root, mp.block_height)
+                        .await
+                    {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            return Err(EngineError::SpvError(format!(
+                                "Invalid merkle path for transaction {txid}: root {root} is not valid for block height {}",
+                                mp.block_height
+                            )));
+                        }
+                        Err(e) => {
+                            return Err(EngineError::SpvError(format!(
+                                "Chain tracker error at height {}: {e}",
+                                mp.block_height
+                            )));
+                        }
                     }
                 }
+            }
+            if let Some(tracker) = chain_tracker {
+                // After the root's acceptance; per transaction, not per
+                // BUMP: two transactions of one BUMP share its root, never
+                // its offset.
+                coinbase_maturity(tracker, &mut tip, txid, mp).await?;
             }
         }
         Ok(())
@@ -3598,6 +3634,72 @@ impl Engine {
                         "Chain tracker error at height {height}: {e}"
                     )));
                 }
+            }
+        }
+        // The coinbase's maturity (GHSA-grrj-gwrr-v7r3), over every proven
+        // transaction of the body: this hatch checks every root, so every
+        // proof is one it relies on. Asked only here, after EVERY root was
+        // accepted (a refused root returned above), so a forged path is
+        // refused by its root, never by its depth. Parsed only when the body carries a
+        // proven transaction; the tip asked only for an offset-0 proof.
+        if roots.is_empty() {
+            // No BUMP: an entry that names a BUMP index names a proof that is
+            // not there, whatever its length: the bad-proof refusal.
+            if let Some((txid, named)) = beef_limits::first_named_bump(beef_bytes) {
+                return Err(EngineError::SpvError(format!(
+                    "BEEF structure refused: {}",
+                    crate::script_door::false_proof_claim_words(&txid, named)
+                )));
+            }
+        } else {
+            let beef = beef_limits::parse_beef(beef_bytes, &beef_limits::ENGINE_BEEF_LIMITS)
+                .map_err(|e| EngineError::BeefParseError(e.to_string()))?;
+            let proven_in = proven_index(&beef);
+            // THE 64-BYTE RULE in this hatch (CVE-2017-12842; bsv-rs 0.8.15,
+            // GHSA-jjhc-7hvh-c3hm): such an entry is judged as unproven, so
+            // each of its inputs must name an EARLIER element of the BEEF
+            // (the wire's order, the stream reader's rule for an unproven
+            // transaction). The hatch runs no script, so that is the whole of
+            // "unproven" here. Before it, the false proof claim: a 64-byte
+            // entry naming a BUMP that does not carry it is the bad-proof
+            // refusal. An input naming no earlier element is the bad-proof
+            // refusal too.
+            let ambiguous = ambiguous_leaves(&beef);
+            let mut earlier: HashSet<String> = HashSet::new();
+            let mut tip: Option<u32> = None;
+            for tx in &beef.txs {
+                let txid = tx.txid();
+                if tx.is_txid_only() {
+                    earlier.insert(txid);
+                    continue;
+                }
+                if ambiguous.contains(txid.as_str()) {
+                    if let Some(named) = misnamed_bump(&beef, &txid) {
+                        return Err(EngineError::SpvError(format!(
+                            "BEEF structure refused: {}",
+                            crate::script_door::false_proof_claim_words(&txid, named)
+                        )));
+                    }
+                    if proven_in.contains_key(txid.as_str()) {
+                        let sourced = tx.tx().is_some_and(|body| {
+                            body.inputs.iter().all(|input| {
+                                input
+                                    .get_source_txid()
+                                    .is_ok_and(|source| earlier.contains(&source))
+                            })
+                        });
+                        if !sourced {
+                            return Err(EngineError::SpvError(format!(
+                                "BEEF structure refused: an input of transaction {txid} names \
+                                 no earlier transaction of the BEEF: {}",
+                                crate::script_door::ambiguous_leaf_words(&txid)
+                            )));
+                        }
+                    }
+                } else if let Some(&at) = proven_in.get(txid.as_str()) {
+                    coinbase_maturity(chain_tracker, &mut tip, &txid, &beef.bumps[at]).await?;
+                }
+                earlier.insert(txid);
             }
         }
         Ok(())
@@ -4607,8 +4709,15 @@ impl Engine {
                 output_metadata: None,
                 inputs: None,
             };
+            // THE 64-BYTE RULE ([`beef_limits::is_ambiguous_merkle_leaf`],
+            // CVE-2017-12842): a transaction of exactly 64 bytes is served
+            // with NO proof, as an unproven node (its peer then asks its
+            // inputs, as for any unproven node), never with the path the
+            // stored tree links to it.
             if let Some(ref merkle_path) = tx.merkle_path {
-                node.proof = Some(merkle_path.to_hex());
+                if !crate::script_door::tx_is_ambiguous_merkle_leaf(tx) {
+                    node.proof = Some(merkle_path.to_hex());
+                }
             }
             return Some(node);
         }
@@ -4674,6 +4783,17 @@ impl Engine {
     /// 3. Serializes updated BEEF back to storage
     /// 4. Recursively updates the consumedBy chain (outputs that spent this one)
     /// 5. Updates blockHeight on the outputs
+    ///
+    /// NO DEPTH IS ASKED HERE, a difference from the reference on purpose
+    /// (COINBASE-100-FOLD): the reference's `handleNewMerkleProof` verifies
+    /// the proof through the same check as a submit and so waits 100 blocks
+    /// for a coinbase (GHSA-grrj-gwrr-v7r3); this latch (and
+    /// `land_peer_proof`'s) records that a transaction is IN a block, which is
+    /// true at depth 1. Whether its outputs may be SPENT is judged where a
+    /// spend is verified (`check_reached_roots`), and there the 100 blocks
+    /// apply. So a stored coinbase output reads proven sooner here than at a
+    /// reference host, and a spend of it is refused by both until the same
+    /// block (pin `coinbase_maturity` `cb100f_c`).
     pub async fn handle_new_merkle_proof(
         &self,
         txid: &str,
@@ -4705,8 +4825,14 @@ impl Engine {
         for output in &outputs {
             // Stitch the proof into the STORED BEEF (#284) — never rebuild it
             // around a re-picked subject; see stitch_proof_into_stored_beef.
+            //
+            // THE LATCH (lane COINBASE-100, Part B): the row's proof flag and
+            // height move only for the transaction whose proof this call
+            // carries, and only when the stitch ATTACHED that path to it; a
+            // path that does not hold the subject writes nothing (the row is
+            // left as it was).
             if let (Some(ref beef_data), Some(ref proof)) = (&output.beef, &proof) {
-                if let Some(new_beef) = Self::stitch_proof_into_stored_beef(beef_data, txid, proof)
+                if let Some((new_beef, true)) = Self::stitch_proof_attaching(beef_data, txid, proof)
                 {
                     let _ = self
                         .storage
@@ -4744,12 +4870,21 @@ impl Engine {
                         if let (Some(ref beef_data), Some(ref proof)) =
                             (&consumed_output.beef, &proof)
                         {
-                            if let Some(new_beef) =
-                                Self::stitch_proof_into_stored_beef(beef_data, txid, proof)
+                            //
+                            // An ANCESTOR's proof (lane COINBASE-100, Part B):
+                            // the consuming row's BEEF gains the path, its own
+                            // proof flag and height stay exactly as they were
+                            // (an own bump its BEEF already carried was never
+                            // verified here).
+                            if let Some((new_beef, true)) =
+                                Self::stitch_proof_attaching(beef_data, txid, proof)
                             {
                                 let _ = self
                                     .storage
-                                    .update_transaction_beef(&consumed_output.txid, &new_beef)
+                                    .update_transaction_beef_keeping_proof(
+                                        &consumed_output.txid,
+                                        &new_beef,
+                                    )
                                     .await;
                             }
                         }
@@ -4973,26 +5108,59 @@ impl Engine {
         txid: &str,
         proof: &bsv_rs::transaction::MerklePath,
     ) -> Option<Vec<u8>> {
+        Self::stitch_proof_attaching(stored, txid, proof).map(|(bytes, _)| bytes)
+    }
+
+    /// [`Self::stitch_proof_into_stored_beef`], answering also whether the
+    /// verified path was ATTACHED to `txid` (its entry now names that path).
+    /// The path attaches when it holds `txid`'s hash at level 0, flagged as a
+    /// txid or not: what bsv-rs's `compute_root(Some(txid))` accepts (its
+    /// `index_of` matches a level-0 leaf by hash alone), so a path the caller
+    /// verified for `txid` is attached; the leaf is then flagged, which moves
+    /// no root. A path that does not hold `txid` attaches nothing (it is still
+    /// merged: a stray caller cannot mis-anchor a subject onto an ancestor's
+    /// bump). Only an attached stitch may latch the row's proof flag.
+    pub(crate) fn stitch_proof_attaching(
+        stored: &[u8],
+        txid: &str,
+        proof: &bsv_rs::transaction::MerklePath,
+    ) -> Option<(Vec<u8>, bool)> {
         let mut beef = beef_limits::parse_beef(stored, &beef_limits::STORED_BEEF_LIMITS).ok()?;
         beef.find_txid(txid)?;
-        let i = beef.merge_bump(proof.clone());
-        // Does the merged bump actually prove `txid` (a flagged txid leaf)?
-        // (It always does for a completion proof; the guard keeps a stray
-        // caller from mis-anchoring a subject onto an ancestor's bump.)
-        let proves_subject = beef.bumps.get(i).is_some_and(|b| {
-            b.path.first().is_some_and(|leaves| {
-                leaves
-                    .iter()
-                    .any(|l| l.txid && l.hash.as_deref() == Some(txid))
-            })
-        });
+        // THE 64-BYTE RULE at the latch (CVE-2017-12842; bsv-rs 0.8.15,
+        // GHSA-jjhc-7hvh-c3hm): a path is never attached to a transaction
+        // of exactly 64 bytes, in its own row or in a row that carries it as
+        // an ancestor, so nothing is latched for it by a completed or a
+        // peer's proof (every caller writes only on an attached path).
+        if ambiguous_leaves(&beef).contains(txid) {
+            return None;
+        }
+        let mut proof = proof.clone();
+        let mut holds_subject = false;
+        for leaf in proof.path.first_mut().into_iter().flatten() {
+            if leaf.hash.as_deref() == Some(txid) {
+                leaf.txid = true;
+                holds_subject = true;
+            }
+        }
+        let i = beef.merge_bump(proof);
+        // Does the merged bump prove `txid` (its flagged leaf)? A path that
+        // held it is flagged above; `merge_bump` keeps the flag on combine.
+        let proves_subject = holds_subject
+            && beef.bumps.get(i).is_some_and(|b| {
+                b.path.first().is_some_and(|leaves| {
+                    leaves
+                        .iter()
+                        .any(|l| l.txid && l.hash.as_deref() == Some(txid))
+                })
+            });
         if proves_subject {
             if let Some(tx) = beef.find_txid_mut(txid) {
                 tx.set_bump_index(Some(i));
             }
         }
         Self::gc_unreferenced_bumps(&mut beef);
-        Some(beef.to_binary())
+        Some((beef.to_binary(), proves_subject))
     }
 
     /// Drop every BUMP no transaction references and re-index the survivors
@@ -5020,7 +5188,9 @@ impl Engine {
         beef.bumps = kept;
         for tx in &mut beef.txs {
             if let Some(old) = tx.bump_index() {
-                tx.set_bump_index(remap[old]);
+                // An index past the BUMP list names no BUMP: the entry is
+                // left with none, never an index out of bounds.
+                tx.set_bump_index(remap.get(old).copied().flatten());
             }
         }
     }
@@ -6656,10 +6826,14 @@ impl Engine {
         let beef = output
             .beef
             .ok_or_else(|| EngineError::BeefParseError("missing stored BEEF".into()))?;
-        let stitched = Self::stitch_proof_into_stored_beef(&beef, &candidate.txid, proof)
-            .ok_or_else(|| {
-                EngineError::BeefParseError("proof does not stitch into stored subject".into())
-            })?;
+        // Only a path ATTACHED to the subject latches its row (lane
+        // COINBASE-100, Part B).
+        let Some((stitched, true)) = Self::stitch_proof_attaching(&beef, &candidate.txid, proof)
+        else {
+            return Err(EngineError::BeefParseError(
+                "proof does not stitch into stored subject".into(),
+            ));
+        };
         self.storage
             .update_transaction_beef(&candidate.txid, &stitched)
             .await
@@ -6910,6 +7084,72 @@ async fn verify_spv_trusting(
     }
 }
 
+/// The words that open the coinbase-maturity refusal (an `SpvError`). One
+/// spelling: [`coinbase_maturity`] writes them, [`is_coinbase_immature`]
+/// reads them (the GASP anchor holds such a graph rather than refusing it).
+pub(crate) const COINBASE_IMMATURE_WORDS: &str = "Coinbase maturity:";
+
+/// How deep a coinbase must be before its outputs are spent (consensus).
+pub(crate) const COINBASE_MATURITY_BLOCKS: u64 = 100;
+
+/// Whether `e` is the coinbase-maturity refusal and nothing else.
+pub(crate) fn is_coinbase_immature(e: &EngineError) -> bool {
+    matches!(e, EngineError::SpvError(m) if m.starts_with(COINBASE_IMMATURE_WORDS))
+}
+
+/// THE COINBASE'S MATURITY (GHSA-grrj-gwrr-v7r3), the reference's rule at
+/// its head (ts-stack `57c5f130`, `MerklePath.ts:510-520`; bsv-rs 0.8.14,
+/// the advisory's patched version): a proof that holds `txid` at level-0
+/// offset 0 (a coinbase's place) is valid only when
+/// `block_height + 100 <= current_height`; at `block_height + 99` it is
+/// refused, at `block_height + 100` it passes. Any other offset asks
+/// nothing. The tip is asked of the tracker at most once per walk (`tip`
+/// holds it) and only here; a fault of that read is an `SpvError`, never a
+/// pass. Every caller calls it only for a path whose root the tracker has
+/// already ACCEPTED, so a forged path is refused by its root, never by its
+/// depth. With no tracker the caller does not call this: roots are accepted
+/// unchecked and the depth is not asked (`'scripts only'`, as the
+/// reference). The gated door (`Engine::verify_scripts_only`) asks no
+/// tracker and so applies no depth: the network judges there.
+async fn coinbase_maturity(
+    tracker: &dyn bsv_rs::transaction::ChainTracker,
+    tip: &mut Option<u32>,
+    txid: &str,
+    mp: &bsv_rs::transaction::MerklePath,
+) -> Result<(), EngineError> {
+    let at_zero = mp
+        .path
+        .first()
+        .into_iter()
+        .flatten()
+        .any(|leaf| leaf.offset == 0 && leaf.hash.as_deref() == Some(txid));
+    if !at_zero {
+        return Ok(());
+    }
+    let height = if let Some(h) = *tip {
+        h
+    } else {
+        let h = tracker.current_height().await.map_err(|e| {
+            EngineError::SpvError(format!(
+                "Chain tracker error reading the current height (transaction {txid} is proven at offset 0 of block {}): {e}",
+                mp.block_height
+            ))
+        })?;
+        *tip = Some(h);
+        h
+    };
+    let block = u64::from(mp.block_height);
+    if block + COINBASE_MATURITY_BLOCKS > u64::from(height) {
+        return Err(EngineError::SpvError(format!(
+            "{COINBASE_IMMATURE_WORDS} transaction {txid} is proven at offset 0 of block {block}, \
+             fewer than {COINBASE_MATURITY_BLOCKS} blocks below the chain tip {height}: its \
+             outputs are spendable once the tip is {}",
+            block + COINBASE_MATURITY_BLOCKS
+        )));
+    }
+    Ok(())
+}
+
 /// The BUMP that proves each txid of `beef`: the first BUMP whose level 0
 /// carries it, as `Beef::find_bump` picks, built in one pass over the BUMPs'
 /// leaves (NL-6e; `find_bump` per transaction scans them all each time).
@@ -6923,6 +7163,32 @@ fn proven_index(beef: &Beef) -> HashMap<&str, usize> {
         }
     }
     proven
+}
+
+/// The BUMP `txid`'s own entry names when that BUMP does not carry `txid`
+/// at level 0 (`None`: no entry, a txid-only entry, an entry naming none, or
+/// one whose named BUMP carries it).
+fn misnamed_bump(beef: &Beef, txid: &str) -> Option<u64> {
+    let named = beef.find_txid(txid)?.bump_index()?;
+    let carries = beef.bumps.get(named).is_some_and(|bump| {
+        bump.path
+            .first()
+            .into_iter()
+            .flatten()
+            .any(|leaf| leaf.hash.as_deref() == Some(txid))
+    });
+    (!carries).then_some(named as u64)
+}
+
+/// The txids of `beef` whose transaction serializes to exactly 64 bytes
+/// ([`crate::script_door::is_ambiguous_merkle_leaf`]): a BUMP that carries
+/// one is not its proof.
+fn ambiguous_leaves(beef: &Beef) -> HashSet<String> {
+    beef.txs
+        .iter()
+        .filter(|entry| crate::script_door::entry_is_ambiguous_merkle_leaf(entry))
+        .map(bsv_rs::transaction::BeefTx::txid)
+        .collect()
 }
 
 /// The outpoint (`txid.vout`) input `index` of `tx` spends, if any.
@@ -6943,10 +7209,15 @@ fn walk_cover(beef: &Beef, from: &str) -> HashSet<String> {
         .filter_map(|btx| btx.tx().map(|tx| (btx.txid(), tx)))
         .collect();
     let proven = proven_index(beef);
+    // The walk descends a 64-byte transaction a BUMP carries (its path is
+    // not used), so the cover does too.
+    let ambiguous = ambiguous_leaves(beef);
     let mut cover = HashSet::new();
     let mut queue = vec![from.to_string()];
     while let Some(txid) = queue.pop() {
-        if !cover.insert(txid.clone()) || proven.contains_key(txid.as_str()) {
+        if !cover.insert(txid.clone())
+            || (proven.contains_key(txid.as_str()) && !ambiguous.contains(txid.as_str()))
+        {
             continue;
         }
         if let Some(tx) = bodies.get(&txid) {
@@ -10003,7 +10274,10 @@ mod tests {
 
     fn budget_page_engine(count: u32) -> (Engine, BudgetPageRemote) {
         let mut engine = make_engine(vec![0]);
-        let mut tracker = bsv_rs::transaction::MockChainTracker::new(1000);
+        // Each node's one-leaf proof sits at offset 0 of block `n` (a
+        // coinbase's place): the tip is 100 above the highest, past the
+        // coinbase's maturity (GHSA-grrj-gwrr-v7r3; it was 1000).
+        let mut tracker = bsv_rs::transaction::MockChainTracker::new(1000.max(count + 100));
         let mut outputs = Vec::new();
         let mut nodes = HashMap::new();
         for n in 1..=count {
@@ -13889,6 +14163,15 @@ mod tests {
         ) -> Result<(), StorageError> {
             self.inner.update_transaction_beef(txid, beef).await
         }
+        async fn update_transaction_beef_keeping_proof(
+            &self,
+            txid: &str,
+            beef: &[u8],
+        ) -> Result<(), StorageError> {
+            self.inner
+                .update_transaction_beef_keeping_proof(txid, beef)
+                .await
+        }
         async fn insert_applied_transaction(
             &self,
             tx: &AppliedTransaction,
@@ -14409,7 +14692,9 @@ mod tests {
     ) -> (Result<(), String>, std::time::Duration) {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let mut tracker = bsv_rs::transaction::MockChainTracker::new(WIDE_HEIGHT + 10);
+            // The parents' proofs include offset 0 (a coinbase's place): the
+            // tip past its 100 blocks (GHSA-grrj-gwrr-v7r3; it was + 10).
+            let mut tracker = bsv_rs::transaction::MockChainTracker::new(WIDE_HEIGHT + 100);
             tracker.add_root(WIDE_HEIGHT, root);
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .build()
@@ -14646,6 +14931,124 @@ mod tests {
     include!("memo_tests.rs");
     include!("absence_tests.rs");
     include!("route_fault_tests.rs");
+    /// THE 64-BYTE RULE at the roots check and at the own-proof readers
+    /// (lane COINBASE-100, Part C; CVE-2017-12842). The walk reaches no
+    /// 64-byte transaction as proven, so the roots check's own comparison is
+    /// driven here directly: a reached transaction of exactly 64 bytes is
+    /// the bad-proof refusal whatever root its path computes (no tracker:
+    /// roots are otherwise accepted unchecked), where 63 and 65 bytes pass.
+    /// And `own_proof` / `has_proof` / `subject_from_beef` hand no path back
+    /// for such an entry.
+    #[tokio::test]
+    async fn c64_the_roots_check_and_the_own_proof_readers_use_no_path_of_a_64_byte_transaction() {
+        use bsv_rs::transaction::{
+            MerklePath, MerklePathLeaf, TransactionInput, TransactionOutput,
+        };
+        for len in [63usize, 64, 65] {
+            let mut tx = Transaction::new();
+            let mut input = TransactionInput::new("aa".repeat(32), 0);
+            input.unlocking_script = Some(bsv_rs::script::UnlockingScript::from_script(
+                bsv_rs::script::Script::new(),
+            ));
+            tx.inputs.push(input);
+            let mut lock = vec![0x61; len - 61];
+            lock.push(0x51);
+            tx.outputs.push(TransactionOutput::new(
+                1_000,
+                bsv_rs::script::LockingScript::from_binary(&lock).unwrap(),
+            ));
+            let raw = tx.to_binary();
+            assert_eq!(raw.len(), len);
+            let txid = tx.id();
+            let mut beef = Beef::new();
+            let at = beef.merge_bump(
+                MerklePath::new(
+                    800_000,
+                    vec![vec![
+                        MerklePathLeaf::new(0, "ee".repeat(32)),
+                        MerklePathLeaf::new_txid(1, txid.clone()),
+                    ]],
+                )
+                .unwrap(),
+            );
+            beef.merge_raw_tx(raw, Some(at));
+            let bytes = beef.to_binary();
+            let answer =
+                Engine::check_reached_roots(None, &bytes, std::slice::from_ref(&txid)).await;
+            let subject = beef_limits::subject_from_beef(
+                &bytes,
+                Some(&txid),
+                &beef_limits::STORED_BEEF_LIMITS,
+            )
+            .unwrap();
+            if len == 64 {
+                match answer {
+                    Err(EngineError::SpvError(m)) => assert!(
+                        m.contains(&format!(
+                            "transaction {txid} serializes to exactly 64 bytes"
+                        )),
+                        "{m}"
+                    ),
+                    other => panic!("a reached 64-byte transaction is refused: {other:?}"),
+                }
+                assert!(!beef_limits::has_proof(&bytes, &txid));
+                assert!(matches!(beef_limits::own_proof(&bytes, &txid), Ok(None)));
+                assert!(subject.merkle_path.is_none(), "no path handed back");
+            } else {
+                answer.unwrap_or_else(|e| panic!("{len} bytes: {e:?}"));
+                assert!(beef_limits::has_proof(&bytes, &txid));
+                assert!(matches!(beef_limits::own_proof(&bytes, &txid), Ok(Some(_))));
+                assert!(subject.merkle_path.is_some());
+            }
+        }
+    }
+
+    /// `gc_unreferenced_bumps` over a body whose entry names a BUMP index
+    /// past the BUMP list: the unreferenced BUMPs are dropped and that entry
+    /// is left naming none (it indexed the remap by the named index). An
+    /// entry naming a held BUMP is re-pointed to its new place.
+    #[test]
+    fn prep051_the_bump_gc_reads_an_index_past_the_list_as_no_bump() {
+        use bsv_rs::transaction::{
+            MerklePath, MerklePathLeaf, TransactionInput, TransactionOutput,
+        };
+        let tx_of = |source: &str| {
+            let mut tx = Transaction::new();
+            let mut input = TransactionInput::new(source.to_string(), 0);
+            input.unlocking_script = Some(bsv_rs::script::UnlockingScript::from_script(
+                bsv_rs::script::Script::new(),
+            ));
+            tx.inputs.push(input);
+            tx.outputs.push(TransactionOutput::new(
+                1_000,
+                bsv_rs::script::LockingScript::from_binary(&[0x61, 0x61, 0x61, 0x61, 0x51])
+                    .unwrap(),
+            ));
+            tx
+        };
+        let path = |txid: &str, height: u32| {
+            MerklePath::new(
+                height,
+                vec![vec![
+                    MerklePathLeaf::new(0, "ee".repeat(32)),
+                    MerklePathLeaf::new_txid(1, txid.to_string()),
+                ]],
+            )
+            .unwrap()
+        };
+        let (a, b) = (tx_of(&"aa".repeat(32)), tx_of(&"bb".repeat(32)));
+        let mut beef = Beef::new();
+        beef.bumps.push(path(&"cc".repeat(32), 800_000));
+        beef.bumps.push(path(&b.id(), 800_001));
+        beef.bumps.push(path(&"dd".repeat(32), 800_002));
+        beef.merge_raw_tx(a.to_binary(), Some(7));
+        beef.merge_raw_tx(b.to_binary(), Some(1));
+        Engine::gc_unreferenced_bumps(&mut beef);
+        assert_eq!(beef.bumps.len(), 1, "the unreferenced BUMPs are dropped");
+        assert_eq!(beef.find_txid(&a.id()).unwrap().bump_index(), None);
+        assert_eq!(beef.find_txid(&b.id()).unwrap().bump_index(), Some(0));
+    }
+
     include!("batch_tests.rs");
     include!("page_batch_tests.rs");
     include!("resume_slice_tests.rs");
