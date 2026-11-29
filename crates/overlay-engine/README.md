@@ -33,7 +33,7 @@ root README for how the four crates compose.
   | `TopicManager` | Per-topic PushDrop admission validator. Returns `outputsToAdmit` + `coinsToRetain` from a BEEF. | `SHIPTopicManager`, `SLAPTopicManager`, etc. (in `overlay-discovery`) |
   | `LookupService` | Per-service query handler. Responds to `LookupQuestion` with an `output-list` or `formula`. | `SHIPLookupService`, etc. (in `overlay-discovery`) |
   | `Advertiser` | Issues, finds, and revokes on-chain SHIP/SLAP advertisements for self. | `WalletAdvertiser` (in `overlay-discovery`), `CloudflareAdvertiser` (in `overlay-cloudflare`) |
-  | `Broadcaster` | Propagates an admitted transaction (e.g. ARC, peer overlays). | `WorkerArcBroadcaster`, `WorkerBroadcaster` (in `overlay-cloudflare`) |
+  | `Broadcaster` | Posts an admitted transaction to peer overlays. | A `Broadcaster` handed through `with_broadcaster` is called inside `submit` in `current-tx` mode, for each host the engine's own `ls_ship` lists, before the admission is written. `overlay-cloudflare` hands none (its `WorkerBroadcaster` is deprecated since 0.5.1). |
   | `ChainTracker` | Merkle-root verification for SPV. Absent, `submit` still executes scripts (the reference's `'scripts only'`). | `WorkerChainTracker` (in `overlay-cloudflare`) |
 
 - **`MemoryStorage`** — a reference in-memory `Storage` impl for tests

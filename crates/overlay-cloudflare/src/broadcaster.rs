@@ -7,10 +7,26 @@ use overlay_engine::types::TaggedBEEF;
 
 /// Broadcaster implementation using Cloudflare Workers `Fetch` API.
 ///
-/// POSTs the BEEF bytes to `{host_url}/submit` with appropriate headers.
+/// POSTs the BEEF bytes to `{host_url}/submit` with appropriate headers, with
+/// no time bound of its own on the request.
+///
+/// Deprecated since 0.5.1: the Worker's engine is no longer handed it. An
+/// engine handed a peer poster posts inside `Engine::submit`, before the
+/// admission is written; the Worker propagates after its response instead,
+/// through the mainnet fan-out (`mainnet_fanout.rs`). It is kept, unchanged,
+/// because a patch release removes no public item, and goes at the next
+/// breaking release.
+#[deprecated(
+    since = "0.5.1",
+    note = "the Worker's engine is no longer handed a peer poster; this posts with no time bound inside Engine::submit, before the write; the mainnet fan-out (mainnet_fanout.rs) propagates after the response; removed at the next breaking release"
+)]
 pub struct WorkerBroadcaster;
 
 #[async_trait(?Send)]
+#[expect(
+    deprecated,
+    reason = "the deprecated type's own trait impl: rustc reads an impl of a deprecated type in its own crate as a use of it"
+)]
 impl Broadcaster for WorkerBroadcaster {
     async fn broadcast_to_host(
         &self,

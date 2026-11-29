@@ -143,7 +143,7 @@ use overlay_engine::lookup_service::LookupService;
 use overlay_engine::topic_manager::TopicManager;
 use worker::{event, Context, Env, Method, Request, Response};
 
-use crate::broadcaster::{ArcadeBroadcaster, WorkerBroadcaster};
+use crate::broadcaster::ArcadeBroadcaster;
 use crate::chain_tracker::WorkerChainTracker;
 use crate::d1::ensure_overlay_migrations;
 use crate::d1_discovery::{
@@ -1185,7 +1185,16 @@ fn build_engine_with_storage(
         lookup_services,
         storage,
         advertiser,
-        Some(Box::new(WorkerBroadcaster)), // SHIP broadcaster
+        // No peer poster (PATCH-051). Handed one, `Engine::submit` posts the
+        // transaction to every other host the local `ls_ship` lists for an
+        // admitting topic, one after another and awaited, BEFORE it writes the
+        // admission, so the write and the caller's answer would wait on each
+        // of those hosts. The reference (ts-stack 57c5f130 `Engine.ts`) mutates
+        // storage, then reports the STEAK, then propagates to other nodes. The
+        // Worker's propagation is the mainnet fan-out the `/submit` route runs
+        // under `wait_until` after its response, bounded in hosts, bytes and
+        // time and held to the SHIP admission rule (`mainnet_fanout.rs`).
+        None,
         arc_broadcaster,
         chain_tracker,
         config,
@@ -2240,6 +2249,277 @@ async fn queue_handler(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// PATCH-051, the source pin. Every engine the Worker builds is handed no
+    /// peer poster, so `Engine::submit` posts to no other overlay host before
+    /// it writes and answers (the engine's own witness of that order is
+    /// `overlay-engine`'s `patch051_the_write_waits_on_an_inline_peer_post_and_not_without_one`).
+    /// Read over WHOLE source files (no cut at a first test item) of both
+    /// Worker crates, `overlay-cloudflare` and `low-app-layer`, `//` comments
+    /// stripped only outside a string or char literal (a `//` inside a string
+    /// such as a URL cuts nothing): (i) no `.with_broadcaster(` call anywhere;
+    /// (vi) no `Engine::with_chain_tracker(` anywhere (that constructor takes a
+    /// poster too); (vii) no alias of the engine's type (no `use` naming
+    /// `overlay_engine` that binds `Engine as` another name, no `type` alias
+    /// naming `overlay_engine` and `Engine`; base64's `Engine as _` imports are
+    /// not the engine's); (ii) exactly one `Engine::with_all(` in the two
+    /// crates, in this crate's `lib.rs`, its peer poster argument (the fifth)
+    /// `None`; (iii) the deprecated poster type named in no file but
+    /// `broadcaster.rs` (this pin builds its name by pieces); (iv)
+    /// `low-app-layer` constructs no engine at all; (v) the `/submit` route's
+    /// propagation, the mainnet fan-out, is made under `ctx.wait_until` after
+    /// the engine's submit in `submit_parts` (`mainnet_fanout`'s
+    /// `fanout0811_fold_l1_*` pins the call's text; this pins its place).
+    /// Every needle is built by pieces, so the pin does not match itself.
+    #[test]
+    fn patch051_the_workers_engine_is_handed_no_peer_poster() {
+        // Strips each `//` comment to its line's end, but only outside a string
+        // or char literal (raw strings included), so a `//` inside a URL
+        // literal hides nothing after it on its line. A literal it misreads
+        // keeps a comment in (the pin fails closed), never cuts code out.
+        let code_only = |s: &str| {
+            let c: Vec<char> = s.chars().collect();
+            let ident = |ch: char| ch.is_alphanumeric() || ch == '_';
+            let mut out = String::with_capacity(s.len());
+            let mut i = 0;
+            while i < c.len() {
+                let ch = c[i];
+                if ch == '/' && c.get(i + 1) == Some(&'/') {
+                    while i < c.len() && c[i] != '\n' {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if ch == 'r' && (i == 0 || !ident(c[i - 1]) || c[i - 1] == 'b') {
+                    let mut j = i + 1;
+                    while c.get(j) == Some(&'#') {
+                        j += 1;
+                    }
+                    if c.get(j) == Some(&'"') {
+                        let hashes = j - i - 1;
+                        let mut k = j + 1;
+                        while k < c.len()
+                            && !(c[k] == '"' && (1..=hashes).all(|h| c.get(k + h) == Some(&'#')))
+                        {
+                            k += 1;
+                        }
+                        let end = (k + 1 + hashes).min(c.len());
+                        out.extend(&c[i..end]);
+                        i = end;
+                        continue;
+                    }
+                }
+                if ch == '"' {
+                    let mut k = i + 1;
+                    while k < c.len() && c[k] != '"' {
+                        k += if c[k] == '\\' { 2 } else { 1 };
+                    }
+                    let end = (k + 1).min(c.len());
+                    out.extend(&c[i..end]);
+                    i = end;
+                    continue;
+                }
+                if ch == '\'' {
+                    let end = if c.get(i + 1) == Some(&'\\') {
+                        (i + 2..c.len().min(i + 12))
+                            .find(|&k| c[k] == '\'')
+                            .map(|k| k + 1)
+                    } else if c.get(i + 2) == Some(&'\'') {
+                        Some(i + 3)
+                    } else {
+                        None
+                    };
+                    if let Some(end) = end {
+                        out.extend(&c[i..end]);
+                        i = end;
+                        continue;
+                    }
+                }
+                out.push(ch);
+                i += 1;
+            }
+            out
+        };
+        let squeeze = |s: &str| s.split_whitespace().collect::<String>();
+        let sources_of = |crate_dir: &str| -> Vec<(String, String, String)> {
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+            let dir = root.join("..").join(crate_dir).join("src");
+            let mut files = Vec::new();
+            let mut stack = vec![dir.clone()];
+            while let Some(d) = stack.pop() {
+                for entry in std::fs::read_dir(&d).unwrap() {
+                    let path = entry.unwrap().path();
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else if path.extension().is_some_and(|e| e == "rs") {
+                        let rel = path.strip_prefix(&dir).unwrap().display().to_string();
+                        let text = code_only(&std::fs::read_to_string(&path).unwrap());
+                        files.push((rel, squeeze(&text), text));
+                    }
+                }
+            }
+            files
+        };
+        let worker = sources_of("overlay-cloudflare");
+        let app = sources_of("low-app-layer");
+        assert!(worker.iter().any(|(f, _, _)| f == "lib.rs") && worker.len() > 20);
+        assert!(app.iter().any(|(f, _, _)| f == "lib.rs") && app.len() > 20);
+        let both_full = || {
+            worker
+                .iter()
+                .map(|(f, t, r)| (format!("overlay-cloudflare/{f}"), t, r))
+                .chain(
+                    app.iter()
+                        .map(|(f, t, r)| (format!("low-app-layer/{f}"), t, r)),
+                )
+        };
+        let both = || both_full().map(|(f, t, _)| (f, t));
+
+        // (i) No engine is handed a poster through the builder.
+        let handed = [".with_", "broadcaster("].concat();
+        let handing: Vec<String> = both()
+            .filter(|(_, t)| t.contains(handed.as_str()))
+            .map(|(f, _)| f)
+            .collect();
+        assert!(
+            handing.is_empty(),
+            "a poster is handed through the builder: {handing:?}"
+        );
+
+        // (vi) No engine is built through the other constructor that takes a poster.
+        let with_ct = ["Engine::with_", "chain_tracker("].concat();
+        let ct_sites: Vec<String> = both()
+            .filter(|(_, t)| t.contains(with_ct.as_str()))
+            .map(|(f, _)| f)
+            .collect();
+        assert!(
+            ct_sites.is_empty(),
+            "an engine is built through Engine::with_chain_tracker: {ct_sites:?}"
+        );
+
+        // (vii) No alias of the engine's type, which would hide (ii) and (vi).
+        let engine_path = ["overlay_", "engine"].concat();
+        let bound_as = ["Engine", " as "].concat();
+        let word_at = |t: &str, at: usize| {
+            at == 0 || !t[..at].ends_with(|ch: char| ch.is_alphanumeric() || ch == '_')
+        };
+        let mut aliases = Vec::new();
+        for (file, _, text) in both_full() {
+            for stmt in text.split(';') {
+                let stmt = stmt.split_whitespace().collect::<Vec<_>>().join(" ");
+                for kw in ["use ", "type "] {
+                    let Some(at) = stmt
+                        .match_indices(kw)
+                        .map(|(a, _)| a)
+                        .filter(|&a| word_at(&stmt, a))
+                        .last()
+                    else {
+                        continue;
+                    };
+                    let tail = &stmt[at..];
+                    if !tail.contains(engine_path.as_str()) {
+                        continue;
+                    }
+                    let renamed = kw == "use "
+                        && tail
+                            .match_indices(bound_as.as_str())
+                            .any(|(a, _)| word_at(tail, a));
+                    let typed = kw == "type "
+                        && tail.contains('=')
+                        && tail.match_indices("Engine").any(|(a, _)| {
+                            word_at(tail, a)
+                                && !tail[a + 6..]
+                                    .starts_with(|ch: char| ch.is_alphanumeric() || ch == '_')
+                        });
+                    if renamed || typed {
+                        aliases.push(format!("{file}: {tail}"));
+                    }
+                }
+            }
+        }
+        assert!(
+            aliases.is_empty(),
+            "the engine's type is aliased: {aliases:?}"
+        );
+
+        // (ii) One `Engine::with_all(` in the two crates, lib.rs's, poster None.
+        let with_all = ["Engine::with_", "all("].concat();
+        let mut sites = Vec::new();
+        for (file, text) in both() {
+            for _ in text.matches(with_all.as_str()) {
+                sites.push(file.clone());
+            }
+        }
+        assert_eq!(
+            sites,
+            vec!["overlay-cloudflare/lib.rs".to_string()],
+            "the Worker builds its engine through one Engine::with_all"
+        );
+        let lib = &worker.iter().find(|(f, _, _)| f == "lib.rs").unwrap().1;
+        let open = lib.find(with_all.as_str()).unwrap() + with_all.len();
+        let close = open + lib[open..].find(");").unwrap();
+        let args: Vec<&str> = lib[open..close]
+            .split(',')
+            .filter(|a| !a.is_empty())
+            .collect();
+        assert_eq!(args.len(), 8, "Engine::with_all's arguments: {args:?}");
+        assert_eq!(
+            args[4], "None",
+            "Engine::with_all's fifth argument (the peer poster) is None: {args:?}"
+        );
+
+        // (iii) The deprecated poster is named nowhere but broadcaster.rs.
+        let poster = ["Worker", "Broadcaster"].concat();
+        let named: Vec<String> = both()
+            .filter(|(f, t)| {
+                f != "overlay-cloudflare/broadcaster.rs" && t.contains(poster.as_str())
+            })
+            .map(|(f, _)| f)
+            .collect();
+        assert!(
+            named.is_empty(),
+            "the deprecated poster is named outside broadcaster.rs: {named:?}"
+        );
+
+        // (iv) The app layer constructs no engine.
+        let builds = [
+            ["Engine::", "new("].concat(),
+            ["Engine::", "with_"].concat(),
+            ["Engine", "Builder"].concat(),
+        ];
+        let app_builds: Vec<(String, String)> = app
+            .iter()
+            .flat_map(|(f, t, _)| {
+                builds
+                    .iter()
+                    .filter(|n| t.contains(n.as_str()))
+                    .map(move |n| (f.clone(), n.clone()))
+            })
+            .collect();
+        assert!(
+            app_builds.is_empty(),
+            "the app layer builds an engine: {app_builds:?}"
+        );
+
+        // (v) The route's propagation is made under `wait_until` after the submit.
+        let routes = squeeze(&code_only(include_str!("routes.rs")));
+        let parts = &routes[routes.find("asyncfnsubmit_parts(").unwrap()..];
+        let parts = &parts[..parts.find("fnwith_server_timing(").unwrap()];
+        let submit = parts
+            .find(&["engine.submit_with_", "report(&tagged_beef,mode).await"].concat())
+            .expect("the engine's submit");
+        let fanout = parts
+            .find(&["mainnet_fanout::fan_out_", "counted("].concat())
+            .expect("the route's fan-out");
+        let wait = parts[..fanout]
+            .rfind("ctx.wait_until(asyncmove{")
+            .expect("the fan-out's wait_until");
+        assert!(
+            submit < wait && wait < fanout,
+            "the fan-out is scheduled under wait_until after the engine's submit \
+             (submit at {submit}, wait_until at {wait}, fan-out at {fanout})"
+        );
+    }
 
     /// The W1-OBS lens's LOW-3: `/admin/complete-proofs` writes its courier
     /// counters in `ctx.wait_until` after the answer is built, as the door does,

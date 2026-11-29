@@ -386,15 +386,17 @@ impl CloudflareAdvertiser {
 
         // God-tier B: fan out our SHIP/SLAP self-advertisements to every
         // mainnet tm_X peer discovered via DEFAULT_SLAP_TRACKERS. Without
-        // this, only the Engine's local ls_ship propagation runs, and no
-        // mainnet overlay learns that we serve these topics — defeating
-        // the whole point of registering. With this, a default-configured
+        // this, no other overlay host is posted the advertisement (the
+        // Worker's engine has no peer poster since 0.5.1), so a mainnet
+        // overlay would learn that we serve these topics only by syncing
+        // from us — defeating the whole point of registering. With this, a default-configured
         // `@bsv/sdk` LookupResolver client discovers us in `ls_ship` and
         // routes queries to us directly. See `crate::mainnet_fanout` for
         // the SHIPBroadcaster port and parity notes.
         //
-        // Runs *after* the engine submits locally (in the caller) AND
-        // after we've signed+broadcast via ARC above. Errors swallowed —
+        // Runs *before* the engine submits the advertisement locally (the
+        // caller submits what this returns) and after we've signed+broadcast
+        // via ARC above. Errors swallowed —
         // mainnet trackers may be transient (the sync_advertisements cron
         // retries every 15 minutes anyway).
         crate::mainnet_fanout::fan_out(&tagged, Some(&self.hosting_url)).await;
