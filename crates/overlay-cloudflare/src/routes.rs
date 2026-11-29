@@ -660,14 +660,14 @@ pub async fn get_doc_for_lookup_service(
 
 /// POST /submit — binary BEEF body + X-Topics header → Steak JSON.
 ///
-/// After local admission via `engine.submit()` (which also runs the Engine's
-/// built-in SHIP propagation to peers in our own `ls_ship` storage), this
-/// route fans out the BEEF to every mainnet tm_X peer discovered via the
+/// After local admission via `engine.submit()` (the Worker's engine has no
+/// peer poster since 0.5.1, so this fan-out is the route's only propagation
+/// to other overlay hosts), this route fans out the BEEF to every mainnet tm_X peer discovered via the
 /// DEFAULT_SLAP_TRACKERS (SHIPBroadcaster parity — see
-/// `crate::mainnet_fanout`). That second step ensures our newly admitted
-/// records reach every overlay on the mainnet network, including hosts
-/// whose SHIP adverts haven't been indexed in our local storage yet
-/// (fresh deploy, sync lag, or migration windows at BSVA).
+/// `crate::mainnet_fanout`). It reaches the overlays the mainnet trackers
+/// list and SHIP admission admits (at most `FANOUT_MAX_HOSTS`), whether or
+/// not our own index holds their adverts; a host only our own index knows
+/// is no longer posted to (0.5.1).
 ///
 /// The fan-out is best-effort and runs in the BACKGROUND via
 /// `ctx.wait_until(...)` — it is handed to the runtime *after* the response
