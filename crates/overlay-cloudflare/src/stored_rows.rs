@@ -464,19 +464,17 @@ impl Summary {
 
 /// Every entry of the body that names a BUMP which does not carry its txid at
 /// level 0 (an index the body does not hold included), in the body's order:
-/// its txid and the index it names. One pass of the house's stream reader;
-/// bytes that do not read answer none (the door's refusal names them).
+/// its txid and the index it names, as the bytes carry it (a 64-byte
+/// entry's included: `beef_limits::fold_held_claimed`). One pass of the
+/// house's stream reader; bytes that do not read answer none (the door's
+/// refusal names them).
 fn false_proof_claims(bytes: &[u8]) -> Vec<(String, u64)> {
     use bsv_rs::transaction::beef_stream::{display_hex, Element, Hash32};
     let mut carried: Vec<std::collections::HashSet<Hash32>> = Vec::new();
     let mut claims = Vec::new();
-    let read = beef_limits::fold_held(bytes, |element| match element {
-        Element::Bump(bump) => carried.push(bump.proven().copied().collect()),
-        Element::Tx {
-            txid,
-            bump_index: Some(named),
-            ..
-        } => {
+    let read = beef_limits::fold_held_claimed(bytes, |element, claim| match (element, claim) {
+        (Element::Bump(bump), _) => carried.push(bump.proven().copied().collect()),
+        (Element::Tx { txid, .. }, Some(named)) => {
             let carries = usize::try_from(named)
                 .ok()
                 .and_then(|i| carried.get(i))

@@ -210,6 +210,40 @@ pub fn fold_held(bytes: &[u8], mut visit: impl FnMut(Element)) -> Result<BeefRea
     Ok(tally.read(decoder.version(), decoder.subject(), decoder.offset()))
 }
 
+/// [`fold_held`], each element handed with the BUMP index its own entry
+/// names AS THE BYTES CARRY IT ([`ClaimAsWritten`]): the element's index for
+/// every entry but one of exactly [`AMBIGUOUS_MERKLE_LEAF_LEN`] bytes, whose
+/// claim bsv-rs's element does not carry and which is read from the frame.
+/// `None` for a BUMP, a txid-only entry and an entry naming none. Every
+/// reader of this repository that judges a CLAIM (does the BUMP it names
+/// carry it) folds through here; a reader of a PROOF reads the element's
+/// index, the claim through the 64-byte rule.
+pub fn fold_held_claimed(
+    bytes: &[u8],
+    mut visit: impl FnMut(Element, Option<u64>),
+) -> Result<BeefRead, Refusal> {
+    let mut decoder = BeefDecoder::new();
+    let mut tally = Tally::default();
+    let mut claims = ClaimAsWritten::new();
+    let mut input = bytes;
+    loop {
+        let before = decoder.offset();
+        match decoder.next(&mut input)? {
+            Step::Element(element) => {
+                tally.see(&element);
+                let claim = claims.of(bytes, decoder.version(), before, &element);
+                visit(element, claim);
+            }
+            Step::NeedMore => {
+                decoder.finish()?;
+                break;
+            }
+            Step::Done => break,
+        }
+    }
+    Ok(tally.read(decoder.version(), decoder.subject(), decoder.offset()))
+}
+
 /// The door over held bytes: refuses invalid bytes only, with the offset and
 /// the kind.
 pub fn read_beef(bytes: &[u8]) -> Result<BeefRead, Refusal> {
@@ -417,7 +451,10 @@ impl LinkHeap {
 /// An upper bound on the heap bsv-rs's link of `txid` out of `beef` holds,
 /// computed before anything is linked (its walk is bsv-rs's own,
 /// `Beef::add_input_proof`: a transaction a BUMP proves is not descended, a
-/// source the BEEF does not carry is not linked). Each copy of a transaction
+/// source the BEEF does not carry is not linked, and, since bsv-rs 0.8.16, a
+/// transaction of exactly [`AMBIGUOUS_MERKLE_LEAF_LEN`] bytes is given no
+/// BUMP of the BEEF and IS descended, as an unproven transaction is: the
+/// estimate gives it none either and walks under it). Each copy of a transaction
 /// is charged its inputs, outputs and wire bytes, each copy of a BUMP its
 /// leaves. The count stops once `beyond` is past `stop_at`. Each source's wire
 /// form is read once (one transient copy of one transaction); no script is
@@ -459,10 +496,19 @@ pub fn link_heap_estimate(beef: &Beef, txid: &str, stop_at: u64) -> LinkHeap {
     let Some(subject) = beef.find_txid(txid).and_then(|e| e.tx()) else {
         return heap;
     };
+    // The BEEF's BUMP for a transaction, as the link attaches it: none for
+    // one of exactly 64 bytes (bsv-rs 0.8.16's link descends it).
+    let beef_bump = |tx: &Transaction, id: &str| {
+        if tx_is_ambiguous_merkle_leaf(tx) {
+            None
+        } else {
+            bump_of.get(id).copied()
+        }
+    };
     let subject_bump = subject
         .merkle_path
         .as_ref()
-        .or_else(|| bump_of.get(txid).copied());
+        .or_else(|| beef_bump(subject, txid));
     heap.linear = heap
         .linear
         .saturating_add(tx_weight(subject))
@@ -495,7 +541,7 @@ pub fn link_heap_estimate(beef: &Beef, txid: &str, stop_at: u64) -> LinkHeap {
             let bump = source
                 .merkle_path
                 .as_ref()
-                .or_else(|| bump_of.get(src).copied());
+                .or_else(|| beef_bump(source, src));
             let weight = tx_weight(source);
             stubs.insert(src, (weight, bump));
             heap.beyond = heap.beyond.saturating_add(weight.saturating_mul(2));
@@ -606,7 +652,7 @@ pub fn is_link_bound(e: &bsv_rs::Error) -> bool {
 /// [`tx_is_ambiguous_merkle_leaf`] a parsed transaction.
 pub use crate::script_door::{
     entry_is_ambiguous_merkle_leaf, false_proof_claim_of, is_ambiguous_merkle_leaf,
-    tx_is_ambiguous_merkle_leaf, AMBIGUOUS_MERKLE_LEAF_LEN,
+    tx_is_ambiguous_merkle_leaf, ClaimAsWritten, AMBIGUOUS_MERKLE_LEAF_LEN, CLAIM_NOT_PLACED,
 };
 
 /// [`is_ambiguous_merkle_leaf`] of a raw transaction held as hex (the
@@ -626,16 +672,10 @@ pub fn hex_is_ambiguous_merkle_leaf(raw_hex: &str) -> bool {
 #[must_use]
 pub fn own_entry_names_ambiguous_proof(bytes: &[u8], txid: &str) -> bool {
     let mut found = false;
-    let read = fold_held(bytes, |element| {
-        if let Element::Tx {
-            txid: id,
-            bump_index,
-            body,
-            ..
-        } = element
-        {
+    let read = fold_held_claimed(bytes, |element, claim| {
+        if let Element::Tx { txid: id, body, .. } = element {
             if display_hex(&id) == txid {
-                found = bump_index.is_some() && is_ambiguous_merkle_leaf(body.raw.len());
+                found = claim.is_some() && is_ambiguous_merkle_leaf(body.raw.len());
             }
         }
     });
@@ -654,17 +694,12 @@ pub fn own_entry_names_proof_it_lacks(bytes: &[u8], txid: &str) -> bool {
     let wanted = wire_hash_of(txid);
     let mut carrying: Vec<bool> = Vec::new();
     let mut found = false;
-    let read = fold_held(bytes, |element| match element {
+    let read = fold_held_claimed(bytes, |element, claim| match element {
         Element::Bump(bump) => {
             carrying.push(wanted.is_some_and(|w| bump.proven().any(|h| *h == w)));
         }
-        Element::Tx {
-            txid: id,
-            bump_index,
-            body,
-            ..
-        } if display_hex(&id) == txid => {
-            found = bump_index.is_some_and(|named| {
+        Element::Tx { txid: id, body, .. } if display_hex(&id) == txid => {
+            found = claim.is_some_and(|named| {
                 is_ambiguous_merkle_leaf(body.raw.len())
                     || !usize::try_from(named)
                         .ok()
@@ -689,7 +724,7 @@ pub fn own_entry_names_proof_it_lacks(bytes: &[u8], txid: &str) -> bool {
 pub fn holds_ambiguous_false_claim(beef: &Beef) -> bool {
     beef.txs.iter().any(|entry| {
         entry_is_ambiguous_merkle_leaf(entry)
-            && entry.bump_index().is_some_and(|named| {
+            && entry.bump_index_as_written().is_some_and(|named| {
                 let txid = entry.txid();
                 !beef.bumps.get(named).is_some_and(|bump| {
                     bump.path
@@ -700,24 +735,6 @@ pub fn holds_ambiguous_false_claim(beef: &Beef) -> bool {
                 })
             })
     })
-}
-
-/// The first raw-transaction entry of the held bytes that names a BUMP
-/// index, with that index (`None`: none names one, or the bytes do not read).
-/// For a body with NO BUMP, every such entry names a proof that is not there.
-pub(crate) fn first_named_bump(bytes: &[u8]) -> Option<(String, u64)> {
-    let mut first = None;
-    let read = fold_held(bytes, |element| {
-        if let Element::Tx {
-            txid,
-            bump_index: Some(named),
-            ..
-        } = element
-        {
-            first.get_or_insert((display_hex(&txid), named));
-        }
-    });
-    read.ok().and(first)
 }
 
 /// Whether `txid`'s OWN entry in the held bytes is a raw transaction of
@@ -1131,11 +1148,12 @@ mod door_pin {
         );
     }
 
-    /// A body with NO BUMP: [`first_named_bump`] answers the first entry
-    /// that names a BUMP index, with the index (a proof that is not there);
-    /// a body none of whose entries names one, and bytes that do not read,
-    /// answer `None`. And [`own_entry_names_proof_it_lacks`] over the same
-    /// bodies.
+    /// A body with NO BUMP whose entry names a BUMP index (a proof that is
+    /// not there): [`own_entry_names_proof_it_lacks`] names it at 64 bytes and
+    /// at 65, a body none of whose entries names one and bytes that do not
+    /// read answer `false`, and the structure read refuses it at both
+    /// lengths (the hatch's first step; bsv-rs 0.8.16 judges the claim
+    /// before the 64-byte rule).
     #[test]
     fn prep051_a_body_with_no_bump_whose_entry_names_one() {
         use bsv_rs::script::{LockingScript, Script, UnlockingScript};
@@ -1172,18 +1190,25 @@ mod door_pin {
             let later = tx_of(&claimed.id(), 9);
             let body = wire(&[(&first, None), (&claimed, Some(2)), (&later, Some(0))]);
             assert!(read_beef(&body).is_ok(), "the stream reads the body");
-            assert_eq!(first_named_bump(&body), Some((claimed.id(), 2)));
+            // Its first entry's input names no earlier element: that is read
+            // first; the claimed entry alone is refused for its claim.
+            let refusal = structure_roots(&body).expect_err("the structure read refuses it");
+            assert_eq!(refusal.kind(), Kind::InputNamesNoElement, "{lock_len}");
+            let alone = wire(&[(&claimed, Some(2))]);
+            let refusal = structure_roots(&alone).expect_err("the structure read refuses it");
+            assert_eq!(refusal.kind(), Kind::BumpIndexNamesNoBump, "{lock_len}");
             assert!(own_entry_names_proof_it_lacks(&body, &claimed.id()));
             assert!(own_entry_names_proof_it_lacks(&body, &later.id()));
             assert!(!own_entry_names_proof_it_lacks(&body, &first.id()));
             assert!(!has_proof(&body, &claimed.id()));
             let unnamed = wire(&[(&first, None), (&claimed, None)]);
-            assert_eq!(first_named_bump(&unnamed), None);
             assert!(!own_entry_names_proof_it_lacks(&unnamed, &claimed.id()));
             let mut cut = body.clone();
             cut.truncate(body.len() - 3);
-            assert_eq!(first_named_bump(&cut), None, "bytes that do not read");
-            assert!(!own_entry_names_proof_it_lacks(&cut, &claimed.id()));
+            assert!(
+                !own_entry_names_proof_it_lacks(&cut, &claimed.id()),
+                "bytes that do not read"
+            );
         }
     }
 

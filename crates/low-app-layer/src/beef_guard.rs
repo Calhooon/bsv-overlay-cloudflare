@@ -254,8 +254,11 @@ pub fn strip_bumps(beef_bytes: &[u8], subject: &str, refuted: &[usize]) -> Optio
         return None; // nothing named was a bump of this BEEF
     }
     beef.bumps = kept;
+    // The index AS WRITTEN: bsv-rs's `bump_index` answers none for a 64-byte
+    // entry whatever it names, and the strip must remap that entry's claim
+    // too, or the written body would name a BUMP the claim did not.
     for tx in beef.txs.iter_mut() {
-        if let Some(i) = tx.bump_index() {
+        if let Some(i) = tx.bump_index_as_written() {
             tx.set_bump_index(remap.get(i).copied().flatten());
         }
     }
@@ -494,7 +497,7 @@ pub fn refuted_body(height: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bsv_rs::transaction::{MerklePathLeaf, Transaction};
+    use bsv_rs::transaction::{BeefTx, MerklePathLeaf, Transaction};
 
     /// A real mainnet raw tx (the compaction module's fixture): the
     /// unproven grandparent whose own inputs are NOT in any BEEF here.
@@ -789,6 +792,62 @@ mod tests {
         let (unclaimed, refuted) = body(false);
         let out = strip_bumps(&unclaimed, &child.id(), &[refuted]).expect("the control is served");
         assert!(Beef::from_binary(&out).unwrap().is_valid(false));
+    }
+
+    /// A STRIP REMAPS A 64-BYTE ENTRY'S CLAIM AS WRITTEN (bsv-rs 0.8.16:
+    /// `BeefTx::bump_index` answers none for a 64-byte entry whatever it
+    /// names). The 64-byte ancestor names the BUMP that carries it, which
+    /// sits AFTER the refuted one: the strip re-points its claim with the
+    /// others, and the stripped body is served with that claim naming the
+    /// BUMP that carries it.
+    #[test]
+    fn lock0816_a_strip_remaps_a_64_byte_entrys_claim() {
+        let spending = |sources: &[(&str, u32)], lock_hex: &str| {
+            let mut s = String::from("01000000");
+            s.push_str(&format!("{:02x}", sources.len()));
+            for (txid, vout) in sources {
+                let mut prev = hex::decode(txid).unwrap();
+                prev.reverse();
+                s.push_str(&hex::encode(prev));
+                s.push_str(&hex::encode(vout.to_le_bytes()));
+                s.push_str("00ffffffff");
+            }
+            s.push_str("01");
+            s.push_str(&hex::encode(1000u64.to_le_bytes()));
+            s.push_str(lock_hex);
+            s.push_str("00000000");
+            Transaction::from_hex(&s).unwrap()
+        };
+        let gp = Transaction::from_hex(RAW_TX).unwrap();
+        let parent = spending(&[(&gp.id(), 0)], "0151");
+        let source = spending(&[(&"cc".repeat(32), 0)], "0151");
+        let small = spending(&[(&source.id(), 0)], "0461616151");
+        assert_eq!(small.to_binary().len(), 64);
+        let child = spending(&[(&parent.id(), 0), (&small.id(), 0)], "0151");
+        let mut beef = Beef::new();
+        let b_parent = beef.merge_bump(single_leaf_bump(&parent.id(), 965_771));
+        let b_small = beef.merge_bump(single_leaf_bump(&small.id(), 965_650));
+        let b_gp = beef.merge_bump(single_leaf_bump(&gp.id(), 965_700));
+        let b_source = beef.merge_bump(single_leaf_bump(&source.id(), 965_600));
+        assert_eq!((b_parent, b_small), (0, 1));
+        beef.merge_raw_tx(gp.to_binary(), Some(b_gp));
+        beef.merge_raw_tx(parent.to_binary(), Some(b_parent));
+        beef.merge_raw_tx(source.to_binary(), Some(b_source));
+        beef.merge_raw_tx(small.to_binary(), Some(b_small));
+        beef.merge_raw_tx(child.to_binary(), None);
+        let out = strip_bumps(&beef.to_binary(), &child.id(), &[b_parent])
+            .expect("the stripped body is served");
+        let mut served = Beef::from_binary(&out).unwrap();
+        assert!(served.is_valid(false));
+        let named = served
+            .find_txid(&small.id())
+            .and_then(BeefTx::bump_index_as_written)
+            .expect("the 64-byte ancestor keeps its claim");
+        assert!(
+            served.bumps[named].contains(&small.id()),
+            "its claim names the BUMP that carries it"
+        );
+        assert_eq!(served.bumps.len(), 3, "the refuted BUMP alone is stripped");
     }
 
     /// The overlay's TRIMMED store (ancestry dropped once the proof

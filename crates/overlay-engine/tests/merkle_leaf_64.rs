@@ -604,16 +604,15 @@ async fn c64f_g_a_false_proof_claim_is_refused_before_the_length_rule() {
                         "{what}: the false claim's words: {m}"
                     );
                 } else {
+                    // The hatch's structure read refuses the claim at both
+                    // lengths, before the 64-byte rule (bsv-rs 0.8.16), in
+                    // its words; with the sources absent an input naming no
+                    // earlier element can answer first.
                     assert!(m.starts_with("BEEF structure refused:"), "{what}: {m}");
-                    // A 64-byte entry with its sources present: the hatch's
-                    // own check answers, in the claim's words.
-                    if len == 64 && shape.starts_with("sources present") {
+                    if shape.starts_with("sources present") {
                         assert!(
-                            m.contains(&format!(
-                                "invalid merkle path for transaction {}: its entry names BUMP",
-                                parent.id()
-                            )),
-                            "{what}: the hatch's own false-claim check: {m}"
+                            m.contains("TxidNotInBump"),
+                            "{what}: the structure read refuses the claim: {m}"
                         );
                     }
                 }
@@ -795,10 +794,9 @@ async fn c64f2_c_the_latch_never_takes_a_false_proof_claim() {
 /// A BODY WITH NO BUMP whose entry names a BUMP index names a proof that is
 /// not there: the submit refuses it at 64 and at 65 bytes, with the script
 /// switch on (the walk's read, in the claim's words) and off (the hatch's
-/// structure refusal: a body with no BUMP has a first transaction whose
-/// input names no earlier element, which the structure read refuses), and
-/// admits nothing. The reader of the claim itself for such a body
-/// (`first_named_bump`) is pinned in the engine's `--lib prep051`.
+/// structure refusal), and admits nothing. The reader of the claim at rest
+/// for such a body (`own_entry_names_proof_it_lacks`) is pinned in the
+/// engine's `--lib prep051`.
 #[tokio::test]
 async fn prep051_a_proof_claim_in_a_body_with_no_bump_is_refused() {
     for len in [64usize, 65] {

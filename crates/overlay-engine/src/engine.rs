@@ -3642,16 +3642,13 @@ impl Engine {
         // accepted (a refused root returned above), so a forged path is
         // refused by its root, never by its depth. Parsed only when the body carries a
         // proven transaction; the tip asked only for an offset-0 proof.
-        if roots.is_empty() {
-            // No BUMP: an entry that names a BUMP index names a proof that is
-            // not there, whatever its length: the bad-proof refusal.
-            if let Some((txid, named)) = beef_limits::first_named_bump(beef_bytes) {
-                return Err(EngineError::SpvError(format!(
-                    "BEEF structure refused: {}",
-                    crate::script_door::false_proof_claim_words(&txid, named)
-                )));
-            }
-        } else {
+        //
+        // A FALSE PROOF CLAIM (an entry naming a BUMP that is not in the
+        // BEEF, or one that does not carry its txid) is refused by the
+        // structure read above at every length (bsv-rs 0.8.16 judges the
+        // claim before the 64-byte rule: `BumpIndexNamesNoBump`,
+        // `TxidNotInBump`), so no such body reaches the walk below.
+        if !roots.is_empty() {
             let beef = beef_limits::parse_beef(beef_bytes, &beef_limits::ENGINE_BEEF_LIMITS)
                 .map_err(|e| EngineError::BeefParseError(e.to_string()))?;
             let proven_in = proven_index(&beef);
@@ -3660,10 +3657,8 @@ impl Engine {
             // each of its inputs must name an EARLIER element of the BEEF
             // (the wire's order, the stream reader's rule for an unproven
             // transaction). The hatch runs no script, so that is the whole of
-            // "unproven" here. Before it, the false proof claim: a 64-byte
-            // entry naming a BUMP that does not carry it is the bad-proof
-            // refusal. An input naming no earlier element is the bad-proof
-            // refusal too.
+            // "unproven" here. An input naming no earlier element is the
+            // bad-proof refusal.
             let ambiguous = ambiguous_leaves(&beef);
             let mut earlier: HashSet<String> = HashSet::new();
             let mut tip: Option<u32> = None;
@@ -3674,12 +3669,6 @@ impl Engine {
                     continue;
                 }
                 if ambiguous.contains(txid.as_str()) {
-                    if let Some(named) = misnamed_bump(&beef, &txid) {
-                        return Err(EngineError::SpvError(format!(
-                            "BEEF structure refused: {}",
-                            crate::script_door::false_proof_claim_words(&txid, named)
-                        )));
-                    }
                     if proven_in.contains_key(txid.as_str()) {
                         let sourced = tx.tx().is_some_and(|body| {
                             body.inputs.iter().all(|input| {
@@ -5172,7 +5161,7 @@ impl Engine {
         let referenced: std::collections::HashSet<usize> = beef
             .txs
             .iter()
-            .filter_map(bsv_rs::transaction::BeefTx::bump_index)
+            .filter_map(bsv_rs::transaction::BeefTx::bump_index_as_written)
             .collect();
         if referenced.len() == beef.bumps.len() {
             return;
@@ -5187,7 +5176,11 @@ impl Engine {
         }
         beef.bumps = kept;
         for tx in &mut beef.txs {
-            if let Some(old) = tx.bump_index() {
+            // The index AS WRITTEN (bsv-rs 0.8.16's `bump_index` answers none
+            // for a 64-byte entry whatever it names): a BUMP a 64-byte entry
+            // names is kept and its index remapped, so a rewrite never writes
+            // a claim the bytes did not carry.
+            if let Some(old) = tx.bump_index_as_written() {
                 // An index past the BUMP list names no BUMP: the entry is
                 // left with none, never an index out of bounds.
                 tx.set_bump_index(remap.get(old).copied().flatten());
@@ -7165,11 +7158,11 @@ fn proven_index(beef: &Beef) -> HashMap<&str, usize> {
     proven
 }
 
-/// The BUMP `txid`'s own entry names when that BUMP does not carry `txid`
-/// at level 0 (`None`: no entry, a txid-only entry, an entry naming none, or
-/// one whose named BUMP carries it).
+/// The BUMP `txid`'s own entry names, as the bytes carry it, when that BUMP
+/// does not carry `txid` at level 0 (`None`: no entry, a txid-only entry, an
+/// entry naming none, or one whose named BUMP carries it).
 fn misnamed_bump(beef: &Beef, txid: &str) -> Option<u64> {
-    let named = beef.find_txid(txid)?.bump_index()?;
+    let named = beef.find_txid(txid)?.bump_index_as_written()?;
     let carries = beef.bumps.get(named).is_some_and(|bump| {
         bump.path
             .first()
@@ -15047,6 +15040,83 @@ mod tests {
         assert_eq!(beef.bumps.len(), 1, "the unreferenced BUMPs are dropped");
         assert_eq!(beef.find_txid(&a.id()).unwrap().bump_index(), None);
         assert_eq!(beef.find_txid(&b.id()).unwrap().bump_index(), Some(0));
+    }
+
+    /// A STITCH KEEPS A 64-BYTE ANCESTOR'S CLAIM AS WRITTEN (bsv-rs 0.8.16:
+    /// `BeefTx::bump_index` answers none for a 64-byte entry whatever it
+    /// names). A stored row whose subject is re-anchored onto a new path
+    /// (the stale BUMP dropped) and which carries a 64-byte ancestor naming
+    /// the BUMP that carries it: the ancestor's BUMP is kept and its index
+    /// remapped, so the written bytes hold no false claim (the walk's own
+    /// read finds none, and the ancestor's claim names a BUMP that carries
+    /// it).
+    #[test]
+    fn lock0816_a_stitch_keeps_a_64_byte_ancestors_claim_as_written() {
+        use bsv_rs::transaction::{
+            MerklePath, MerklePathLeaf, TransactionInput, TransactionOutput,
+        };
+        let tx_of = |source: &str, lock: &[u8]| {
+            let mut tx = Transaction::new();
+            let mut input = TransactionInput::new(source.to_string(), 0);
+            input.unlocking_script = Some(bsv_rs::script::UnlockingScript::from_script(
+                bsv_rs::script::Script::new(),
+            ));
+            tx.inputs.push(input);
+            tx.outputs.push(TransactionOutput::new(
+                1_000,
+                bsv_rs::script::LockingScript::from_binary(lock).unwrap(),
+            ));
+            tx
+        };
+        let path = |txid: &str, height: u32, sibling: &str| {
+            MerklePath::new(
+                height,
+                vec![vec![
+                    MerklePathLeaf::new(0, sibling.repeat(32)),
+                    MerklePathLeaf::new_txid(1, txid.to_string()),
+                ]],
+            )
+            .unwrap()
+        };
+        let ancestor = tx_of(&"aa".repeat(32), &[0x61, 0x61, 0x61, 0x51]);
+        assert_eq!(ancestor.to_binary().len(), 64);
+        let subject = tx_of(&ancestor.id(), &[0x61, 0x61, 0x61, 0x61, 0x51]);
+        let mut beef = Beef::new();
+        beef.bumps.push(path(&subject.id(), 800_001, "ee"));
+        beef.bumps.push(path(&ancestor.id(), 800_000, "ee"));
+        beef.merge_raw_tx(ancestor.to_binary(), Some(1));
+        beef.merge_raw_tx(subject.to_binary(), Some(0));
+        let stored = beef.to_binary();
+        assert_eq!(
+            crate::script_door::false_proof_claim_of(&stored),
+            None,
+            "the stored row holds no false claim"
+        );
+        // The reorged proof: the same height, another root.
+        let fresh = path(&subject.id(), 800_001, "dd");
+        let (out, attached) =
+            Engine::stitch_proof_attaching(&stored, &subject.id(), &fresh).expect("stitched");
+        assert!(attached);
+        assert_eq!(
+            crate::script_door::false_proof_claim_of(&out),
+            None,
+            "no false claim written"
+        );
+        let written = Beef::from_binary(&out).unwrap();
+        let named = written
+            .find_txid(&ancestor.id())
+            .and_then(bsv_rs::transaction::BeefTx::bump_index_as_written)
+            .expect("the ancestor still names its BUMP");
+        assert!(
+            written.bumps[named].contains(&ancestor.id()),
+            "the ancestor's claim names the BUMP that carries it"
+        );
+        assert_eq!(written.bumps.len(), 2, "the stale BUMP alone is dropped");
+        assert!(beef_limits::has_proof(&out, &subject.id()));
+        assert!(
+            !beef_limits::has_proof(&out, &ancestor.id()),
+            "the 64-byte rule"
+        );
     }
 
     include!("batch_tests.rs");

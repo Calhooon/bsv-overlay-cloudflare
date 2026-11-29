@@ -438,6 +438,146 @@ pub(crate) fn false_proof_claim_words(txid: &str, named: u64) -> String {
     )
 }
 
+/// THE CLAIM AS THE BYTES CARRY IT: the BUMP index a raw transaction's own
+/// entry names in the frame, whatever the transaction's length. bsv-rs's
+/// stream element answers `bump_index: None` for an entry of exactly
+/// [`AMBIGUOUS_MERKLE_LEAF_LEN`] bytes, whatever that entry names (since
+/// 0.8.16: the 64-byte rule applied at the element); this repository judges
+/// the CLAIM before the length rule (a false claim is refused whatever the
+/// length), so every reader of a claim in a stream reads it here. For every
+/// other entry the element's index is the index as written and is answered
+/// as it is. For a 64-byte entry the index is read from the frame at the
+/// element's place: in V1 the flag after the raw transaction, then its
+/// varint; in V2 the format byte at the end of the element before it (after
+/// the header and the transaction count for the first entry), then its
+/// varint, which end where the raw transaction begins. The one reader of the
+/// frame is still bsv-rs's decoder: this places two fields of an entry it
+/// read, and the place is checked against the element's own offset. A place
+/// that does not check answers [`CLAIM_NOT_PLACED`], an index no BEEF holds,
+/// so every caller reads it as a false claim (fail closed); no frame the
+/// decoder reads reaches it (pin `lock0816_the_claim_as_written_is_the_sdks`).
+#[derive(Debug, Default)]
+pub struct ClaimAsWritten {
+    entries: u64,
+}
+
+/// The index [`ClaimAsWritten`] answers for a 64-byte entry whose frame it
+/// cannot place: no BEEF holds that many BUMPs, so it is a false claim.
+pub const CLAIM_NOT_PLACED: u64 = u64::MAX;
+
+impl ClaimAsWritten {
+    /// A reader for one pass over one body, from its first element.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The index `element`'s own entry names as the bytes carry it. `bytes`
+    /// is the whole body, `version` the frame's version word as the decoder
+    /// read it, `before` the decoder's offset before it read `element`.
+    /// Every element of the pass is handed here, in order (a txid-only entry
+    /// and a BUMP answer `None`).
+    pub fn of(
+        &mut self,
+        bytes: &[u8],
+        version: Option<u32>,
+        before: u64,
+        element: &Element,
+    ) -> Option<u64> {
+        match element {
+            Element::Bump(_) => None,
+            Element::TxidOnly { .. } => {
+                self.entries += 1;
+                None
+            }
+            Element::Tx {
+                offset,
+                bump_index,
+                body,
+                ..
+            } => {
+                let first = self.entries == 0;
+                self.entries += 1;
+                if bump_index.is_some() || !is_ambiguous_merkle_leaf(body.raw.len()) {
+                    return *bump_index;
+                }
+                match placed_claim(bytes, version, before, first, *offset, body.raw.len()) {
+                    Some(Placed::Unclaimed) => None,
+                    Some(Placed::Names(index)) => Some(index),
+                    None => Some(CLAIM_NOT_PLACED),
+                }
+            }
+        }
+    }
+}
+
+/// A canonical varint at `at`: its value and its length.
+fn varint_at(bytes: &[u8], at: usize) -> Option<(u64, usize)> {
+    let lead = *bytes.get(at)?;
+    let n = match lead {
+        0xFD => 3,
+        0xFE => 5,
+        0xFF => 9,
+        _ => return Some((u64::from(lead), 1)),
+    };
+    let tail = bytes.get(at + 1..at + n)?;
+    let value = tail
+        .iter()
+        .rev()
+        .fold(0u64, |acc, b| (acc << 8) | u64::from(*b));
+    Some((value, n))
+}
+
+/// What a placed entry's frame names.
+enum Placed {
+    /// No BUMP.
+    Unclaimed,
+    /// BUMP `i`.
+    Names(u64),
+}
+
+/// The claim a raw transaction at `offset` (of `len` bytes) names in the
+/// frame; `None`: not placed.
+fn placed_claim(
+    bytes: &[u8],
+    version: Option<u32>,
+    before: u64,
+    first: bool,
+    offset: u64,
+    len: usize,
+) -> Option<Placed> {
+    let offset = usize::try_from(offset).ok()?;
+    if version == Some(bsv_rs::transaction::BEEF_V1) {
+        let at = offset.checked_add(len)?;
+        return match *bytes.get(at)? {
+            0 => Some(Placed::Unclaimed),
+            1 => Some(Placed::Names(varint_at(bytes, at + 1)?.0)),
+            _ => None,
+        };
+    }
+    let mut start = usize::try_from(before).ok()?;
+    if first {
+        if start == 0 {
+            // No BUMP came before: the decoder's first call read the header.
+            let word = u32::from_le_bytes(bytes.get(0..4)?.try_into().ok()?);
+            if word == bsv_rs::transaction::ATOMIC_BEEF {
+                start = 36;
+            }
+            start += 4;
+            start += varint_at(bytes, start)?.1;
+        }
+        start += varint_at(bytes, start)?.1;
+    }
+    match *bytes.get(start)? {
+        0 if start + 1 == offset => Some(Placed::Unclaimed),
+        1 => {
+            let (index, n) = varint_at(bytes, start + 1)?;
+            (start + 1 + n == offset).then_some(Placed::Names(index))
+        }
+        _ => None,
+    }
+}
+
 /// The BUMP `txid`'s own entry names when that BUMP does NOT carry `txid`
 /// at level 0 (`None`: it names none, or the one it names carries it). One
 /// streaming pass that keeps the positions of the BUMPs carrying `txid` and
@@ -448,22 +588,23 @@ fn misnamed_bump(beef_bytes: &[u8], txid: &Hash32) -> Option<u64> {
     let mut carrying: Vec<u64> = Vec::new();
     let mut position: u64 = 0;
     let mut named: Option<u64> = None;
+    let mut claims = ClaimAsWritten::new();
     let mut stream = BeefStream::new(beef_bytes);
     loop {
-        match stream.next_element() {
-            Ok(Some(Element::Bump(bump))) => {
+        let before = stream.offset();
+        let Ok(Some(element)) = stream.next_element() else {
+            break;
+        };
+        let claim = claims.of(beef_bytes, stream.version(), before, &element);
+        match element {
+            Element::Bump(bump) => {
                 if bump.proven().any(|h| h == txid) {
                     carrying.push(position);
                 }
                 position += 1;
             }
-            Ok(Some(Element::Tx {
-                txid: id,
-                bump_index,
-                ..
-            })) if id == *txid => named = bump_index,
-            Ok(Some(_)) => {}
-            Ok(None) | Err(_) => break,
+            Element::Tx { txid: id, .. } if id == *txid => named = claim,
+            _ => {}
         }
     }
     named.filter(|n| !carrying.contains(n))
@@ -520,11 +661,19 @@ impl DoorIndex {
     fn read(beef_bytes: &[u8]) -> Result<Self, EngineError> {
         let mut index = Self::default();
         let mut bumps: u64 = 0;
+        let mut claims = ClaimAsWritten::new();
         let mut stream = BeefStream::new(beef_bytes);
-        while let Some(element) = stream
-            .next_element()
-            .map_err(|e| EngineError::BeefParseError(e.to_string()))?
-        {
+        loop {
+            let before = stream.offset();
+            let Some(element) = stream
+                .next_element()
+                .map_err(|e| EngineError::BeefParseError(e.to_string()))?
+            else {
+                break;
+            };
+            // The claim as the bytes carry it: bsv-rs's element answers none
+            // for a 64-byte entry whatever it names (`ClaimAsWritten`).
+            let claim = claims.of(beef_bytes, stream.version(), before, &element);
             match element {
                 Element::Bump(bump) => {
                     bumps += 1;
@@ -536,10 +685,7 @@ impl DoorIndex {
                     }
                 }
                 Element::Tx {
-                    offset,
-                    txid,
-                    bump_index,
-                    body,
+                    offset, txid, body, ..
                 } => {
                     // A FALSE PROOF CLAIM, refused before the length rule and
                     // whatever the length: an entry that names a BUMP which
@@ -550,7 +696,7 @@ impl DoorIndex {
                     // carries the txid is refused where the path would be
                     // used: the roots check, and the walk for a 64-byte entry
                     // ([`misnamed_bump`]).
-                    if let Some(named) = bump_index {
+                    if let Some(named) = claim {
                         if named >= bumps || !index.proven.contains(&txid) {
                             let id = display_hex(&txid);
                             return Err(EngineError::ScriptWalkInconclusive {
@@ -1644,5 +1790,137 @@ mod tests {
             DOOR_CHARGES.tx_output,
             grown(size_of::<OutputAt>()) + grown(size_of::<TxOutput>())
         );
+    }
+
+    /// THE CLAIM AS WRITTEN IS THE SDK'S (bsv-rs 0.8.16): over bodies in the
+    /// three frames (V1, V2 with txid-only entries, atomic), with none, one or
+    /// two BUMPs, entries of 64, 65 and 69 bytes and every kind of claim (none,
+    /// the BUMP that carries it, one that does not, an index past the list,
+    /// one written in a three-byte varint), the index [`ClaimAsWritten`]
+    /// reads for every raw entry, through the held-bytes fold and through the
+    /// stream, is `BeefTx::bump_index_as_written` of the SDK's parse of the
+    /// same bytes, and never [`CLAIM_NOT_PLACED`].
+    #[test]
+    fn lock0816_the_claim_as_written_is_the_sdks() {
+        use bsv_rs::transaction::{Beef, MerklePath, MerklePathLeaf, Transaction, BEEF_V1};
+        let raw = |tag: u8, lock_len: usize, outputs: usize| -> Vec<u8> {
+            let mut raw = 1u32.to_le_bytes().to_vec();
+            raw.push(1);
+            raw.extend_from_slice(&[tag; 32]);
+            raw.extend_from_slice(&0u32.to_le_bytes());
+            raw.push(0);
+            raw.extend_from_slice(&u32::MAX.to_le_bytes());
+            raw.push(outputs as u8);
+            for _ in 0..outputs {
+                raw.extend_from_slice(&5u64.to_le_bytes());
+                raw.push(lock_len as u8);
+                raw.extend(std::iter::repeat_n(0x51, lock_len));
+            }
+            raw.extend_from_slice(&0u32.to_le_bytes());
+            raw
+        };
+        let path = |txid: &str, height: u32| {
+            MerklePath::new(
+                height,
+                vec![vec![
+                    MerklePathLeaf::new(0, "ee".repeat(32)),
+                    MerklePathLeaf::new_txid(1, txid.to_string()),
+                ]],
+            )
+            .expect("a two-leaf BUMP")
+        };
+        let mut bodies = 0usize;
+        let mut sixty_four = 0usize;
+        for version in [Some(BEEF_V1), None] {
+            for atomic in [false, true] {
+                if atomic && version.is_some() {
+                    continue;
+                }
+                for bumps in 0..3usize {
+                    for claim in 0..5usize {
+                        for (len, outputs) in [(64usize, 1usize), (65, 1), (69, 1), (64, 2)] {
+                            let lock_len = if outputs == 1 { len - 60 } else { 1 };
+                            let subject = raw(9, lock_len, outputs);
+                            let subject_id = Transaction::from_binary(&subject).unwrap().id();
+                            let carried = raw(7, 5, 1);
+                            let carried_id = Transaction::from_binary(&carried).unwrap().id();
+                            let mut beef = version.map_or_else(Beef::new, Beef::with_version);
+                            for b in 0..bumps {
+                                let at = if b == 0 { &subject_id } else { &carried_id };
+                                beef.bumps.push(path(at, 900_000 + b as u32));
+                            }
+                            let named = match claim {
+                                0 => None,
+                                1 if bumps > 0 => Some(0),
+                                2 if bumps > 1 => Some(1),
+                                3 => Some(bumps + 2),
+                                4 => Some(300),
+                                _ => Some(0),
+                            };
+                            if version.is_none() {
+                                beef.merge_txid_only("ab".repeat(32));
+                            }
+                            beef.merge_raw_tx(carried.clone(), (bumps > 1).then_some(1));
+                            beef.merge_raw_tx(subject.clone(), named);
+                            // The atomic frame by hand (bsv-rs's atomic writer refuses
+                            // an index past the list): the prefix, the subject, the body.
+                            let bytes = if atomic {
+                                let mut out =
+                                    bsv_rs::transaction::ATOMIC_BEEF.to_le_bytes().to_vec();
+                                let mut id = bsv_rs::primitives::from_hex(&subject_id).unwrap();
+                                id.reverse();
+                                out.extend(id);
+                                out.extend(beef.to_binary());
+                                out
+                            } else {
+                                beef.to_binary()
+                            };
+                            let sdk = Beef::from_binary(&bytes).expect("the SDK parses it");
+                            let want = |id: &str| {
+                                sdk.find_txid(id)
+                                    .and_then(bsv_rs::transaction::BeefTx::bump_index_as_written)
+                                    .map(|i| i as u64)
+                            };
+                            let mut folded = Vec::new();
+                            crate::beef_limits::fold_held_claimed(&bytes, |element, claim| {
+                                if let Element::Tx { txid, body, .. } = &element {
+                                    folded.push((display_hex(txid), body.raw.len(), claim));
+                                }
+                            })
+                            .expect("the fold reads it");
+                            let mut streamed = Vec::new();
+                            let mut claims = ClaimAsWritten::new();
+                            let mut stream = BeefStream::new(bytes.as_slice());
+                            loop {
+                                let before = stream.offset();
+                                let Some(element) = stream.next_element().expect("streams") else {
+                                    break;
+                                };
+                                let claim = claims.of(&bytes, stream.version(), before, &element);
+                                if let Element::Tx { txid, body, .. } = &element {
+                                    streamed.push((display_hex(txid), body.raw.len(), claim));
+                                }
+                            }
+                            assert_eq!(folded, streamed);
+                            assert_eq!(folded.len(), 2);
+                            for (id, raw_len, claim) in folded {
+                                let what = format!(
+                                    "{version:?} atomic {atomic}, {bumps} BUMPs, claim {claim:?} \
+                                     ({named:?}), {raw_len} bytes"
+                                );
+                                assert_ne!(claim, Some(CLAIM_NOT_PLACED), "{what}");
+                                assert_eq!(claim, want(&id), "{what}");
+                                if raw_len == 64 && claim.is_some() {
+                                    sixty_four += 1;
+                                }
+                            }
+                            bodies += 1;
+                        }
+                    }
+                }
+            }
+        }
+        println!("lock0816: {bodies} bodies, {sixty_four} 64-byte entries naming a BUMP");
+        assert!(sixty_four >= 40, "{sixty_four}");
     }
 }
