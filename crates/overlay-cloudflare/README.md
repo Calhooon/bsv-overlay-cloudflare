@@ -32,7 +32,8 @@ Part of the [`bsv-overlay-cloudflare`][root] workspace.
 ### Cloudflare-native adapters
 
 - **`CloudflareAdvertiser`** (`advertiser.rs`) — `overlay_engine::Advertiser` impl that talks to a `@bsv/wallet-toolbox` storage backend via [`bsv-middleware-cloudflare`][mwc]'s `WorkerStorageClient`. Creates / finds / revokes on-chain SHIP/SLAP PushDrops.
-- **`WorkerBroadcaster`** / **`WorkerArcBroadcaster`** — `Broadcaster` impls for peer fan-out (SHIP) and TAAL ARC (miner broadcast).
+- **`WorkerArcBroadcaster`** — `ArcBroadcaster` impl for TAAL ARC (miner broadcast).
+- **`WorkerBroadcaster`** — deprecated since 0.5.1 and not used by the Worker: a `Broadcaster` that POSTs to a peer with no time bound of its own. The Worker's engine is handed no peer poster, so `Engine::submit` posts to no other overlay host before it writes (its Arcade broadcast is unchanged); the Worker propagates after its response through the mainnet fan-out (`mainnet_fanout.rs`). Removed at the next breaking release.
 - **`WorkerChainTracker`** — `ChainTracker` impl over a ChainTracks-API endpoint.
 - **`WorkerHealthChecker`** — `HealthChecker` impl used by the janitor.
 - **`WorkerGASPRemote(Factory)`** — GASP-over-HTTP transport.

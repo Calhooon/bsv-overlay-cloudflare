@@ -8774,7 +8774,23 @@ mod tests {
         hosting_url: Option<&str>,
     ) -> (Engine, Arc<Mutex<Vec<(String, Vec<String>)>>>) {
         let calls = broadcaster.calls.clone();
+        let engine = make_engine_with_poster(
+            admit_indices,
+            Some(Box::new(broadcaster)),
+            ship_domains,
+            hosting_url,
+        )
+        .await;
+        (engine, calls)
+    }
 
+    /// [`make_engine_with_broadcaster`] with any peer poster, or none.
+    async fn make_engine_with_poster(
+        admit_indices: Vec<u32>,
+        poster: Option<Box<dyn Broadcaster>>,
+        ship_domains: Vec<(&str, &str)>,
+        hosting_url: Option<&str>,
+    ) -> Engine {
         let mut managers: HashMap<String, Box<dyn TopicManagerTrait>> = HashMap::new();
         managers.insert(
             "tm_test".to_string(),
@@ -8839,17 +8855,15 @@ mod tests {
             ..Default::default()
         };
 
-        let engine = Engine::with_chain_tracker(
+        Engine::with_chain_tracker(
             managers,
             lookup_services,
             storage,
             None,
-            Some(Box::new(broadcaster)),
+            poster,
             None,
             config,
-        );
-
-        (engine, calls)
+        )
     }
 
     // ── Broadcaster Tests ─────────────────────────────────────────────
@@ -9006,6 +9020,122 @@ mod tests {
             0,
             "Broadcaster should not be called when no SHIP peers exist"
         );
+    }
+
+    /// A peer poster whose post never answers (a host that does not reply,
+    /// with no time bound on the request). `reached` is set when a post is
+    /// started, so a submit left pending is shown to wait on this post.
+    struct NeverAnsweringPoster {
+        reached: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait(?Send)]
+    impl Broadcaster for NeverAnsweringPoster {
+        async fn broadcast_to_host(
+            &self,
+            _host_url: &str,
+            _tagged_beef: &TaggedBEEF,
+        ) -> Result<(), String> {
+            self.reached
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            std::future::pending::<Result<(), String>>().await
+        }
+    }
+
+    /// Poll `fut` with a no-op waker at most `polls` times; `Some` once it
+    /// is ready. No clock is read.
+    fn poll_bounded<F: std::future::Future>(fut: F, polls: usize) -> Option<F::Output> {
+        let mut fut = std::pin::pin!(fut);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        for _ in 0..polls {
+            if let std::task::Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+                return Some(out);
+            }
+        }
+        None
+    }
+
+    /// PATCH-051, the witness of the Worker's change. A local `ls_ship`
+    /// lists another host for the topic, and a default-mode (`CurrentTx`)
+    /// submit of an admissible transaction is made on two engines.
+    ///
+    /// The first half shows the engine's order AS IT IS TODAY: handed a peer
+    /// poster whose post never answers, `Engine::submit` posts to the other
+    /// host before it writes the admission, so the submit does not return and
+    /// the storage holds no admission while it waits. That is what the
+    /// Worker's engine did until 0.5.1 (it was handed `WorkerBroadcaster`,
+    /// a fetch with no time bound).
+    ///
+    /// The second half is what the Worker now relies on: an engine handed NO
+    /// peer poster returns from the same submit with the admission written.
+    /// The Worker posts to other hosts after its response instead (the
+    /// mainnet fan-out under `wait_until`).
+    ///
+    /// The witness models the peer posts only: no network broadcaster (the
+    /// Worker's Arcade broadcast, the other arm of the same step) is
+    /// configured in either engine.
+    #[test]
+    fn patch051_the_write_waits_on_an_inline_peer_post_and_not_without_one() {
+        use std::future::Future as _;
+        let ship = vec![("https://peer1.example.com", "tm_test")];
+        let beef = test_tagged_beef(vec!["tm_test"]);
+
+        let reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let held = poll_bounded(
+            make_engine_with_poster(
+                vec![0],
+                Some(Box::new(NeverAnsweringPoster {
+                    reached: reached.clone(),
+                })),
+                ship.clone(),
+                Some("https://self.example.com"),
+            ),
+            64,
+        )
+        .expect("the engine builds");
+        {
+            let mut submit = std::pin::pin!(held.submit(&beef, SubmitMode::CurrentTx));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            for _ in 0..1_000 {
+                assert!(
+                    submit.as_mut().poll(&mut cx).is_pending(),
+                    "the submit returned while its peer post never answers"
+                );
+            }
+            assert!(
+                reached.load(std::sync::atomic::Ordering::SeqCst),
+                "the pending submit is waiting on the peer post, which was reached"
+            );
+            let admitted = poll_bounded(
+                held.storage()
+                    .find_output(TEST_TXID, 0, Some("tm_test"), None, false),
+                64,
+            )
+            .expect("the storage read answers")
+            .unwrap();
+            assert!(
+                admitted.is_none(),
+                "the admission is written before the peer post answers: {admitted:?}"
+            );
+        }
+
+        let free = poll_bounded(
+            make_engine_with_poster(vec![0], None, ship, Some("https://self.example.com")),
+            64,
+        )
+        .expect("the engine builds");
+        let steak = poll_bounded(free.submit(&beef, SubmitMode::CurrentTx), 1_000)
+            .expect("the submit returns with no peer poster")
+            .unwrap();
+        assert!(!steak["tm_test"].outputs_to_admit.is_empty());
+        let admitted = poll_bounded(
+            free.storage()
+                .find_output(TEST_TXID, 0, Some("tm_test"), None, false),
+            64,
+        )
+        .expect("the storage read answers")
+        .unwrap();
+        assert!(admitted.is_some(), "the admission is written");
     }
 
     // ── Configurable SpendNotification mock ─────────────────────────────
