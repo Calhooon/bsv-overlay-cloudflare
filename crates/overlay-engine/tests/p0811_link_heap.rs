@@ -558,3 +558,129 @@ fn p0811_l_a_consolidation_of_distinct_parents_links_to_a_few_thousand() {
         "4,379 are declined by the link bound"
     );
 }
+
+/// An unproven chain of `k` over a proven root, then a transaction of exactly
+/// 64 bytes spending its tip whose entry names a BUMP that carries it (a
+/// consistent claim), then, unless `as_subject`, a child spending it. bsv-rs
+/// 0.8.16's link attaches no path to the 64-byte entry and descends it, so
+/// the whole chain under it is linked.
+fn chain_under_64(k: u32, as_subject: bool) -> (Vec<u8>, String) {
+    let root = parent(1, 1, 1, &|_| vec![0x51], Some(1));
+    let mut beef = Beef::new();
+    let bump = beef.merge_bump(root.merkle_path.clone().unwrap());
+    beef.merge_raw_tx(root.to_binary(), Some(bump));
+    let mut id = root.id();
+    for _ in 0..k {
+        let mut tx = Transaction::new();
+        tx.inputs.push(input(&id, 0, &[]));
+        tx.outputs.push(TransactionOutput::new(1, lock(vec![0x51])));
+        id = tx.id();
+        beef.merge_raw_tx(tx.to_binary(), None);
+    }
+    let mut x = Transaction::new();
+    x.inputs.push(input(&id, 0, &[]));
+    x.outputs.push(TransactionOutput::new(
+        1,
+        lock(vec![0x61, 0x61, 0x61, 0x51]),
+    ));
+    assert_eq!(x.to_binary().len(), beef_limits::AMBIGUOUS_MERKLE_LEAF_LEN);
+    let x_bump = beef.merge_bump(
+        MerklePath::new(
+            900_001,
+            vec![vec![
+                MerklePathLeaf::new(0, "ee".repeat(32)),
+                MerklePathLeaf::new_txid(1, x.id()),
+            ]],
+        )
+        .unwrap(),
+    );
+    beef.merge_raw_tx(x.to_binary(), Some(x_bump));
+    if as_subject {
+        return (beef.to_binary(), x.id());
+    }
+    let mut child = Transaction::new();
+    child.inputs.push(input(&x.id(), 0, &[]));
+    child
+        .outputs
+        .push(TransactionOutput::new(1, lock(vec![0x51])));
+    beef.merge_raw_tx(child.to_binary(), None);
+    (beef.to_binary(), child.id())
+}
+
+/// THE 64-BYTE ENTRY OVER AN ANCESTRY (bsv-rs 0.8.16): the link attaches no
+/// path to an entry of exactly 64 bytes and descends it, so the estimate
+/// charges it as an unproven entry and walks under it. Over an unproven
+/// chain under a 64-byte carried source and under a 64-byte subject: (a) the
+/// estimate is above the heap bsv-rs's unbounded link measures, at every
+/// size it admits; (b) the production read, at a chain the estimate
+/// declines, holds at most the link bound beside the body, and declines.
+#[test]
+fn lock0816_l_a_64_byte_entry_over_an_ancestry_is_charged_as_the_link_walks_it() {
+    let _one = ONE_AT_A_TIME.lock().unwrap();
+    for as_subject in [false, true] {
+        let place = if as_subject {
+            "subject"
+        } else {
+            "carried source"
+        };
+        for k in [10u32, 500, 2_000, 6_000] {
+            let (beef, subject) = chain_under_64(k, as_subject);
+            let parsed = beef_limits::parse_beef(&beef, &beef_limits::ENGINE_BEEF_LIMITS).unwrap();
+            let heap = beef_limits::link_heap_estimate(&parsed, &subject, u64::MAX);
+            let estimate = heap.total();
+            let (linked, measured) = peak_of(|| {
+                parsed
+                    .find_atomic_transaction_limited(&subject, &BeefLinkLimits::unbounded())
+                    .unwrap()
+                    .map(|tx| tx.inputs.len())
+            });
+            assert!(linked.is_some(), "{place}, {k}: the subject links");
+            let admitted = heap.beyond <= beef_limits::LINK_HEAP_MAX_BYTES;
+            println!(
+                "LOCK0816 64-byte {place} over a chain of {k}: body {} bytes, measured {measured}, \
+                 estimated {estimate} ({:.2}x), beyond {} ({})",
+                beef.len(),
+                estimate as f64 / measured.max(1) as f64,
+                heap.beyond,
+                if admitted { "admitted" } else { "declined" }
+            );
+            if admitted {
+                assert!(
+                    estimate >= measured,
+                    "{place}, {k}: the estimate {estimate} is under the measured {measured}"
+                );
+            }
+        }
+        // (b) A chain the estimate declines: the production read declines it
+        // inside the bound.
+        let (beef, subject) = chain_under_64(20_000, as_subject);
+        let (answer, peak) = peak_of(|| {
+            beef_limits::transaction_from_beef(
+                &beef,
+                Some(&subject),
+                &beef_limits::ENGINE_BEEF_LIMITS,
+            )
+            .map(|tx| tx.inputs.len())
+        });
+        println!(
+            "LOCK0816 LINK 64-byte {place} over a chain of 20,000: body {} bytes, peak {peak} \
+             ({:.1}x the body), {}",
+            beef.len(),
+            peak as f64 / beef.len() as f64,
+            match &answer {
+                Ok(_) => "linked".to_string(),
+                Err(e) => format!("declined: {e}"),
+            }
+        );
+        assert!(
+            matches!(&answer, Err(e) if beef_limits::is_link_bound(e)),
+            "{place}: the chain under the 64-byte entry is declined by the link bound"
+        );
+        assert!(
+            peak <= read_bound(beef.len()),
+            "{place}: the read held {peak} bytes for a body of {} (bound {})",
+            beef.len(),
+            read_bound(beef.len())
+        );
+    }
+}
