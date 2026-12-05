@@ -39,7 +39,9 @@ repository = "https://github.com/Calhooon/bsv-overlay-cloudflare"
 # BSV SDK: crates.io. `overlay` feature = types + transaction + script +
 # wallet. `auth`/`http` deliberately left off; they pull reqwest/tokio-net
 # which fail on wasm32.
-# The 0.8 stable line by caret (PORT-0811, 2026-11-16): "0.8.16" is the floor (LOCK-0816,
+# The 0.8 stable line by caret (PORT-0811, 2026-11-16): "0.8.17" is the floor (LOCK-0817,
+# 2026-12-05: 0.8.17 is the library's fix for 32-bit targets, and the Workers are `wasm32`;
+# this code needs 0.8.16 at least since LOCK-0816,
 # 2026-11-29: the BUMP gc and the strip rewrite an entry's index as its bytes carry it,
 # `BeefTx::bump_index_as_written`, which 0.8.16 adds; LOCK-0812 had raised it to "0.8.12" for
 # `BeefLinkLimits::with_max_link_heap_bytes`, GHSA-33fm-jcm5-4m3m; 0.8.11 brought the link bound,
