@@ -50,10 +50,12 @@ fn build_object_shape() {
     // unchanged.
     // Amended for LOCK-0816 (2026-11-29): bsv-rs 0.8.16; the adapter and core
     // unchanged.
+    // Amended for LOCK-0817 (2026-12-05): bsv-rs 0.8.17; the adapter and core
+    // unchanged.
     assert_eq!(
         b["crates"],
         serde_json::json!({
-            "bsv-rs": "0.8.16",
+            "bsv-rs": "0.8.17",
             "bsv-middleware-cloudflare": "0.7.2",
             "bsv-middleware-core": "0.4.1",
         })
