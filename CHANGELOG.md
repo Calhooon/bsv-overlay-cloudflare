@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Both locks hold `ecdsa` 0.17.1, because 0.17.0 was withdrawn (yanked) from the registry on 2026-12-09. It reaches both locks through `k256` 0.14.0 and `p256` 0.14.0; the workers' lock also keeps `ecdsa` 0.16.9 through `k256` 0.13.4, unchanged. 0.17.1's security fix is in the prehash conversion of a curve that neither lock holds, so this repository's code never reaches it. No requirement line in any manifest changed, and no other package moved in either lock.
 - `Engine::submit`'s answer names the inputs whose coins were removed (#341): a topic's `coins_removed` held the first n input indices of its previous coins, n the number not retained, so where a topic manager retained some of its previous coins but not all the answer named the wrong inputs (previous coins at inputs 0 and 1 with input 0 retained answered `[0]` where input 1 was removed; at 1, 3 and 4 with 3 retained, `[1, 3]` where 1 and 4 were). Every version through 0.5.2 answered so. Only a consumer whose topic manager retains some but not all of its previous coins and who reads `coins_removed` could see it; every topic manager in this repository retains nothing, so its answer was the whole list and right. The store was never affected: the coins deleted and the coins kept were always the right ones. Pin `--test submit_spend_chain coins_removed_names_the_removed_inputs`.
 
 ## [0.5.2] - 2026-12-05
