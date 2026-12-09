@@ -16,7 +16,7 @@ export CARGO_TARGET_DIR
 ADMIN_TOKEN ?= parity-harness-token
 export ADMIN_TOKEN
 
-.PHONY: parity reference-up reference-down reference-logs ci-route ci-deploy ci-d1-budget ci-d1-board ownership app-layer-door secrets lines hooks \
+.PHONY: parity reference-up reference-down reference-logs ci-route ci-deploy ci-d1-budget ci-d1-board ownership app-layer-door secrets lines deny deny-workers hooks \
         wrangler-dev harness test e2e-bsv-storage clean help
 
 help:
@@ -31,6 +31,8 @@ help:
 	@echo "  ci               THE GATE: tests + clippy --all-targets + both wasm32 builds + ci-deploy + ci-route"
 	@echo "  secrets          The secrets check: its self-test, the push door's test, then every tracked file for credential shapes and the vault's values (part of ci)"
 	@echo "  lines            The two lines' checks tested (scripts/tests/lines.sh over scripts/check-lines.py: beta-born, main-in-beta; part of ci)"
+	@echo "  deny             The dependency policy check: its self-test, then cargo deny over the root workspace (strict) and the Workers' ratchet, no new error beyond the debt list (part of ci)"
+	@echo "  deny-workers     The dependency policy check over the Workers' workspace, strict (NOT part of ci: it FAILS today, and says why)"
 	@echo "  hooks            Install the pre-push secrets door for this clone (git config core.hooksPath scripts/hooks)"
 	@echo "  ownership        The storage ownership check (bsv-low #474): every SQL statement against storage-ownership.json (part of ci)"
 	@echo "  ci-route         Route-level /submit + /arc-ingest + /requestForeignGASPNodes cells (part of ci; needs nine free ports from LANE_BASE, default :8791-:8799, and :LANE_BASE+11, +12 for NL-6c and NL-6d)"
@@ -142,6 +144,7 @@ ci: gate-output-dirs
 	@set -e; \
 	$(MAKE) secrets; \
 	$(MAKE) lines; \
+	$(MAKE) deny; \
 	bash scripts/check-config-ids.sh --self-test; \
 	bash scripts/check-config-ids.sh; \
 	python3 scripts/check-storage-ownership.py --self-test; \
@@ -180,6 +183,19 @@ secrets:
 # $$TMPDIR. Part of `ci`, after `secrets`.
 lines:
 	@bash scripts/tests/lines.sh
+
+# The dependency policy check (scripts/check-deny.sh over deny.toml, cargo-deny 0.20.2): its self-test over the
+# recorded outputs in scripts/tests/deny/, then the POLICY CHECK over the root workspace (strict, any error fails) and the
+# Workers' RATCHET (no policy error beyond the script's debt list; a green ratchet is not the policy passing). Part of
+# `ci`, after `lines`. ci.yml's `lint` job runs the same.
+deny:
+	@bash scripts/check-deny.sh --self-test
+	@bash scripts/check-deny.sh
+
+# The POLICY CHECK over the Workers' workspace, strict, no exception. NOT part of `ci`: it FAILS today with the rows
+# of the script's debt list, each printed with its reason and whose move ends it. ci.yml's `deny-workers` job runs it.
+deny-workers:
+	@bash scripts/check-deny.sh workers
 
 # The pre-push door for EVERY worktree of this clone (scripts/install-hooks.sh): scripts/hooks/pre-push.common is copied
 # to the clone's common hooks folder, which git runs for every worktree whatever it has checked out, and runs the remote

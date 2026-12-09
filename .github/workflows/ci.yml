@@ -25,6 +25,10 @@
 # each one call of scripts/check-lines.py: `beta-born` on a pull request into main, `main-in-beta`
 # on a pull request into beta and a push to beta. Neither runs on the release's call (a tag is
 # neither event). While the remote has no branch `beta`, `beta-born` passes and says so.
+#
+# One more job, `deny-workers`, is the dependency policy check over the Workers' workspace,
+# strict, NOT required and red today by intent (its comment names the rows); `lint` holds the
+# root workspace's policy check and the Workers' ratchet (scripts/check-deny.sh).
 name: ci
 'on':
   pull_request: null
@@ -179,6 +183,26 @@ jobs:
         set -euo pipefail
         cargo install cargo-machete --version 0.9.2 --locked --root "$RUNNER_TEMP/tools"
         "$RUNNER_TEMP/tools/bin/cargo-machete" --with-metadata .
+    # The dependency policy check (scripts/check-deny.sh, deny.toml the stack template's bytes):
+    # cargo-deny 0.20.2 built pinned, its self-test over the recorded outputs, then `cargo deny
+    # check` over the root workspace, strict (any error fails). `make deny`.
+    - name: deny (root)
+      if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+      run: |
+        set -euo pipefail
+        cargo install cargo-deny --version 0.20.2 --locked --root "$RUNNER_TEMP/tools"
+        export PATH="$RUNNER_TEMP/tools/bin:$PATH"
+        TMPDIR="$RUNNER_TEMP" bash scripts/check-deny.sh --self-test
+        TMPDIR="$RUNNER_TEMP" bash scripts/check-deny.sh root
+    # The Workers' workspace's RATCHET, not its policy check: it fails on any error beyond the
+    # script's debt list, and when an entry of that list no longer occurs. Its green says the
+    # workspace still FAILS the policy with the listed rows; the policy check is `deny-workers`.
+    - name: 'workers: no new policy error'
+      if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+      run: |
+        set -euo pipefail
+        export PATH="$RUNNER_TEMP/tools/bin:$PATH"
+        TMPDIR="$RUNNER_TEMP" bash scripts/check-deny.sh workers-ratchet
   checks:
     name: checks
     runs-on: ubuntu-latest
@@ -370,3 +394,32 @@ jobs:
           cp scripts/check-lines.py "$judge"
         fi
         python3 "$judge" main-in-beta --tree HEAD
+  # The dependency policy check over the Workers' workspace (workers/Cargo.toml), strict, no
+  # exception: `scripts/check-deny.sh workers`, `make deny-workers`. NOT a required check, and RED
+  # today by intent: a visible debt, not an allowance. Its three rows, each reaching the lock
+  # through bsv-low-core 0.1.0 and bsv-low-wire 0.1.0, which crates/low-proof-replay pins exactly:
+  # RUSTSEC-2026-0387 (crypto-bigint 0.5.5, through k256 0.13.4), the ban of k256 0.13.4 and the
+  # ban of sha2 0.10.9. Each ends when those two crates are published without k256 0.13 (on
+  # bsv-rs's keys and hashing) and this repository re-pins them: their publisher's move first.
+  # The required `lint` job's ratchet (`workers: no new policy error`) holds the debt to these rows.
+  # It runs on a pull request and a push to main or beta, not on the release's call (a red job
+  # there would fail the called workflow and hold every release: that would make it required).
+  deny-workers:
+    name: deny-workers
+    if: >-
+      ${{ github.event_name == 'pull_request' ||
+      (github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/beta')) }}
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      with:
+        persist-credentials: false
+    - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # master
+      with:
+        toolchain: 1.95.0
+    - name: deny (workers, strict)
+      run: |
+        set -euo pipefail
+        cargo install cargo-deny --version 0.20.2 --locked --root "$RUNNER_TEMP/tools"
+        export PATH="$RUNNER_TEMP/tools/bin:$PATH"
+        TMPDIR="$RUNNER_TEMP" bash scripts/check-deny.sh workers
