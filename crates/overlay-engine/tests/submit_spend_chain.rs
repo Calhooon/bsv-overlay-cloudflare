@@ -644,3 +644,126 @@ async fn submit_sets_outputs_consumed_on_new_output() {
         new_output.outputs_consumed
     );
 }
+
+// ============================================================================
+// #341: the answer's coins_removed names the inputs whose coins were removed
+// ============================================================================
+
+/// A proven parent of `n` `OP_1` outputs of 1 sat (a one-leaf BUMP), and a
+/// child spending every one of them in vout order under an empty unlock, so
+/// the scripts-only walk passes. Returns the BEEF, the parent's txid and the
+/// child's txid.
+fn parent_and_spender(n: u32) -> (Vec<u8>, String, String) {
+    use bsv_rs::script::{LockingScript, Script, UnlockingScript};
+    use bsv_rs::transaction::{
+        Beef, MerklePath, MerklePathLeaf, Transaction, TransactionInput, TransactionOutput,
+    };
+    let op_1 = || LockingScript::from_script(Script::from_binary(&[0x51]).unwrap());
+    let mut parent = Transaction::new();
+    parent.inputs.push(TransactionInput {
+        source_txid: Some("aa".repeat(32)),
+        source_output_index: 0,
+        unlocking_script: Some(UnlockingScript::from_script(Script::new())),
+        ..Default::default()
+    });
+    parent.outputs = (0..n).map(|_| TransactionOutput::new(1, op_1())).collect();
+    let parent_txid = parent.id();
+    parent.merkle_path = Some(
+        MerklePath::new(
+            900_000,
+            vec![vec![MerklePathLeaf::new_txid(0, parent_txid.clone())]],
+        )
+        .unwrap(),
+    );
+    let mut child = Transaction::new();
+    for vout in 0..n {
+        child.inputs.push(TransactionInput {
+            source_txid: Some(parent_txid.clone()),
+            source_output_index: vout,
+            unlocking_script: Some(UnlockingScript::from_script(Script::new())),
+            ..Default::default()
+        });
+    }
+    child.outputs.push(TransactionOutput::new(1, op_1()));
+    let mut beef = Beef::new();
+    let bump = beef.merge_bump(parent.merkle_path.clone().unwrap());
+    beef.merge_raw_tx(parent.to_binary(), Some(bump));
+    beef.merge_raw_tx(child.to_binary(), None);
+    (beef.to_binary(), parent_txid, child.id())
+}
+
+/// Submits a spender of a parent of `n` outputs, the store holding the
+/// parent's outputs `held` in topic "Hello", the manager retaining the input
+/// indices `retain`; answers the STEAK's entry and the engine.
+async fn submit_over_held(
+    n: u32,
+    held: &[u32],
+    retain: Vec<u32>,
+) -> (AdmittanceInstructions, Engine, String) {
+    let (beef, parent_txid, _child) = parent_and_spender(n);
+    let storage = MemoryStorage::new();
+    for vout in held {
+        storage
+            .insert_output(&Output {
+                txid: parent_txid.clone(),
+                output_index: *vout,
+                output_script: vec![0x51],
+                satoshis: 1,
+                topic: "Hello".to_string(),
+                spent: false,
+                outputs_consumed: vec![],
+                consumed_by: vec![],
+                beef: Some(beef.clone()),
+                block_height: None,
+                score: Some(1000.0),
+            })
+            .await
+            .unwrap();
+    }
+    let mut managers: HashMap<String, Box<dyn TopicManager>> = HashMap::new();
+    managers.insert(
+        "Hello".into(),
+        Box::new(TrackingTopicManager::new(vec![0], retain)),
+    );
+    let engine = Engine::new(
+        managers,
+        HashMap::new(),
+        Box::new(storage),
+        None,
+        EngineConfig::default(),
+    );
+    let tagged = TaggedBEEF::new(beef, vec!["Hello".to_string()]);
+    let steak = engine.submit(&tagged, SubmitMode::CurrentTx).await.unwrap();
+    (steak["Hello"].clone(), engine, parent_txid)
+}
+
+/// #341: `coins_removed` names the input indices whose coins were removed
+/// (the previous coins not retained), never the first n of the previous
+/// coins.
+#[tokio::test]
+async fn coins_removed_names_the_removed_inputs() {
+    // (a) previous coins at inputs 0 and 1, input 0 retained.
+    let (entry, engine, parent) = submit_over_held(2, &[0, 1], vec![0]).await;
+    assert_eq!(entry.coins_to_retain, vec![0]);
+    assert_eq!(entry.coins_removed, Some(vec![1]));
+    let kept = engine
+        .storage()
+        .find_output(&parent, 0, Some("Hello"), Some(true), false)
+        .await
+        .unwrap();
+    assert!(kept.is_some(), "the retained coin is held, marked spent");
+    for spent in [Some(true), Some(false)] {
+        let gone = engine
+            .storage()
+            .find_output(&parent, 1, Some("Hello"), spent, false)
+            .await
+            .unwrap();
+        assert!(gone.is_none(), "the removed coin is gone ({spent:?})");
+    }
+
+    // (b) previous coins at inputs 1, 3 and 4 (inputs 0 and 2 spend nothing
+    // of the topic), input 3 retained.
+    let (entry, _engine, _parent) = submit_over_held(5, &[1, 3, 4], vec![3]).await;
+    assert_eq!(entry.coins_to_retain, vec![3]);
+    assert_eq!(entry.coins_removed, Some(vec![1, 4]));
+}
