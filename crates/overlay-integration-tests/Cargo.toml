@@ -30,6 +30,11 @@ required-features = ["gasp-shadow"]
 bsv-overlay-engine = { version = "0.1.5", path = "../overlay-engine", features = ["memory-storage"] }
 bsv-overlay-discovery = { version = "0.1.5", path = "../overlay-discovery" }
 bsv-rs.workspace = true
+# Lane BRIDGE-0817: the old library, for the differential of
+# `tests/subject_named_whole.rs` only (its `to_binary_atomic` wrote the whole
+# body). A dev-dependency of this unpublished test crate: the engine's and
+# discovery's manifests resolve one bsv-rs (0.8.17).
+bsv_rs_050 = { package = "bsv-rs", version = "=0.5.0", features = ["overlay"] }
 async-trait.workspace = true
 hex.workspace = true
 serde_json.workspace = true

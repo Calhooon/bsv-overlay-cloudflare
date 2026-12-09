@@ -261,6 +261,33 @@ pub fn parse_beef(bytes: &[u8], _door: &BeefLimits) -> bsv_rs::Result<Beef> {
     Beef::from_binary(bytes)
 }
 
+/// The BRC-95 prefix naming `txid` over the WHOLE body: every entry and every
+/// BUMP of `beef`, sorted as [`Beef::to_binary`] sorts it. These are the
+/// bytes bsv-rs 0.5.0's `Beef::to_binary_atomic` wrote ("sorts, names, never
+/// prunes"), written here because since bsv-rs 0.8.1 `to_binary_atomic`
+/// writes the subject's BRC-95 CLOSURE: it stops at a transaction a BUMP
+/// proves and drops every other entry and the BUMPs no kept entry needs, so a
+/// PROVEN subject's input sources left the body every lookup service
+/// receives (lane BRIDGE-0817). 0.8.17's readers accept the whole named
+/// body: every other entry must be reached from the subject through the
+/// inputs of raw entries, proven or not. A subject the body does not hold is
+/// the error it was (`<txid> does not exist in this Beef`).
+pub fn subject_named_whole(beef: &mut Beef, txid: &str) -> bsv_rs::Result<Vec<u8>> {
+    if beef.find_txid(txid).is_none() {
+        return Err(bsv_rs::Error::BeefError(format!(
+            "{txid} does not exist in this Beef"
+        )));
+    }
+    let mut name = bsv_rs::primitives::from_hex(txid)?;
+    name.reverse();
+    let body = beef.to_binary();
+    let mut out = Vec::with_capacity(4 + 32 + body.len());
+    out.extend_from_slice(&bsv_rs::transaction::ATOMIC_BEEF.to_le_bytes());
+    out.extend_from_slice(&name);
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
 /// Link from the door's parse, keeping the SDK's exact target selection:
 /// explicit txid, then atomic txid, then wire-last.
 pub fn transaction_from_beef(

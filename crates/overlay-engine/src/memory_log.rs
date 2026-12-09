@@ -309,8 +309,9 @@ impl MemoryStorage {
                     &crate::beef_limits::ENGINE_BEEF_LIMITS,
                 )
                 .map_err(|e| AdmitRefusal::transient("carried_payload", e))?;
-                let bytes = beef
-                    .to_binary_atomic(txid)
+                // The whole walked body named for this carried body
+                // (bsv-rs 0.5.0's `to_binary_atomic` bytes; lane BRIDGE-0817).
+                let bytes = crate::beef_limits::subject_named_whole(&mut beef, txid)
                     .map_err(|e| AdmitRefusal::transient("carried_payload", e))?;
                 let carry = BeefCarry::from_beef(&bytes, &beef, txid);
                 if matches!(carry, BeefCarry::R2 { .. }) {

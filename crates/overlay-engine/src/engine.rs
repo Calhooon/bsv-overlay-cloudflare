@@ -1789,8 +1789,11 @@ impl Engine {
             ..MutationReport::default()
         };
         // The body every LOOKUP SERVICE receives NAMES the subject (BRC-95
-        // atomic prefix over the WHOLE submitted body — bsv-rs's
-        // `to_binary_atomic` sorts, names, never prunes). Lookup services
+        // atomic prefix over the WHOLE submitted body:
+        // `beef_limits::subject_named_whole` sorts, names, never prunes, as
+        // bsv-rs 0.5.0's `to_binary_atomic` did; since bsv-rs 0.8.1 that
+        // call writes the subject's closure and drops a PROVEN subject's
+        // sources, lane BRIDGE-0817). Lookup services
         // re-parse it with `from_beef(_, None)`; on a plain incomplete body
         // that pick is the wire-last ANCESTOR, so the pot index's admit hook
         // shape-checked a hop and wrote no record while the engine had
@@ -1800,7 +1803,7 @@ impl Engine {
         let subject_named_beef: Vec<u8> =
             beef_limits::parse_beef(&tagged_beef.beef, &beef_limits::ENGINE_BEEF_LIMITS)
                 .ok()
-                .and_then(|mut b| b.to_binary_atomic(&txid).ok())
+                .and_then(|mut b| beef_limits::subject_named_whole(&mut b, &txid).ok())
                 .unwrap_or_else(|| tagged_beef.beef.clone());
 
         // The successor rule, asked of every topic that found no coin before
@@ -5075,11 +5078,13 @@ impl Engine {
             report.outputs += 1;
             report.vouts.push(output.output_index);
             // the body every WholeTx service receives NAMES the subject (BRC-95
-            // atomic prefix) — the same rule as the live submit path
+            // atomic prefix over the whole stored body,
+            // `beef_limits::subject_named_whole`) — the same rule as the live
+            // submit path
             let subject_named: Option<Vec<u8>> = output.beef.as_ref().map(|beef| {
                 beef_limits::parse_beef(beef, &beef_limits::STORED_BEEF_LIMITS)
                     .ok()
-                    .and_then(|mut b| b.to_binary_atomic(&txid).ok())
+                    .and_then(|mut b| beef_limits::subject_named_whole(&mut b, &txid).ok())
                     .unwrap_or_else(|| beef.clone())
             });
             for (name, ls) in &self.lookup_services {

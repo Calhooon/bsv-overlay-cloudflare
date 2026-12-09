@@ -92,8 +92,10 @@ impl Engine {
             if topics.is_empty() {
                 continue;
             }
-            let bytes = beef
-                .to_binary_atomic(id)
+            // The whole body named for this carried body, as bsv-rs 0.5.0's
+            // `to_binary_atomic` wrote it (`subject_named_whole`; since
+            // bsv-rs 0.8.1 that call writes the closure, lane BRIDGE-0817).
+            let bytes = beef_limits::subject_named_whole(&mut beef, id)
                 .map_err(|e| EngineError::BeefParseError(e.to_string()))?;
             let body = TaggedBEEF::new(bytes, topics.clone());
             let trusted = (could_not_run.is_none()).then_some(&cover);
@@ -232,8 +234,10 @@ impl Engine {
         let txid = &walked.txid;
         let mut beef = beef_limits::parse_beef(&tagged_beef.beef, &beef_limits::ENGINE_BEEF_LIMITS)
             .map_err(|e| AdmitRefusal::transient("walked_payload", e))?;
-        let named = beef
-            .to_binary_atomic(txid)
+        // The body the lookup services receive: the whole walked body named
+        // for the subject (`subject_named_whole`, bsv-rs 0.5.0's
+        // `to_binary_atomic` bytes; lane BRIDGE-0817).
+        let named = beef_limits::subject_named_whole(&mut beef, txid)
             .map_err(|e| AdmitRefusal::transient("walked_payload", e))?;
         let context = TopicAdmittanceContext {
             dry_run: false,
