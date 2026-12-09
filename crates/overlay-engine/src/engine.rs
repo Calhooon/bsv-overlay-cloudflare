@@ -4778,7 +4778,7 @@ impl Engine {
         let referenced: std::collections::HashSet<usize> = beef
             .txs
             .iter()
-            .filter_map(bsv_rs::transaction::BeefTx::bump_index)
+            .filter_map(bsv_rs::transaction::BeefTx::bump_index_as_written)
             .collect();
         if referenced.len() == beef.bumps.len() {
             return;
@@ -4793,8 +4793,14 @@ impl Engine {
         }
         beef.bumps = kept;
         for tx in &mut beef.txs {
-            if let Some(old) = tx.bump_index() {
-                tx.set_bump_index(remap[old]);
+            // The index AS WRITTEN (bsv-rs 0.8.16's `bump_index` answers none
+            // for a 64-byte entry whatever it names): a BUMP a 64-byte entry
+            // names is kept and its index remapped, so a rewrite never writes
+            // a claim the bytes did not carry.
+            if let Some(old) = tx.bump_index_as_written() {
+                // An index past the BUMP list names no BUMP: the entry is
+                // left with none, never an index out of bounds.
+                tx.set_bump_index(remap.get(old).copied().flatten());
             }
         }
     }
@@ -10404,6 +10410,109 @@ mod tests {
         assert!(
             Engine::stitch_proof_into_stored_beef(&stored, &foreign, &proof).is_none(),
             "no txid in the beef -> no write, never garbage"
+        );
+    }
+
+    /// A STITCH KEEPS A 64-BYTE ANCESTOR'S CLAIM AS WRITTEN (GHSA-h9pr-h58q-gmv3
+    /// item 3; bsv-rs 0.8.16: `BeefTx::bump_index` answers none for a 64-byte
+    /// entry whatever it names). A stored row whose subject is re-anchored onto
+    /// a new path (the stale BUMP dropped) and which carries a 64-byte ancestor
+    /// naming the BUMP that carries it: the ancestor's BUMP is kept and its
+    /// index remapped, so the written bytes hold no false claim. Ported from
+    /// release 0.5.2 (`95030fb2`); this revision has neither
+    /// `stitch_proof_attaching` nor `script_door::false_proof_claim_of`, so the
+    /// pin calls `stitch_proof_into_stored_beef` and reads every entry's claim
+    /// as written against the BUMPs itself (`false_claim_as_written`).
+    #[test]
+    fn lock0816_a_stitch_keeps_a_64_byte_ancestors_claim_as_written() {
+        use bsv_rs::transaction::{
+            Beef, BeefTx, MerklePath, MerklePathLeaf, Transaction, TransactionInput,
+            TransactionOutput,
+        };
+        // The first entry whose claim, as its bytes carry it, names no BUMP or
+        // a BUMP that does not carry its txid at level 0.
+        let false_claim_as_written = |bytes: &[u8]| -> Option<(String, usize)> {
+            let beef = Beef::from_binary(bytes).expect("the body parses");
+            beef.txs.iter().find_map(|btx| {
+                let named = btx.bump_index_as_written()?;
+                let txid = btx.txid();
+                let carries = beef.bumps.get(named).is_some_and(|bump| {
+                    bump.path.first().is_some_and(|leaves| {
+                        leaves
+                            .iter()
+                            .any(|l| l.txid && l.hash.as_deref() == Some(txid.as_str()))
+                    })
+                });
+                (!carries).then_some((txid, named))
+            })
+        };
+        let tx_of = |source: &str, lock: &[u8]| {
+            let mut tx = Transaction::new();
+            let mut input = TransactionInput::new(source.to_string(), 0);
+            input.unlocking_script = Some(bsv_rs::script::UnlockingScript::from_script(
+                bsv_rs::script::Script::new(),
+            ));
+            tx.inputs.push(input);
+            tx.outputs.push(TransactionOutput::new(
+                1_000,
+                bsv_rs::script::LockingScript::from_binary(lock).unwrap(),
+            ));
+            tx
+        };
+        let path = |txid: &str, height: u32, sibling: &str| {
+            MerklePath::new(
+                height,
+                vec![vec![
+                    MerklePathLeaf::new(0, sibling.repeat(32)),
+                    MerklePathLeaf::new_txid(1, txid.to_string()),
+                ]],
+            )
+            .unwrap()
+        };
+        let ancestor = tx_of(&"aa".repeat(32), &[0x61, 0x61, 0x61, 0x51]);
+        assert_eq!(ancestor.to_binary().len(), 64);
+        let subject = tx_of(&ancestor.id(), &[0x61, 0x61, 0x61, 0x61, 0x51]);
+        let mut beef = Beef::new();
+        beef.bumps.push(path(&subject.id(), 800_001, "ee"));
+        beef.bumps.push(path(&ancestor.id(), 800_000, "ee"));
+        beef.merge_raw_tx(ancestor.to_binary(), Some(1));
+        beef.merge_raw_tx(subject.to_binary(), Some(0));
+        let stored = beef.to_binary();
+        assert_eq!(
+            false_claim_as_written(&stored),
+            None,
+            "the stored row holds no false claim"
+        );
+        // The reorged proof: the same height, another root.
+        let fresh = path(&subject.id(), 800_001, "dd");
+        let fresh_root = fresh.compute_root(Some(&subject.id())).unwrap();
+        let out = Engine::stitch_proof_into_stored_beef(&stored, &subject.id(), &fresh)
+            .expect("stitched");
+        assert_eq!(false_claim_as_written(&out), None, "no false claim written");
+        let written = Beef::from_binary(&out).unwrap();
+        let own = written
+            .find_txid(&subject.id())
+            .and_then(BeefTx::bump_index_as_written)
+            .and_then(|i| written.bumps.get(i))
+            .expect("the subject names a BUMP");
+        assert_eq!(
+            own.compute_root(Some(&subject.id())).unwrap(),
+            fresh_root,
+            "the subject re-anchored to the new path"
+        );
+        let named = written
+            .find_txid(&ancestor.id())
+            .and_then(BeefTx::bump_index_as_written)
+            .expect("the ancestor still names its BUMP");
+        assert!(
+            written.bumps[named].contains(&ancestor.id()),
+            "the ancestor's claim names the BUMP that carries it"
+        );
+        assert_eq!(written.bumps.len(), 2, "the stale BUMP alone is dropped");
+        assert!(beef_limits::has_proof(&out, &subject.id()));
+        assert!(
+            !beef_limits::has_proof(&out, &ancestor.id()),
+            "the 64-byte rule"
         );
     }
 
