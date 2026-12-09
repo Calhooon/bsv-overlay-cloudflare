@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `Engine::submit`'s answer names the inputs whose coins were removed (#341): a topic's `coins_removed` held the first n input indices of its previous coins, n the number not retained, so where a topic manager retained some of its previous coins but not all the answer named the wrong inputs (previous coins at inputs 0 and 1 with input 0 retained answered `[0]` where input 1 was removed; at 1, 3 and 4 with 3 retained, `[1, 3]` where 1 and 4 were). Every version through 0.5.2 answered so. Only a consumer whose topic manager retains some but not all of its previous coins and who reads `coins_removed` could see it; every topic manager in this repository retains nothing, so its answer was the whole list and right. The store was never affected: the coins deleted and the coins kept were always the right ones. Pin `--test submit_spend_chain coins_removed_names_the_removed_inputs`.
+
 ## [0.5.2] - 2026-12-05
 
 For a consumer and an operator: a patch. No public item is removed or changed; `bsv-overlay-engine` gains three (`beef_limits::ClaimAsWritten`, `beef_limits::CLAIM_NOT_PLACED`, `beef_limits::fold_held_claimed`). Every crate requires bsv-rs `"0.8.17"` by caret (0.5.1 required `"0.8.12"`): this code needs 0.8.16 for `BeefTx::bump_index_as_written`, and the floor is 0.8.17 for its 32-bit fix; both locks hold bsv-rs 0.8.17 (0.5.1's held 0.8.15), a security patch on its stable 0.8 line; every reader of a proof claim reads it as the bytes carry it, as the entries below describe; no migration, no new scheduled job, no new binding.
