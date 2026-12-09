@@ -1962,6 +1962,8 @@ impl Engine {
             // ── Handle stale vs retained previous coins ──
             let mut outputs_consumed: Vec<Outpoint> = Vec::new();
             let mut stale_coins: Vec<&Output> = Vec::new();
+            // The input index of each stale coin, in the same order (#341).
+            let mut removed_inputs: Vec<u32> = Vec::new();
 
             for (coin_idx, prev_output) in v.previous_outputs.iter().enumerate() {
                 let input_index = v.previous_coins[coin_idx];
@@ -1972,21 +1974,14 @@ impl Engine {
                 } else {
                     // Not retained: mark as stale for deletion
                     stale_coins.push(prev_output);
+                    removed_inputs.push(input_index);
                 }
             }
 
-            // Update STEAK with removed coins
+            // Update STEAK with removed coins: the input indices of the
+            // coins not retained (#341: it named the first n previous coins).
             if let Some(steak_entry) = steak.get_mut(topic) {
-                steak_entry.coins_removed = Some(
-                    stale_coins
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, _)| {
-                            // Map back to input indices
-                            v.previous_coins.get(i).copied()
-                        })
-                        .collect(),
-                );
+                steak_entry.coins_removed = Some(removed_inputs);
             }
 
             // ── Mark previous outputs as spent + notify lookup services ──
