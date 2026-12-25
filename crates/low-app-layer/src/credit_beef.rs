@@ -210,12 +210,65 @@ pub enum Answer<F> {
     Unparseable(String),
     /// The loader's fault on the subject or on a parent (a refuted parent refuses the whole ancestry).
     Fault(F),
+    /// 503: the miss's own read faulted (a fault is never shaped like a definitive not-found).
+    ReadFault(String),
+}
+
+/// OWED-1282: the pots whose RECORDED spender is `?1` (lowercase), by the spending index. A refund or a settle spends
+/// one pot; two rows are read so a transaction recorded against two outpoints is still looked at whole.
+pub const SPENT_BY_SQL: &str = "SELECT txid, outputIndex FROM pot_records INDEXED BY idx_pot_spending_lower WHERE lower(spendingTxid)=?1 LIMIT 2";
+
+/// OWED-1282: the subject of a transaction the index stores NO body of, when the index holds its bytes as a filed
+/// refund backup: `txid` is the recorded spender of a pot ([`SPENT_BY_SQL`]) and a VALID backup filed for that pot
+/// hashes to it (`owed::filed_bytes_named`, the judge's binding: the double SHA-256 of the filed bytes, never a stored
+/// txid column). Those bytes are that transaction, whoever filed them, so they are served as an unproven subject and
+/// the walk goes on to the pot's own stored BEEF. `Ok(None)` for every other miss. Read only on a miss: one key probe
+/// when the transaction spends no pot, one more (the pot's backups, `owed::FILED_REFUNDS_OF_POT_SQL`) when it does.
+pub async fn filed_subject(
+    sql: &impl crate::pot_hook::SqlPort,
+    txid: &str,
+) -> Result<Option<Beef>, String> {
+    use crate::pot_hook::{Bind, Stmt};
+    let spender = txid.to_ascii_lowercase();
+    let pots = sql
+        .run_batch(vec![Stmt {
+            sql: SPENT_BY_SQL.into(),
+            binds: vec![Bind::Text(spender.clone())],
+        }])
+        .await?
+        .pop()
+        .map(|out| out.rows)
+        .unwrap_or_default();
+    let reads: Vec<Stmt> = pots
+        .iter()
+        .filter_map(|p| Some((p["txid"].as_str()?, p["outputIndex"].as_i64()?)))
+        .map(|(pot, vout)| Stmt {
+            sql: crate::owed::FILED_REFUNDS_OF_POT_SQL.into(),
+            binds: vec![Bind::Text(pot.to_owned()), Bind::Int(vout)],
+        })
+        .collect();
+    if reads.is_empty() {
+        return Ok(None);
+    }
+    Ok(sql
+        .run_batch(reads)
+        .await?
+        .iter()
+        .flat_map(|out| out.rows.iter())
+        .filter_map(|r| r["refundRawHex"].as_str())
+        .find_map(|raw| crate::owed::filed_bytes_named(raw, &spender))
+        .map(|raw| {
+            let mut beef = Beef::new();
+            beef.merge_raw_tx(raw, None);
+            beef
+        }))
 }
 
 /// The route's whole decision over its two ports, so the route (D1, the one loader with its reorg guard) and the
-/// pins (real SQLite) run the same steps: the subject's stored body, then [`Walk`] over `load`, each parent through
-/// the same loader. `load` answers one stored BEEF by txid, `Ok(None)` when the index holds none.
-pub async fn answer<P, L, Fut, F>(_sql: &P, load: L, txid: &str) -> Answer<F>
+/// pins (real SQLite) run the same steps: the subject's stored body, else its filed backup ([`filed_subject`]), then
+/// [`Walk`] over `load`, each parent through the same loader. `load` answers one stored BEEF by txid, `Ok(None)` when
+/// the index holds none.
+pub async fn answer<P, L, Fut, F>(sql: &P, load: L, txid: &str) -> Answer<F>
 where
     P: crate::pot_hook::SqlPort,
     L: Fn(String) -> Fut,
@@ -226,7 +279,11 @@ where
             Ok(b) => b,
             Err(e) => return Answer::Unparseable(e.to_string()),
         },
-        Ok(None) => return Answer::NotFound,
+        Ok(None) => match filed_subject(sql, txid).await {
+            Ok(Some(subject)) => subject,
+            Ok(None) => return Answer::NotFound,
+            Err(e) => return Answer::ReadFault(e),
+        },
         Err(fault) => return Answer::Fault(fault),
     };
     // The decisions (what to fetch, when to stop, what counts as complete) live in `Walk`; only the I/O is here.
