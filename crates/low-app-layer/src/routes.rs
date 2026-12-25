@@ -20,7 +20,6 @@
 //! of client chunk size. A chunk's D1 error still surfaces as the same 503.
 
 use crate::d1_ledger::Counted;
-use overlay_engine::beef_limits;
 use serde::Deserialize;
 use worker::wasm_bindgen::JsValue;
 use worker::{console_warn, Headers, Method, Request, RequestInit, Response, Result, RouteContext};
@@ -646,52 +645,32 @@ pub async fn credit_beef(_req: Request, ctx: RouteContext<AuthState>) -> Result<
         }
     };
 
-    let subject = match load_stored_beef(&ctx.env, &db, &txid).await {
-        Ok(Some(bytes)) => bytes,
-        Ok(None) => return json_error(&format!("BEEF not found for txid: {txid}"), 404),
-        Err(fault) => return load_fault_response(fault),
+    // The route's decisions live in `credit_beef::answer` (the pins drive the same function over real SQLite); the
+    // I/O here is the one loader, for the subject and for every parent of the walk.
+    let sql = D1Sql {
+        db,
+        env: ctx.env.clone(),
     };
-    let acc = match beef_limits::parse_beef(&subject, &beef_limits::APP_BEEF_LIMITS) {
-        Ok(b) => b,
-        Err(e) => {
+    let (env, db) = (&ctx.env, &sql.db);
+    let load = |id: String| async move { load_stored_beef(env, db, &id).await };
+    match crate::credit_beef::answer(&sql, load, &txid).await {
+        crate::credit_beef::Answer::Assembled {
+            beef,
+            complete,
+            fetches,
+        } => json_response(
+            serde_json::json!({ "txid": txid, "beef": beef, "complete": complete, "fetches": fetches }).to_string(),
+            200,
+        ),
+        crate::credit_beef::Answer::NotFound => {
+            json_error(&format!("BEEF not found for txid: {txid}"), 404)
+        }
+        crate::credit_beef::Answer::Unparseable(e) => {
             console_warn!("[credit-beef] stored subject BEEF unparseable for {txid}: {e}");
-            return json_error("stored BEEF unparseable", 500);
+            json_error("stored BEEF unparseable", 500)
         }
-    };
-
-    // Drive the SAME state machine the unit tests drive (`credit_beef::Walk`):
-    // the decisions — what to fetch, when to stop, what counts as complete —
-    // live in one place, and only the I/O differs here.
-    let mut walk = crate::credit_beef::Walk::new(acc);
-    while let Some(wanted) = walk.next_wanted() {
-        let mut progressed = false;
-        for parent in wanted {
-            match load_stored_beef(&ctx.env, &db, &parent).await {
-                Ok(bytes) => {
-                    // A parent we do not hold (a foreign tx never submitted
-                    // through us) still counts as a fetch, so an absent row
-                    // ends the walk instead of spinning it.
-                    if walk.absorb(bytes.as_deref()) {
-                        progressed = true;
-                    }
-                }
-                // a refuted parent refuses the whole ancestry: the wallet
-                // must never internalize over an orphan's bump
-                Err(fault) => return load_fault_response(fault),
-            }
-        }
-        if !progressed {
-            break;
-        }
+        crate::credit_beef::Answer::Fault(fault) => load_fault_response(fault),
     }
-
-    let complete = walk.is_complete();
-    let fetches = walk.fetches();
-    let bytes = walk.into_beef().to_binary();
-    json_response(
-        serde_json::json!({ "txid": txid, "beef": bytes, "complete": complete, "fetches": fetches }).to_string(),
-        200,
-    )
 }
 
 pub async fn beef(_req: Request, ctx: RouteContext<AuthState>) -> Result<Response> {
