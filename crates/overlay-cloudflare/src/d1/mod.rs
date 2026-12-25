@@ -812,7 +812,11 @@ pub fn migration_list_fingerprint() -> u32 {
 /// `count_owed_spender_bytes`, its two triggers and its stamped backfill. Indexes of mirrored families: an INDEX-ONLY
 /// actor digest move (`schema_plan_kept`: rows kept, no re-bootstrap, no re-judge). The app layer's sweeps name them:
 /// the overlay first.
-pub const OVERLAY_MIGRATION_COUNT: usize = 507;
+/// 507 to 508 for bsv-low #1282 (SEAT-MARK-1282): one appended `owed_dirty` trigger on `pot_records`
+/// (`owed_dirty_pot_records_update_bound_seats`): a pot row's spend pointer or the bytes step's columns written marks
+/// the verified hop markers the pot's committed keys seat whose hop the index does not hold spent by the pot (the
+/// seats `pot_subjects` never named). A trigger only: no actor digest moves.
+pub const OVERLAY_MIGRATION_COUNT: usize = 508;
 
 /// bsv-low #848 (FAST-C): the filed handfile batches (`low-app-layer` `handfile::HANDFILE_BATCHES_CREATE`).
 pub const HANDFILE_BATCHES_CREATE: &str = "CREATE TABLE IF NOT EXISTS handfile_batches (batchKey TEXT PRIMARY KEY, identity TEXT NOT NULL, gameId TEXT NOT NULL, hopTxid TEXT NOT NULL, payloadsHex TEXT NOT NULL, identitySigHex TEXT NOT NULL, settleSigHex TEXT NOT NULL, createdAt INTEGER)";
@@ -2706,6 +2710,10 @@ pub const OVERLAY_MIGRATIONS: &[&str] = &[
     "CREATE TRIGGER IF NOT EXISTS count_owed_spender_bytes_insert AFTER INSERT ON owed_spender_bytes BEGIN UPDATE count_owed_spender_bytes SET n = n + 1 WHERE id = 1; END",
     "CREATE TRIGGER IF NOT EXISTS count_owed_spender_bytes_delete AFTER DELETE ON owed_spender_bytes BEGIN UPDATE count_owed_spender_bytes SET n = n - 1 WHERE id = 1; END",
     SPENDER_BYTES_COUNT_BACKFILL,
+    // 508: bsv-low #1282 (SEAT-MARK-1282), a pot row's spend columns or the bytes step's columns written marks the
+    // seats bound to the pot by committed key alone (`owed_dirty_pot_records_update_bound_seats`). A new trigger, none
+    // edited.
+    crate::derived_owed::write_time::POT_UPDATE_BOUND_SEATS,
 ];
 
 /// bsv-low #1184 (OWED-1184-FOLD): the spender-bytes row count, filled once (#645's stamped shape): the guard makes a

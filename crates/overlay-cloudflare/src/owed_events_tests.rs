@@ -197,11 +197,14 @@ mod pins {
             // (D1's stored rows dropped, so only the pointer's arm marks: the Phase C record)
             "owed_dirty_tx_words_delete_pointer" => (format!("DELETE FROM owed_rows; DELETE FROM owed_row_words; INSERT INTO pot_records(txid,outputIndex,spent,spendingTxid,createdAt) VALUES('{HOP}',1,1,'{SPENDER}',1); INSERT INTO tx_words(txid,word,tier,updated_at) VALUES('{SPENDER}','mined','chain',1); DELETE FROM owed_dirty; DELETE FROM tx_words WHERE txid='{SPENDER}'"), "word", SPENDER.into()),
             "owed_dirty_owed_spender_bytes_delete_pointer" => (format!("DELETE FROM owed_rows; DELETE FROM owed_row_words; INSERT INTO pot_records(txid,outputIndex,spent,spendingTxid,createdAt) VALUES('{HOP}',1,1,'{SPENDER}',1); INSERT INTO owed_spender_bytes(txid,bytesJson,createdAtMs) VALUES('{SPENDER}','{{}}',1); DELETE FROM owed_dirty; DELETE FROM owed_spender_bytes WHERE txid='{SPENDER}'"), "bytes", SPENDER.into()),
+            // SEAT-MARK-1282 (bsv-low #1282): the bytes step's write of the pot's row (the spender's facts), the seat
+            // bound by its verified marker and the pot's committed key alone (no party, its hop no index row)
+            "owed_dirty_pot_records_update_bound_seats" => (format!("DELETE FROM potparty_records; UPDATE hopparty_records SET markerValid=1 WHERE txid='{HOP}'; UPDATE pot_records SET pubA='k',pubB='z',spent=1,spendingTxid='{SPENDER}',spentConfirmed=1 WHERE txid='{POT}'; DELETE FROM owed_dirty; UPDATE pot_records SET spenderFactsTxid='{SPENDER}' WHERE txid='{POT}'"), "pot", pot),
             _ => return None,
         })
     }
 
-    /// The 50 triggers, read from the shipped source at test time (never a hand-fed list): each trigger's name.
+    /// The 51 triggers, read from the shipped source at test time (never a hand-fed list): each trigger's name.
     fn shipped_triggers() -> Vec<String> {
         let src = include_str!("derived_owed_triggers.rs");
         let mut out = Vec::new();
@@ -228,7 +231,7 @@ mod pins {
     #[test]
     fn d2_actor_a_a_each_trigger_pair_noted_publishes_one_event_with_its_rows_facts() {
         let triggers = shipped_triggers();
-        assert_eq!(triggers.len(), 50, "the trigger list: {triggers:?}");
+        assert_eq!(triggers.len(), 51, "the trigger list: {triggers:?}");
         for trigger in &triggers {
             let (sql, source, key) = write_of(trigger)
                 .unwrap_or_else(|| panic!("{trigger}: no writer's note is pinned for it"));
