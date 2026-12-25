@@ -12491,6 +12491,149 @@ pub(crate) mod tests {
             assert!(store.get_beef(&refunds[2].1).await.unwrap().is_none());
         }
 
+        /// `n` decoded covenant pots, each spent by its refund and confirmed EARLIER, the index holding no bytes of
+        /// any spender; the couriers serve every raw. Answers `(pot, refund)` and the fetcher.
+        async fn confirmed_without_bytes(
+            store: &MemoryPotStorage,
+            first: u8,
+            n: u8,
+        ) -> (Vec<(String, String)>, MockProofFetcher) {
+            let (keys, p) = real_key_params();
+            let mut binding_raw = std::collections::HashMap::new();
+            let mut refunds = Vec::new();
+            for byte in first..first + n {
+                let pot = hex::encode([byte; 32]);
+                store
+                    .store_record(&pre406_row(&pot, &p, 2500))
+                    .await
+                    .unwrap();
+                let (_, refund, raw) =
+                    signed_refund_beef(&pot, &p, 2500, &[&keys[0], &keys[1]], 900_040);
+                store
+                    .mark_spent(&pot, 0, &refund, true, None, None, None)
+                    .await
+                    .unwrap();
+                binding_raw.insert(refund.clone(), raw);
+                refunds.push((pot, refund));
+            }
+            let fetcher = MockProofFetcher {
+                binding_raw,
+                ..Default::default()
+            };
+            (refunds, fetcher)
+        }
+
+        /// OWED-1282-B (REVIEW-2's LOW-5), THE STEP'S BOUND with more candidates than it: six confirmed pots lack
+        /// their spender's bytes and every raw is served; one pass stores exactly `SPENDER_BYTES_CAP_PER_TICK`, the
+        /// next the rest. RED with the bound removed: six in the first pass.
+        #[tokio::test]
+        async fn owed1282_f3_the_bytes_step_stores_at_most_its_bound_a_pass() {
+            let store = MemoryPotStorage::new();
+            let (refunds, fetcher) = confirmed_without_bytes(&store, 0xa0, 6).await;
+            async fn held(store: &MemoryPotStorage, refunds: &[(String, String)]) -> usize {
+                let mut n = 0;
+                for (_, refund) in refunds {
+                    n += usize::from(held_id(store, refund).await.is_some());
+                }
+                n
+            }
+            let s = complete_spend_confirmations(&store, &fetcher, 20, 0).await;
+            assert_eq!(s.spender_bytes, SPENDER_BYTES_CAP_PER_TICK, "{s:?}");
+            assert_eq!(held(&store, &refunds).await, SPENDER_BYTES_CAP_PER_TICK);
+            let s = complete_spend_confirmations(&store, &fetcher, 20, 0).await;
+            assert_eq!(s.spender_bytes, 6 - SPENDER_BYTES_CAP_PER_TICK, "{s:?}");
+            assert_eq!(held(&store, &refunds).await, 6);
+        }
+
+        /// OWED-1282-B (REVIEW-1's LOW-1), THE STEP TELLS THE POT'S SEATS when it writes no verdict. The bytes' own
+        /// write marks nobody (a `pot_beefs` row under the spender's txid names no party of a pot), and a seat bound
+        /// by its hop marker alone waits for a write of the pot's own row. Where the step latches a verdict that
+        /// write is the latch; where it does not (the row's verdict is already current; the row is not decoded) it
+        /// writes the spender's facts under the pointer (`store_spender_facts`, the door's spend hook's write): on
+        /// D1 an UPDATE of `pot_records`, which `owed_dirty_pot_records_update` marks for the pot's seats (the app
+        /// layer's `owed1282_k` runs that statement over the shipped triggers). RED at 75b16890: no write of the
+        /// pot's row for either.
+        #[tokio::test]
+        async fn owed1282_f4_bytes_stored_without_a_verdict_still_write_the_pots_row() {
+            let store = MemoryPotStorage::new();
+            let (keys, p) = real_key_params();
+            // 0: confirmed earlier, its verdict group already current; 1: confirmed by THIS pass, never decoded
+            let pots = [hex::encode([0xb0u8; 32]), hex::encode([0xb1u8; 32])];
+            store
+                .store_record(&pre406_row(&pots[0], &p, 2500))
+                .await
+                .unwrap();
+            store
+                .store_record(&PotRecord {
+                    txid: pots[1].clone(),
+                    output_index: 0,
+                    lock_kind: Some("covenant".into()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let mut binding_raw = std::collections::HashMap::new();
+            let mut refunds = Vec::new();
+            for (n, pot) in pots.iter().enumerate() {
+                let (_, refund, raw) =
+                    signed_refund_beef(pot, &p, 2500, &[&keys[0], &keys[1]], 900_040);
+                let verdict = (n == 0).then(|| VerdictWrite {
+                    verdict: "refund",
+                    settle_signers: Some("coop"),
+                });
+                store
+                    .mark_spent(pot, 0, &refund, n == 0, verdict, None, None)
+                    .await
+                    .unwrap();
+                binding_raw.insert(refund.clone(), (raw.len() / 2, raw));
+                refunds.push(refund);
+            }
+            let sizes: Vec<u64> = refunds.iter().map(|r| binding_raw[r].0 as u64).collect();
+            let fetcher = MockProofFetcher {
+                minable: [refunds[1].clone()].into_iter().collect(),
+                binding_raw: binding_raw
+                    .into_iter()
+                    .map(|(k, (_, raw))| (k, raw))
+                    .collect(),
+                real_bumps: [(
+                    refunds[1].clone(),
+                    single_tx_bump(&refunds[1], 901_000).to_hex(),
+                )]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            };
+            let s = complete_spend_confirmations(&store, &fetcher, 20, 0).await;
+            assert_eq!(
+                (s.confirmed, s.spender_bytes, s.verdicts),
+                (1, 2, 0),
+                "{s:?}"
+            );
+            for (n, pot) in pots.iter().enumerate() {
+                assert_eq!(
+                    held_id(&store, &refunds[n]).await.as_ref(),
+                    Some(&refunds[n])
+                );
+                let row = store.get_spent_status(pot, 0).await.unwrap().unwrap();
+                assert_eq!(
+                    (row.spender_facts_txid.as_deref(), row.spender_size_bytes),
+                    (Some(refunds[n].as_str()), Some(sizes[n])),
+                    "pot {n}: the pot's own row is written under the pointer"
+                );
+            }
+            // a verdict the step latches is the pot's write: no second one
+            let (latched, fetcher) = confirmed_without_bytes(&store, 0xc0, 1).await;
+            let s = complete_spend_confirmations(&store, &fetcher, 20, 0).await;
+            assert_eq!((s.spender_bytes, s.verdicts), (1, 1), "{s:?}");
+            let row = store
+                .get_spent_status(&latched[0].0, 0)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.verdict.as_deref(), Some("refund"));
+            assert_eq!(row.spender_facts_txid, None);
+        }
+
         /// (c) THE BACKFILL'S SECOND CANDIDATE SET: the 27-shaped rows of READ-986 (spent, confirmed, a decoded
         /// covenant, no current verdict, the spender's BEEF held) are latched; a row whose spender bytes are ABSENT
         /// is not a candidate and never latched; an UNCONFIRMED pointer is not one either; a STALE group (keyed to

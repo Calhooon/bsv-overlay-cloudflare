@@ -195,6 +195,71 @@ impl Walk {
     }
 }
 
+/// What `GET /credit-beef/:txid` answers. `F` is the loader's fault (the route's own answer for it).
+#[derive(Debug)]
+pub enum Answer<F> {
+    /// 200: the assembled ancestry; `complete` is the walk's own word, never forced.
+    Assembled {
+        beef: Vec<u8>,
+        complete: bool,
+        fetches: usize,
+    },
+    /// 404: the index holds no body of the subject.
+    NotFound,
+    /// 500: the stored subject does not parse.
+    Unparseable(String),
+    /// The loader's fault on the subject or on a parent (a refuted parent refuses the whole ancestry).
+    Fault(F),
+}
+
+/// The route's whole decision over its two ports, so the route (D1, the one loader with its reorg guard) and the
+/// pins (real SQLite) run the same steps: the subject's stored body, then [`Walk`] over `load`, each parent through
+/// the same loader. `load` answers one stored BEEF by txid, `Ok(None)` when the index holds none.
+pub async fn answer<P, L, Fut, F>(_sql: &P, load: L, txid: &str) -> Answer<F>
+where
+    P: crate::pot_hook::SqlPort,
+    L: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<Vec<u8>>, F>>,
+{
+    let acc = match load(txid.to_owned()).await {
+        Ok(Some(bytes)) => match beef_limits::parse_beef(&bytes, &beef_limits::APP_BEEF_LIMITS) {
+            Ok(b) => b,
+            Err(e) => return Answer::Unparseable(e.to_string()),
+        },
+        Ok(None) => return Answer::NotFound,
+        Err(fault) => return Answer::Fault(fault),
+    };
+    // The decisions (what to fetch, when to stop, what counts as complete) live in `Walk`; only the I/O is here.
+    let mut walk = Walk::new(acc);
+    while let Some(wanted) = walk.next_wanted() {
+        let mut progressed = false;
+        for parent in wanted {
+            match load(parent).await {
+                // A parent we do not hold (a foreign tx never submitted through us) still counts as a fetch, so an
+                // absent row ends the walk instead of spinning it.
+                Ok(bytes) => {
+                    if walk.absorb(bytes.as_deref()) {
+                        progressed = true;
+                    }
+                }
+                // a refuted parent refuses the whole ancestry: the wallet must never internalize over an orphan's
+                // bump
+                Err(fault) => return Answer::Fault(fault),
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    let complete = walk.is_complete();
+    let fetches = walk.fetches();
+    Answer::Assembled {
+        beef: walk.into_beef().to_binary(),
+        complete,
+        fetches,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
