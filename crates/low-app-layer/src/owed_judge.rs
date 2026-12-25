@@ -1211,7 +1211,9 @@ fn belt_due(row: &OwedRow, stamp: i64, evidence: Option<&JudgeInputs>) -> Option
     let verified = if row.facts["hopTxid"].is_string() {
         row.facts["markerVerified"] == crate::hops_view::MarkerVerification::Verified.as_str()
     } else if row.facts["potTxid"].is_string() {
-        evidence.is_none_or(|i| i.verified_pots.contains(&row.outpoint))
+        // OWED-1282: a chain marker's row rests on its VERIFIED hop marker, with or without a party row
+        row.facts["source"] == crate::owed::CHAIN_MARKER_SOURCE
+            || evidence.is_none_or(|i| i.verified_pots.contains(&row.outpoint))
     } else {
         true
     };
@@ -1245,7 +1247,23 @@ fn belt_due(row: &OwedRow, stamp: i64, evidence: Option<&JudgeInputs>) -> Option
         }
         OwedFamily::Unbound => {
             let spender = named_spender(row)?;
-            let held = evidence.is_some_and(|i| i.spender_outputs.contains_key(&spender));
+            // OWED-1282: a pot row with no verdict waits for bytes the INDEX holds; an explorer's copy, which its
+            // claim cannot use, is not held.
+            let waits_for_index = row.facts["hopTxid"].is_null()
+                && row.facts["potTxid"].is_string()
+                && row.facts["verdict"].is_null();
+            let held = evidence.is_some_and(|i| {
+                if waits_for_index {
+                    crate::owed::index_held_outputs(
+                        &i.spender_outputs,
+                        &i.courier_spenders,
+                        &spender,
+                    )
+                    .is_some()
+                } else {
+                    i.spender_outputs.contains_key(&spender)
+                }
+            });
             (!held).then_some(stamp + 300_000)
         }
         OwedFamily::Payout if row.facts["creditKind"] == "courier-bytes" => Some(stamp + 600_000),
