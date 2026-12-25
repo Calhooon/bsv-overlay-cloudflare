@@ -241,7 +241,13 @@ pub async fn filed_subject(
         .unwrap_or_default();
     let reads: Vec<Stmt> = pots
         .iter()
-        .filter_map(|p| Some((p["txid"].as_str()?, p["outputIndex"].as_i64()?)))
+        // D1 answers an integer column as a JS number: read it as the judge reads one, whole or float
+        .filter_map(|p| {
+            Some((
+                p["txid"].as_str()?,
+                crate::owed_judge::rank::number(p, "outputIndex")?,
+            ))
+        })
         .map(|(pot, vout)| Stmt {
             sql: crate::owed::FILED_REFUNDS_OF_POT_SQL.into(),
             binds: vec![Bind::Text(pot.to_owned()), Bind::Int(vout)],
