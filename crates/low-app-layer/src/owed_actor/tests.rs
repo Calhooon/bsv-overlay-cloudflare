@@ -13999,7 +13999,7 @@ mod fix986 {
                 crate::owed_judge::TxFacts::from_json(&old).expect("pre-move facts still parse");
             assert_eq!((old.raw, old.bump_height), (None, None));
             assert_eq!(old.inputs, f.inputs);
-            assert_eq!(JUDGE_VERSION, "owed1282-2026-12-25", "moved by OWED-1282");
+            assert_eq!(JUDGE_VERSION, "owed1289-2026-12-25", "moved by OWED-1289");
             assert_eq!(ACTOR_TABLES_VERSION, "applied-per-game-1", "no table moves");
         }
     }
@@ -25067,7 +25067,7 @@ mod fix1095 {
 }
 
 /// OWED-1137 (bsv-low #1137): the chain marker's payout on the ACTOR's side. A seat with only its verified hop
-/// marker (no potparty, potrefund or result row), the pot spent by a transaction paying hash160(the marker's key):
+/// marker (no potparty, potrefund or result row), the pot spent by a transaction paying the seat's COMMITTED home:
 /// the actor judges it over its mirror (the pot's spend and the spender's `txfacts` reached by its own closure) and
 /// stores the D1 judge's row byte for byte; recorded later, the spend's next apply produces the row.
 mod owed1137 {
@@ -25078,6 +25078,9 @@ mod owed1137 {
 
     const K: &str = "021111111111111111111111111111111111111111111111111111111111111111";
     const K2: &str = "032222222222222222222222222222222222222222222222222222222222222222";
+    /// The pot's COMMITTED pay homes, neither the hash of a settle key (bsv-low #1289).
+    const HOME_A: &str = "c76a187c000000000000000000000000000000a1";
+    const HOME_B: &str = "77585b61000000000000000000000000000000b2";
 
     fn pkh(key: &str) -> String {
         hex::encode(hash160(&hex::decode(key).unwrap()))
@@ -25111,8 +25114,8 @@ mod owed1137 {
         let mut input = TransactionInput::new(join.id(), 0);
         input.source_transaction = Some(Box::new(join.clone()));
         spend.inputs.push(input);
-        spend.outputs.push(out(19_800, &pkh(K)));
-        spend.outputs.push(out(19_800, &pkh(K2)));
+        spend.outputs.push(out(19_800, HOME_A));
+        spend.outputs.push(out(19_800, HOME_B));
         let beef = Beef::from_binary(&spend.to_beef(true).unwrap())
             .unwrap()
             .to_binary_atomic(&spend.id())
@@ -25121,7 +25124,7 @@ mod owed1137 {
         let seed = vec![
             format!("INSERT INTO pot_records(txid,outputIndex,spent,spendingTxid,spentConfirmed,createdAt,lockKind) VALUES ('{hop}',0,1,'{pot}',1,{made},'p2pkh')"),
             format!("INSERT INTO hopparty_records(identity,opponentIdentity,gameId,hopVout,hopSats,seatSettlePubkey,seatSigHex,identitySigHex,containerOutputs,txid,outputIndex,createdAt,markerValid) VALUES ('owner','other','{}',0,20000,'{K}','00','00',2,'{hop}',1,{made},1)", h("11", 37)),
-            format!("INSERT INTO pot_records(txid,outputIndex,spent,createdAt,lockKind,pubA,pubB,payPkhA,payPkhB,paramsDecoded,recoveryHeight,stakeA,stakeB,potSats) VALUES ('{pot}',0,0,{made},'covenant','{K}','{K2}','{}','{}',1,899000,20000,20000,40000)", pkh(K), pkh(K2)),
+            format!("INSERT INTO pot_records(txid,outputIndex,spent,createdAt,lockKind,pubA,pubB,payPkhA,payPkhB,paramsDecoded,recoveryHeight,stakeA,stakeB,potSats) VALUES ('{pot}',0,0,{made},'covenant','{K}','{K2}','{}','{}',1,899000,20000,20000,40000)", HOME_A, HOME_B),
         ];
         let spend_stmts = vec![
             format!("INSERT INTO pot_beefs(txid,beef,createdAt,has_proof,proof_verified) VALUES ('{sp}',x'{}',{made},0,0)", hex::encode(&beef)),
@@ -25185,6 +25188,7 @@ mod owed1137 {
         assert_eq!(facts["source"], "chain-marker", "{facts}");
         assert_eq!(facts["claimable"], true, "{facts}");
         assert_eq!(facts["settleTxid"], json!(sp), "{facts}");
+        assert_eq!(facts["payPkh"], json!(HOME_A), "{facts}");
         assert_eq!(stored(&local, "owner"), stored(&d1, "owner"));
         // and a cold actor bootstrapped after the spend stores the same rows
         let (cold, _) = actor_judge(&d1, "owner").await;
@@ -25204,6 +25208,9 @@ mod owed1282 {
 
     const K: &str = "021111111111111111111111111111111111111111111111111111111111111111";
     const K2: &str = "032222222222222222222222222222222222222222222222222222222222222222";
+    /// The pot's COMMITTED pay homes, neither the hash of a settle key (bsv-low #1289).
+    const HOME_A: &str = "c76a187c000000000000000000000000000000a1";
+    const HOME_B: &str = "77585b61000000000000000000000000000000b2";
 
     fn pkh(key: &str) -> [u8; 20] {
         hash160(&hex::decode(key).unwrap())
@@ -25221,6 +25228,9 @@ mod owed1282 {
         let made = (NOW_MS / 1000) as i64 - 7_200;
         let game = h("12", 82);
         let lock = |key: &str| overlay_discovery::pot::p2pkh_lock(&pkh(key));
+        let home = |pkh_hex: &str| {
+            overlay_discovery::pot::p2pkh_lock(&hex::decode(pkh_hex).unwrap().try_into().unwrap())
+        };
         let mut hop = Transaction::new();
         hop.inputs.push(TransactionInput::new("41".repeat(32), 0));
         hop.outputs.push(out(20_000, lock(K)));
@@ -25231,12 +25241,12 @@ mod owed1282 {
         let mut input = TransactionInput::new(join.id(), 0);
         input.sequence = 0xffff_fffe;
         refund.inputs.push(input);
-        refund.outputs.push(out(19_800, lock(K)));
-        refund.outputs.push(out(19_800, lock(K2)));
+        refund.outputs.push(out(19_800, home(HOME_A)));
+        refund.outputs.push(out(19_800, home(HOME_B)));
         refund.lock_time = 899_000;
         let (hop, pot, sp) = (hop.id(), join.id(), refund.id());
         let raw = hex::encode(refund.to_binary());
-        let (a, b) = (hex::encode(pkh(K)), hex::encode(pkh(K2)));
+        let (a, b) = (HOME_A, HOME_B);
         let fixture = Fixture {
             name: "owed1282 a filed backup is the recorded spender",
             seed: vec![
@@ -25283,7 +25293,320 @@ mod owed1282 {
             assert_eq!(sats, Some(19_800), "{name}: {facts}");
             assert_eq!(facts["claimable"], true, "{name}: {facts}");
             assert_eq!(facts["settleTxid"], json!(sp), "{name}: {facts}");
+            assert_eq!(facts["payPkh"], json!(HOME_A), "{name}: {facts}");
             assert_eq!(stored(db, "owner"), stored(&d1, "owner"), "{name}");
+        }
+    }
+}
+
+/// OWED-1289 (bsv-low #1289), THE PARITY PIN: the marker rule names the seat's home from the pot's own lock, and the
+/// D1 judge and the owed actor (cold, over its own mirror) store the SAME row for every case: each exit paying the
+/// committed home (the seat's payout at that home), hash160 of the settle key alone and the other seat's home (no
+/// claim), no seat to name (the key on both seats, on neither, the params not decoded: no claim), and both seats of
+/// the four real mainnet spends (`tests/fixtures/payhome_1289.json`, each raw hashing to its txid).
+mod owed1289 {
+    use super::*;
+    use bsv_rs::primitives::hash::{hash160, sha256d};
+    use bsv_rs::script::LockingScript;
+    use bsv_rs::transaction::{Beef, Transaction, TransactionInput, TransactionOutput};
+
+    const K: &str = "021111111111111111111111111111111111111111111111111111111111111111";
+    const K2: &str = "032222222222222222222222222222222222222222222222222222222222222222";
+    const K3: &str = "023333333333333333333333333333333333333333333333333333333333333333";
+    const HOME_A: &str = "c76a187c000000000000000000000000000000a1";
+    const HOME_B: &str = "77585b61000000000000000000000000000000b2";
+    const RAKE: &str = "721b33f4000000000000000000000000000000c3";
+
+    fn pkh(key: &str) -> String {
+        hex::encode(hash160(&hex::decode(key).unwrap()))
+    }
+    fn out(sats: u64, pkh_hex: &str) -> TransactionOutput {
+        let pkh: [u8; 20] = hex::decode(pkh_hex).unwrap().try_into().unwrap();
+        TransactionOutput {
+            satoshis: Some(sats),
+            locking_script: LockingScript::from_binary(&overlay_discovery::pot::p2pkh_lock(&pkh))
+                .unwrap(),
+            change: false,
+        }
+    }
+
+    /// The pot's row: pubA, pubB, payPkhA, payPkhB, recovery, stakeA, stakeB, fee.
+    type Params<'a> = (&'a str, &'a str, &'a str, &'a str, u64, u64, u64, u64);
+
+    /// One case: its seed, the pot, the spender, and the payout the seat is owed (home, sats), or none.
+    struct Case {
+        name: String,
+        seed: Vec<String>,
+        pot: String,
+        spend: String,
+        want: Option<(String, i64)>,
+    }
+
+    /// The rows of one hand: the owner's hop held spent by the pot, its VERIFIED marker naming `key`, the pot's row
+    /// (`params`: pubA, pubB, payPkhA, payPkhB, recovery, stakeA, stakeB, fee; `None` not decoded), the spend's bytes
+    /// and the pointer with the index's proof.
+    #[allow(clippy::too_many_arguments)]
+    fn rows(
+        n: usize,
+        hop: &str,
+        hop_vout: u32,
+        key: &str,
+        pot: &str,
+        params: Option<Params<'_>>,
+        sp: &str,
+        beef: &[u8],
+    ) -> Vec<String> {
+        let made = (NOW_MS / 1000) as i64 - 7_200;
+        let game = h("12", 0x8900 + n);
+        let pot_row = match params {
+            Some((a, b, pa, pb, recovery, sa, sb, fee)) => format!("INSERT INTO pot_records(txid,outputIndex,spent,createdAt,lockKind,pubA,pubB,payPkhA,payPkhB,paramsDecoded,recoveryHeight,stakeA,stakeB,feeSats,potSats) VALUES ('{pot}',0,0,{made},'covenant','{a}','{b}','{pa}','{pb}',1,{recovery},{sa},{sb},{fee},40000)"),
+            None => format!("INSERT INTO pot_records(txid,outputIndex,spent,createdAt,lockKind,paramsDecoded,potSats) VALUES ('{pot}',0,0,{made},'covenant',0,40000)"),
+        };
+        vec![
+            format!("INSERT INTO pot_records(txid,outputIndex,spent,spendingTxid,spentConfirmed,createdAt,lockKind) VALUES ('{hop}',{hop_vout},1,'{pot}',1,{made},'p2pkh')"),
+            format!("INSERT INTO hopparty_records(identity,opponentIdentity,gameId,hopVout,hopSats,seatSettlePubkey,seatSigHex,identitySigHex,containerOutputs,txid,outputIndex,createdAt,markerValid) VALUES ('owner','other','{game}',{hop_vout},20000,'{key}','00','00',2,'{hop}',1,{made},1)"),
+            pot_row,
+            format!("INSERT INTO pot_beefs(txid,beef,createdAt,has_proof,proof_verified) VALUES ('{sp}',x'{}',{made},0,0)", hex::encode(beef)),
+            format!("UPDATE pot_records SET spent=1,spendingTxid='{sp}',spentConfirmed=1,spentHeight=899500 WHERE txid='{pot}' AND outputIndex=0"),
+        ]
+    }
+
+    /// A built hand: the owner's settle key K, the lock's keys as given, the spend paying `outs`.
+    fn built(
+        n: usize,
+        name: &str,
+        keys: Option<(&str, &str)>,
+        outs: &[(u64, &str)],
+        want: Option<(&str, i64)>,
+    ) -> Case {
+        let mut hop = Transaction::new();
+        hop.inputs.push(TransactionInput::new(h("41", n), 0));
+        hop.outputs.push(out(20_000, &pkh(K)));
+        let mut join = Transaction::new();
+        let mut input = TransactionInput::new(hop.id(), 0);
+        input.source_transaction = Some(Box::new(hop.clone()));
+        join.inputs.push(input);
+        join.outputs.push(TransactionOutput {
+            satoshis: Some(40_000),
+            locking_script: LockingScript::from_binary(&[0x51]).unwrap(),
+            change: false,
+        });
+        let mut spend = Transaction::new();
+        let mut input = TransactionInput::new(join.id(), 0);
+        input.source_transaction = Some(Box::new(join.clone()));
+        spend.inputs.push(input);
+        for (sats, home) in outs {
+            spend.outputs.push(out(*sats, home));
+        }
+        let beef = Beef::from_binary(&spend.to_beef(true).unwrap())
+            .unwrap()
+            .to_binary_atomic(&spend.id())
+            .unwrap();
+        let (hop, pot, sp) = (hop.id(), join.id(), spend.id());
+        let params = keys.map(|(a, b)| (a, b, HOME_A, HOME_B, 899_000, 20_000, 20_000, 400));
+        Case {
+            name: name.to_string(),
+            seed: rows(n, &hop, 0, K, &pot, params, &sp, &beef),
+            pot,
+            spend: sp,
+            want: want.map(|(home, sats)| (home.to_string(), sats)),
+        }
+    }
+
+    fn txid_of(raw: &[u8]) -> String {
+        let mut id = sha256d(raw);
+        id.reverse();
+        hex::encode(id)
+    }
+
+    /// Both seats of the four real spends: (the case, by the lock's own decode).
+    fn real() -> Vec<Case> {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/payhome_1289.json")).unwrap();
+        // seat A's sats, seat B's
+        let expect: [(Option<i64>, Option<i64>); 4] = [
+            (None, Some(39_200)),
+            (Some(19_600), Some(19_600)),
+            (Some(19_800), Some(19_800)),
+            (Some(19_800), Some(19_800)),
+        ];
+        let mut cases = Vec::new();
+        for (g, (g_json, (a, b))) in fixture["games"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(expect)
+            .enumerate()
+        {
+            let pot_raw = hex::decode(g_json["potRawHex"].as_str().unwrap()).unwrap();
+            let spend_raw = hex::decode(g_json["spendRawHex"].as_str().unwrap()).unwrap();
+            let (pot, sp) = (txid_of(&pot_raw), txid_of(&spend_raw));
+            assert_eq!(g_json["potTxid"], json!(pot));
+            assert_eq!(g_json["spendTxid"], json!(sp));
+            let join = Transaction::from_binary(&pot_raw).unwrap();
+            let p = overlay_discovery::pot::covenant::extract_covenant_params(
+                &join.outputs[0].locking_script.to_binary(),
+            )
+            .unwrap();
+            let (pub_a, pub_b) = (hex::encode(p.pub_a), hex::encode(p.pub_b));
+            let (home_a, home_b) = (hex::encode(p.pay_pkh_a), hex::encode(p.pay_pkh_b));
+            let mut beef = Beef::new();
+            beef.merge_raw_tx(spend_raw, None);
+            let beef = beef.to_binary_atomic(&sp).unwrap();
+            for (seat, key, home, want) in [(0usize, &pub_a, &home_a, a), (1, &pub_b, &home_b, b)] {
+                assert_ne!(&pkh(key), home, "the pay home is not the settle key's hash");
+                let hop = join.inputs[seat].source_txid.clone().unwrap();
+                let params = Some((
+                    pub_a.as_str(),
+                    pub_b.as_str(),
+                    home_a.as_str(),
+                    home_b.as_str(),
+                    p.recovery_height,
+                    p.stake_a,
+                    p.stake_b,
+                    p.fee_sats,
+                ));
+                cases.push(Case {
+                    name: format!("{} {} seat {}", g_json["exit"], &pot[..8], ["A", "B"][seat]),
+                    seed: rows(
+                        100 + 2 * g + seat,
+                        &hop,
+                        join.inputs[seat].source_output_index,
+                        key,
+                        &pot,
+                        params,
+                        &sp,
+                        &beef,
+                    ),
+                    pot: pot.clone(),
+                    spend: sp.clone(),
+                    want: want.map(|sats| (home.clone(), sats)),
+                });
+            }
+        }
+        cases
+    }
+
+    #[tokio::test]
+    async fn owed1289_g_the_actor_serves_the_d1_judges_row_in_every_case() {
+        let own_hash = pkh(K);
+        let (a, b) = (Some((K, K2)), Some((K2, K)));
+        let mut cases = vec![
+            built(
+                1,
+                "winner A",
+                a,
+                &[(400, RAKE), (39_200, HOME_A)],
+                Some((HOME_A, 39_200)),
+            ),
+            built(
+                2,
+                "winner B",
+                b,
+                &[(400, RAKE), (39_200, HOME_B)],
+                Some((HOME_B, 39_200)),
+            ),
+            built(
+                3,
+                "tie, seat A",
+                a,
+                &[(400, RAKE), (19_600, HOME_A), (19_600, HOME_B)],
+                Some((HOME_A, 19_600)),
+            ),
+            built(
+                4,
+                "tie, seat B",
+                b,
+                &[(400, RAKE), (19_600, HOME_A), (19_600, HOME_B)],
+                Some((HOME_B, 19_600)),
+            ),
+            built(
+                5,
+                "refund",
+                a,
+                &[(19_800, HOME_A), (19_800, HOME_B)],
+                Some((HOME_A, 19_800)),
+            ),
+            built(
+                6,
+                "the settle key's hash alone",
+                a,
+                &[(400, RAKE), (39_200, &own_hash)],
+                None,
+            ),
+            built(
+                7,
+                "the other seat's home",
+                a,
+                &[(400, RAKE), (39_200, HOME_B)],
+                None,
+            ),
+            built(
+                8,
+                "both seats",
+                Some((K, K)),
+                &[(19_800, HOME_A), (19_800, HOME_B)],
+                None,
+            ),
+            built(
+                9,
+                "neither seat",
+                Some((K3, K2)),
+                &[(19_800, HOME_A), (19_800, HOME_B)],
+                None,
+            ),
+            built(
+                10,
+                "not decoded",
+                None,
+                &[(19_800, HOME_A), (19_800, HOME_B)],
+                None,
+            ),
+        ];
+        cases.extend(real());
+        assert_eq!(cases.len(), 18);
+        for c in cases {
+            let fixture = Fixture {
+                name: "owed1289 the committed home",
+                seed: c.seed.clone(),
+                identities: vec!["owner".into()],
+            };
+            let d1 = d1_judge(&fixture).await;
+            let (cold, _) = actor_judge(&d1, "owner").await;
+            assert_eq!(
+                stored(&cold, "owner"),
+                stored(&d1, "owner"),
+                "{}: the actor stores the D1 judge's rows",
+                c.name
+            );
+            for (side, db) in [("d1", &d1), ("actor", &cold)] {
+                let row: Option<(String, Option<i64>, String)> = db
+                    .conn
+                    .query_row(
+                        "SELECT family,sats,facts FROM owed_rows WHERE identity='owner' AND outpoint=?1",
+                        [format!("{}:0", c.pot)],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .ok();
+                match (&c.want, row) {
+                    (Some((home, sats)), Some((family, got, facts))) => {
+                        let facts: Value = serde_json::from_str(&facts).unwrap();
+                        assert_eq!(family, "payout", "{} {side}: {facts}", c.name);
+                        assert_eq!(got, Some(*sats), "{} {side}: {facts}", c.name);
+                        assert_eq!(facts["source"], "chain-marker", "{} {side}", c.name);
+                        assert_eq!(facts["payPkh"], json!(home), "{} {side}", c.name);
+                        assert_eq!(facts["claimable"], true, "{} {side}", c.name);
+                        assert_eq!(facts["settleTxid"], json!(c.spend), "{} {side}", c.name);
+                    }
+                    (Some(_), None) => panic!("{} {side}: no row for the pot", c.name),
+                    (None, Some((family, _, facts))) => {
+                        let facts: Value = serde_json::from_str(&facts).unwrap();
+                        assert_ne!(family, "payout", "{} {side}: {facts}", c.name);
+                        assert_ne!(facts["claimable"], true, "{} {side}: {facts}", c.name);
+                    }
+                    (None, None) => {}
+                }
+            }
         }
     }
 }
@@ -25305,6 +25628,9 @@ mod seat_mark_1282 {
 
     const K: &str = "021111111111111111111111111111111111111111111111111111111111111111";
     const K2: &str = "032222222222222222222222222222222222222222222222222222222222222222";
+    /// The pot's COMMITTED pay homes, neither the hash of a settle key (bsv-low #1289).
+    const HOME_A: &str = "c76a187c000000000000000000000000000000a1";
+    const HOME_B: &str = "77585b61000000000000000000000000000000b2";
 
     fn pkh(key: &str) -> [u8; 20] {
         hash160(&hex::decode(key).unwrap())
@@ -25353,6 +25679,9 @@ mod seat_mark_1282 {
         let made = (NOW_MS / 1000) as i64 - 7_200;
         let game = h("12", 83);
         let lock = |key: &str| overlay_discovery::pot::p2pkh_lock(&pkh(key));
+        let home = |pkh_hex: &str| {
+            overlay_discovery::pot::p2pkh_lock(&hex::decode(pkh_hex).unwrap().try_into().unwrap())
+        };
         let mut hop = Transaction::new();
         hop.inputs.push(TransactionInput::new("41".repeat(32), 0));
         hop.outputs.push(out(20_000, lock(K)));
@@ -25363,14 +25692,14 @@ mod seat_mark_1282 {
         join.outputs.push(out(40_000, vec![0x51]));
         let mut spend = Transaction::new();
         spend.inputs.push(TransactionInput::new(join.id(), 0));
-        spend.outputs.push(out(19_800, lock(K)));
-        spend.outputs.push(out(19_800, lock(K2)));
+        spend.outputs.push(out(19_800, home(HOME_A)));
+        spend.outputs.push(out(19_800, home(HOME_B)));
         let (hop_txid, pot, sp) = (hop.id(), join.id(), spend.id());
         let join_beef = Beef::from_binary(&join.to_beef(true).unwrap())
             .unwrap()
             .to_binary_atomic(&pot)
             .unwrap();
-        let (a, b) = (hex::encode(pkh(K)), hex::encode(pkh(K2)));
+        let (a, b) = (HOME_A, HOME_B);
         let fixture = Fixture {
             name: "seat-mark-1282 a seat bound by the belt alone, its pot's spend recorded without bytes",
             seed: vec![

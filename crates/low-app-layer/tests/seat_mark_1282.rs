@@ -22,6 +22,8 @@ const K: &str = "021111111111111111111111111111111111111111111111111111111111111
 const K2: &str = "032222222222222222222222222222222222222222222222222222222222222222";
 /// A pay home that is the hash of no settle key (the client derives the pay home apart from the settle key).
 const ELSEWHERE: &str = "0e93518000000000000000000000000000000000";
+/// The opponent's committed pay home, likewise the hash of no settle key (bsv-low #1289).
+const HOME_B: &str = "77585b61000000000000000000000000000000b2";
 const GAME: &str = "1282000000000000000000000000000000000000000000000000000000000001";
 const RECOVERY: u64 = 899_000;
 const TRIGGER: &str = "owed_dirty_pot_records_update_bound_seats";
@@ -70,11 +72,11 @@ fn seed(db: &Db, my_home: &str) -> Hand {
     let mut spend = Tx::new();
     spend.inputs.push(TransactionInput::new(join.id(), 0));
     spend.outputs.push(out(19_800, p2pkh(my_home)));
-    spend.outputs.push(out(19_800, p2pkh(&pkh(K2))));
+    spend.outputs.push(out(19_800, p2pkh(HOME_B)));
     let (hop_txid, pot, sp) = (hop.id(), join.id(), spend.id());
     let made = (db.now.get() as i64 - 2 * HOUR) / 1000;
     db.exec(&format!("INSERT INTO hopparty_records(identity,opponentIdentity,gameId,hopVout,hopSats,seatSettlePubkey,seatSigHex,identitySigHex,containerOutputs,txid,outputIndex,createdAt,markerValid) VALUES ('{X}','{OTHER}','{GAME}',0,20000,'{K}','00','00',2,'{hop_txid}',1,{made},1);"));
-    db.exec(&format!("INSERT INTO pot_records(txid,outputIndex,spent,createdAt,lockKind,pubA,pubB,payPkhA,payPkhB,paramsDecoded,recoveryHeight,stakeA,stakeB,feeSats,potSats) VALUES ('{pot}',0,0,{made},'covenant','{K}','{K2}','{my_home}','{b}',1,{RECOVERY},20000,20000,400,40000);", b = pkh(K2)));
+    db.exec(&format!("INSERT INTO pot_records(txid,outputIndex,spent,createdAt,lockKind,pubA,pubB,payPkhA,payPkhB,paramsDecoded,recoveryHeight,stakeA,stakeB,feeSats,potSats) VALUES ('{pot}',0,0,{made},'covenant','{K}','{K2}','{my_home}','{b}',1,{RECOVERY},20000,20000,400,40000);", b = HOME_B));
     let join_beef = Beef::from_binary(&join.to_beef(true).unwrap())
         .unwrap()
         .to_binary_atomic(&pot)
@@ -262,10 +264,12 @@ fn stored(db: &Db) -> Vec<(String, String, String)> {
 }
 
 /// (a) THE BYTES STEP, the diagnosis's game (COMPARE-1225 section 2): a confirmed pot spend whose bytes the index
-/// lacks; X is bound by the belt alone and its hop is no index row; the spend pays homes that are the hash of no
-/// settle key. Before the bytes X's stored row is the pot-keyed "waiting for bytes" row. The bytes step stores the
-/// bytes (which marks nobody) and writes the spender's facts on the pot's row: X's (identity, game) is marked under the
-/// pot's pair, plain, and after the drain X's stored rows are the fresh judgement's: the hop-keyed row, no pot row.
+/// lacks; X is bound by the belt alone and its hop is no index row; the spend pays the pot's COMMITTED pay homes,
+/// which are the hash of no settle key. Before the bytes X's stored row is the pot-keyed "waiting for bytes" row. The
+/// bytes step stores the bytes (which marks nobody) and writes the spender's facts on the pot's row: X's (identity,
+/// game) is marked under the pot's pair, plain, and after the drain X's stored rows are the fresh judgement's: the
+/// seat's payout at its committed home (bsv-low #1289; before that mend the judge named hash160 of the settle key
+/// as the home and this seat was left the hop-keyed "joined, not linked" row).
 /// RED at 3755ecf2: no mark ("the seat bound by the belt alone is told"), the stored row stays the waiting row.
 #[tokio::test]
 async fn seat_mark_1282_a_the_bytes_step_tells_the_seat_bound_by_the_belt_alone() {
@@ -290,19 +294,18 @@ async fn seat_mark_1282_a_the_bytes_step_tells_the_seat_bound_by_the_belt_alone(
     );
 
     let body = judged(&db).await;
+    let rows = rows_of(&body, &format!("{}:0", h.pot));
+    assert_eq!(rows.len(), 1, "the waiting row is the payout: {body}");
+    assert_eq!(rows[0]["family"], "payout", "{body}");
+    assert_eq!(rows[0]["sats"], 19_800, "{body}");
+    assert_eq!(rows[0]["facts"]["claimable"], true, "{body}");
+    assert_eq!(rows[0]["facts"]["source"], "chain-marker", "{body}");
+    assert_eq!(rows[0]["facts"]["payPkh"], ELSEWHERE, "{body}");
+    assert_eq!(rows[0]["facts"]["settleTxid"], h.spend, "{body}");
     assert!(
-        rows_of(&body, &format!("{}:0", h.pot)).is_empty(),
-        "the waiting row is gone: {body}"
+        rows_of(&body, &format!("{}:0", h.hop)).is_empty(),
+        "one row for one money: {body}"
     );
-    let rows = rows_of(&body, &format!("{}:0", h.hop));
-    assert_eq!(rows.len(), 1, "the hop-keyed row: {body}");
-    assert_eq!(rows[0]["family"], "unbound", "{body}");
-    assert_eq!(
-        rows[0]["reason"],
-        low_app_layer::owed::JOINED_POT_UNLINKED_REASON,
-        "{body}"
-    );
-    assert_eq!(rows[0]["facts"]["claimable"], false, "{body}");
     let after = stored(&db);
     assert_eq!(
         after,
@@ -316,7 +319,7 @@ async fn seat_mark_1282_a_the_bytes_step_tells_the_seat_bound_by_the_belt_alone(
 #[tokio::test]
 async fn seat_mark_1282_a2_the_verdict_write_gives_the_belt_bound_seat_its_payout() {
     let db = Db::new();
-    let h = seed(&db, &pkh(K));
+    let h = seed(&db, ELSEWHERE);
     point(&db, &h);
     confirm(&db, &h);
     assert_waits_for_bytes(&judged(&db).await, &h);
@@ -351,7 +354,7 @@ async fn seat_mark_1282_a2_the_verdict_write_gives_the_belt_bound_seat_its_payou
 #[tokio::test]
 async fn seat_mark_1282_c_the_spend_pointer_tells_the_seat_bound_by_the_belt_alone() {
     let db = Db::new();
-    let h = seed(&db, &pkh(K));
+    let h = seed(&db, ELSEWHERE);
     store_bytes(&db, &h);
     let before = judged(&db).await;
     assert!(
@@ -432,7 +435,7 @@ async fn seat_mark_1282_d_the_marks_of_every_subject_already_named_are_unchanged
     without.exec(&format!("DROP TRIGGER {TRIGGER};"));
     let mut hand = None;
     for db in [&with, &without] {
-        let h = seed(db, &pkh(K));
+        let h = seed(db, ELSEWHERE);
         let made = (db.now.get() as i64 - 2 * HOUR) / 1000;
         // X's hop an index row spent by the pot; the opponent's hop, marker and filed party; a planted marker
         db.exec(&format!("INSERT INTO pot_records(txid,outputIndex,spent,spendingTxid,spentConfirmed,createdAt,lockKind) VALUES ('{}',0,1,'{}',1,{made},'p2pkh');", h.hop, h.pot));
@@ -548,7 +551,7 @@ fn seat_mark_1282_the_trigger_reads_by_key() {
         "CREATE TRIGGER IF NOT EXISTS {TRIGGER} AFTER UPDATE OF "
     )));
     // a hop's write (no committed keys) and a column the seat's judgement does not read attempt nothing
-    let h = seed(&db, &pkh(K));
+    let h = seed(&db, ELSEWHERE);
     db.exec("DELETE FROM owed_dirty;");
     let seq = || db.int("SELECT seq FROM sqlite_sequence WHERE name='owed_dirty'");
     let before = seq();

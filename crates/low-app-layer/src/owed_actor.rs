@@ -5837,8 +5837,11 @@ pub fn lib_rev() -> &'static str {
 /// filed sweep mined no longer reads index-unspent once the sweep's tracker word ages out; every actor re-judges once
 /// under the bootstrap pace and D1's fleet re-judge (FOLD-13) runs once with the D1 judge on. Moved by OWED-1282: a
 /// filed refund backup that hashes to a pot's recorded spender is the spender's bytes, so a row stored as waiting for
-/// them is a payout (a pot row still waiting for the index's bytes is not dated: no belt look can turn it).
-pub const JUDGE_VERSION: &str = "owed1282-2026-12-25";
+/// them is a payout (a pot row still waiting for the index's bytes is not dated: no belt look can turn it). Moved by
+/// OWED-1289 (bsv-low #1289): the marker rule names a marker-bound seat's home from the pot's own lock (its committed
+/// `payPkhA` / `payPkhB`, `owed::marker_committed_home`), never hash160 of the settle key, so a marker-bound seat's
+/// stored "could not conclude" or "joined, not linked" row over a spend that pays its committed home is a payout.
+pub const JUDGE_VERSION: &str = "owed1289-2026-12-25";
 
 /// One class row after this isolate's samples: the stored rings with the new samples appended, the last
 /// [`METER_SAMPLES`] kept; `unapplied` (the queue row only) the oldest unapplied write time, `Some(None)` cleared. A
