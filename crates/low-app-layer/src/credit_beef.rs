@@ -214,16 +214,17 @@ pub enum Answer<F> {
     ReadFault(String),
 }
 
-/// OWED-1282: the pots whose RECORDED spender is `?1` (lowercase), by the spending index. A refund or a settle spends
-/// one pot; two rows are read so a transaction recorded against two outpoints is still looked at whole.
-pub const SPENT_BY_SQL: &str = "SELECT txid, outputIndex FROM pot_records INDEXED BY idx_pot_spending_lower WHERE lower(spendingTxid)=?1 LIMIT 2";
+/// OWED-1282: the SPENT pots whose RECORDED spender is `?1` (lowercase), by the spending index. A refund or a settle
+/// spends one pot; two rows are read so a transaction recorded against two outpoints is still looked at whole.
+pub const SPENT_BY_SQL: &str = "SELECT txid, outputIndex FROM pot_records INDEXED BY idx_pot_spending_lower WHERE lower(spendingTxid)=?1 AND spent=1 LIMIT 2";
 
 /// OWED-1282: the subject of a transaction the index stores NO body of, when the index holds its bytes as a filed
 /// refund backup: `txid` is the recorded spender of a pot ([`SPENT_BY_SQL`]) and a VALID backup filed for that pot
-/// hashes to it (`owed::filed_bytes_named`, the judge's binding: the double SHA-256 of the filed bytes, never a stored
-/// txid column). Those bytes are that transaction, whoever filed them, so they are served as an unproven subject and
-/// the walk goes on to the pot's own stored BEEF. `Ok(None)` for every other miss. Read only on a miss: one key probe
-/// when the transaction spends no pot, one more (the pot's backups, `owed::FILED_REFUNDS_OF_POT_SQL`) when it does.
+/// hashes to it and parses (`owed::filed_raw_named`, the judge's own reader: the double SHA-256 of the filed bytes,
+/// never a stored txid column; `Beef::merge_raw_tx` ignores a parse error, so the parse is asked here). Those
+/// bytes are that transaction, whoever filed them, so they are served as an unproven subject and the walk goes on to
+/// the pot's own stored BEEF. `Ok(None)` for every other miss. Read only on a miss: one key probe when the transaction
+/// spends no pot, one more (the pot's backups, `owed::FILED_REFUNDS_OF_POT_SQL`) when it does.
 pub async fn filed_subject(
     sql: &impl crate::pot_hook::SqlPort,
     txid: &str,
@@ -250,7 +251,7 @@ pub async fn filed_subject(
         })
         .map(|(pot, vout)| Stmt {
             sql: crate::owed::FILED_REFUNDS_OF_POT_SQL.into(),
-            binds: vec![Bind::Text(pot.to_owned()), Bind::Int(vout)],
+            binds: vec![Bind::Text(pot.to_ascii_lowercase()), Bind::Int(vout)],
         })
         .collect();
     if reads.is_empty() {
@@ -262,7 +263,10 @@ pub async fn filed_subject(
         .iter()
         .flat_map(|out| out.rows.iter())
         .filter_map(|r| r["refundRawHex"].as_str())
-        .find_map(|raw| crate::owed::filed_bytes_named(raw, &spender))
+        .find_map(|raw| {
+            crate::owed::filed_raw_named(raw, &spender)?;
+            hex::decode(raw).ok()
+        })
         .map(|raw| {
             let mut beef = Beef::new();
             beef.merge_raw_tx(raw, None);
