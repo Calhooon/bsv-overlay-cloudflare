@@ -606,6 +606,12 @@ impl Find {
             i.hop_chain.insert(k.clone(), w.clone());
         }
         for (txid, b) in &self.bytes {
+            // OWED-1282: bytes the hydration read as the INDEX's own (its stored BEEF, a filed backup) stay the
+            // index's. The look's copy of the same transaction adds nothing, and marking it an explorer's would have
+            // the claim read the spender's bytes as absent and write the waiting row back over the payout.
+            if owed::index_held_outputs(&i.spender_outputs, &i.courier_spenders, txid).is_some() {
+                continue;
+            }
             // FIX-1049-FOLD-1: the statement's ON CONFLICT DO NOTHING keeps a held row's stamp; a new row's is the
             // judgement's instant, the one `statements` binds. FIX-1049-FOLD-2 (the round-2 ensemble's B NOTE-1): only
             // where `statements` writes the bytes (`to_json_capped`), so the first sight is the record's own stamp and
