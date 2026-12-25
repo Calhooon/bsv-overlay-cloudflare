@@ -25288,6 +25288,166 @@ mod owed1282 {
     }
 }
 
+/// SEAT-MARK-1282 (bsv-low #1282): PHASE C'S ROAD for a seat bound to a pot by the belt alone (its VERIFIED hop marker,
+/// the pot's committed key, the JOIN's stored bytes; no filing, no link, its hop no index row). The actor judged the
+/// game while the index held none of the pot's spender's bytes: the pot-keyed "waiting for bytes" row. The bytes step
+/// stores the bytes and writes the spender's facts on the pot's row (the overlay's statement): the pot's pair is
+/// published (its writer notes it), the event names the seat's game, its direct call applies it again, and the actor
+/// is the fresh D1 judgement: the seat's payout. Then the reorg's demotion of the pointer, the same road. RED at
+/// 3755ecf2: "the publish sent nothing" (the write marked no subject, so no event names the seat's game and the
+/// actor is never called).
+mod seat_mark_1282 {
+    use super::fix1010::{direct, fresh_d1, published};
+    use super::*;
+    use bsv_rs::primitives::hash::hash160;
+    use bsv_rs::script::LockingScript;
+    use bsv_rs::transaction::{Beef, Transaction, TransactionInput, TransactionOutput};
+
+    const K: &str = "021111111111111111111111111111111111111111111111111111111111111111";
+    const K2: &str = "032222222222222222222222222222222222222222222222222222222222222222";
+
+    fn pkh(key: &str) -> [u8; 20] {
+        hash160(&hex::decode(key).unwrap())
+    }
+    fn out(sats: u64, lock: Vec<u8>) -> TransactionOutput {
+        TransactionOutput {
+            satoshis: Some(sats),
+            locking_script: LockingScript::from_binary(&lock).unwrap(),
+            change: false,
+        }
+    }
+    fn pot_row(db: &SqliteSql, outpoint: &str) -> Option<(String, Option<i64>, Value)> {
+        db.conn
+            .query_row(
+                "SELECT family,sats,facts FROM owed_rows WHERE identity='owner' AND outpoint=?1",
+                [outpoint],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<i64>>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .ok()
+            .map(|(family, sats, facts)| (family, sats, serde_json::from_str(&facts).unwrap()))
+    }
+    /// The pot's pair published and applied by its direct call; then the actor is the fresh D1 judgement.
+    async fn reaches(d1: &SqliteSql, local: &SqliteSql, pot: &str, what: &str) {
+        let key = format!("{pot}:0");
+        let ev = published(d1, "pot", &key).await.unwrap_or_else(|| {
+            panic!("{what}: the publish sent nothing: the write marked no subject")
+        });
+        assert!(ev.facts["marks"].as_i64().unwrap_or(0) >= 1, "{}", ev.facts);
+        direct(d1, local, &ev, false).await;
+        fresh_d1(d1).await;
+        assert_eq!(
+            stored_rows_no_clock(local),
+            stored_rows_no_clock(d1),
+            "{what}: the actor is the fresh D1 judgement"
+        );
+    }
+
+    #[tokio::test]
+    async fn seat_mark_1282_b_the_bytes_steps_write_reaches_the_belt_bound_seats_actor() {
+        let made = (NOW_MS / 1000) as i64 - 7_200;
+        let game = h("12", 83);
+        let lock = |key: &str| overlay_discovery::pot::p2pkh_lock(&pkh(key));
+        let mut hop = Transaction::new();
+        hop.inputs.push(TransactionInput::new("41".repeat(32), 0));
+        hop.outputs.push(out(20_000, lock(K)));
+        let mut join = Transaction::new();
+        let mut input = TransactionInput::new(hop.id(), 0);
+        input.source_transaction = Some(Box::new(hop.clone()));
+        join.inputs.push(input);
+        join.outputs.push(out(40_000, vec![0x51]));
+        let mut spend = Transaction::new();
+        spend.inputs.push(TransactionInput::new(join.id(), 0));
+        spend.outputs.push(out(19_800, lock(K)));
+        spend.outputs.push(out(19_800, lock(K2)));
+        let (hop_txid, pot, sp) = (hop.id(), join.id(), spend.id());
+        let join_beef = Beef::from_binary(&join.to_beef(true).unwrap())
+            .unwrap()
+            .to_binary_atomic(&pot)
+            .unwrap();
+        let (a, b) = (hex::encode(pkh(K)), hex::encode(pkh(K2)));
+        let fixture = Fixture {
+            name: "seat-mark-1282 a seat bound by the belt alone, its pot's spend recorded without bytes",
+            seed: vec![
+                format!("INSERT INTO hopparty_records(identity,opponentIdentity,gameId,hopVout,hopSats,seatSettlePubkey,seatSigHex,identitySigHex,containerOutputs,txid,outputIndex,createdAt,markerValid) VALUES ('owner','other','{game}',0,20000,'{K}','00','00',2,'{hop_txid}',1,{made},1)"),
+                format!("INSERT INTO pot_records(txid,outputIndex,spent,spendingTxid,spentConfirmed,spentHeight,createdAt,lockKind,pubA,pubB,payPkhA,payPkhB,paramsDecoded,recoveryHeight,stakeA,stakeB,feeSats,potSats) VALUES ('{pot}',0,1,'{sp}',1,899500,{made},'covenant','{K}','{K2}','{a}','{b}',1,899000,20000,20000,400,40000)"),
+                format!("INSERT INTO pot_beefs(txid,beef,createdAt,has_proof,proof_verified) VALUES ('{pot}',x'{}',{made},0,0)", hex::encode(&join_beef)),
+            ],
+            identities: vec!["owner".into()],
+        };
+        let d1 = d1_judge(&fixture).await;
+        let (local, _) = actor_judge(&d1, "owner").await;
+        let key = format!("{pot}:0");
+        for (name, db) in [("d1", &d1), ("actor", &local)] {
+            let (family, sats, facts) = pot_row(db, &key).expect("the waiting row");
+            assert_eq!(family, "unbound", "{name}: {facts}");
+            assert_eq!(sats, None, "{name}: {facts}");
+            assert_eq!(facts["claimable"], false, "{name}: {facts}");
+        }
+        assert_eq!(
+            d1.conn
+                .query_row("SELECT COUNT(*) FROM owed_dirty", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0,
+            "nothing pending before the bytes step"
+        );
+
+        // the bytes step: the spender's bytes under its own txid, then the spender's facts on the pot's row
+        let raw = spend.to_binary();
+        let mut beef = Beef::new();
+        beef.merge_raw_tx(raw.clone(), None);
+        d1.conn
+            .execute(
+                "INSERT INTO pot_beefs(txid,beef,createdAt,has_proof,proof_verified) VALUES (?1,?2,1,0,0)",
+                rusqlite::params![sp, beef.to_binary_atomic(&sp).unwrap()],
+            )
+            .unwrap();
+        let size = raw.len() as i64;
+        let changed = d1
+            .conn
+            .execute(
+                bsv_overlay_cloudflare::d1_discovery::spender_facts_cas_sql(),
+                rusqlite::params![sp, size, size, sp, None::<i64>, None::<i64>, sp, pot, 0, sp],
+            )
+            .unwrap();
+        assert_eq!(changed, 1, "the pointer is live: the facts are written");
+        reaches(&d1, &local, &pot, "the bytes step").await;
+        let (family, sats, facts) = pot_row(&local, &key).expect("the seat's payout");
+        assert_eq!(family, "payout", "{facts}");
+        assert_eq!(sats, Some(19_800), "{facts}");
+        assert_eq!(facts["claimable"], true, "{facts}");
+        assert_eq!(facts["settleTxid"], json!(sp), "{facts}");
+
+        // the pointer family: the reorg's demotion of the confirmation, the same road, a downgrade
+        d1.conn
+            .execute_batch(&format!(
+                "UPDATE pot_records SET spentConfirmed=0,spentHeight=NULL WHERE txid='{pot}' AND outputIndex=0 AND spendingTxid='{sp}' AND spentConfirmed=1"
+            ))
+            .unwrap();
+        let class: i64 = d1
+            .conn
+            .query_row(
+                "SELECT downgrade FROM owed_dirty WHERE identity='owner' AND source='pot' AND sourceKey=?1",
+                [&key],
+                |r| r.get(0),
+            )
+            .expect("the demotion marks the seat");
+        assert_eq!(class, 1, "a spend column changed is a downgrade");
+        reaches(&d1, &local, &pot, "the demotion").await;
+        let (_, _, facts) = pot_row(&local, &key).expect("the pot's row");
+        assert_eq!(
+            facts["claimable"], false,
+            "a demoted spend is no press: {facts}"
+        );
+    }
+}
+
 /// OWED-1173 (bsv-low #1173): the actor's path through the issue's shape, over the captured pair 13 (beta's own seat
 /// 030d9e9f..., its JOIN evicted, its hop released, its VERIFIED marker): the seat FILES its sweep of the hop to its
 /// committed home, the sweep is SEEN and mined (`tx_words` `mined`) and its verified proof is in `pot_beefs`; no

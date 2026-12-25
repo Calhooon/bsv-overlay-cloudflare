@@ -3335,7 +3335,9 @@ async fn store_confirmed_spender_bytes(
 /// the latch faulted) it is the spender's facts under the same CAS (`store_spender_facts`, the write the door's spend
 /// hook makes). Either is an UPDATE of `pot_records`, which the shipped `owed_dirty_pot_records_update` trigger marks
 /// `("pot", "<pot>:<vout>")` for the pot's parties and the markers of the hops it spent, and whose storage method
-/// notes that pair for the publish.
+/// notes that pair for the publish. A seat bound to the pot by its verified hop marker and the pot's committed key
+/// alone (no filing, its hop no index row) is marked under the same pair by
+/// `owed_dirty_pot_records_update_bound_seats` (SEAT-MARK-1282, bsv-low #1282).
 async fn store_one_spenders_bytes(
     pot_storage: &dyn overlay_discovery::pot::storage::PotStorage,
     fetcher: &dyn AncestorFetcher,

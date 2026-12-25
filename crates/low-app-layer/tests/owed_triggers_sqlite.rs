@@ -889,6 +889,137 @@ fn paths(f: &Fixture) -> Result<(), String> {
     fix1010_paths(f, &b, &result)?;
     owed1173_paths(f)?;
     owed1184_paths(f)?;
+    seat_mark_1282_paths(f)?;
+    Ok(())
+}
+
+/// SEAT-MARK-1282 (bsv-low #1282): a seat bound to a pot by its VERIFIED hop marker and the pot's committed key alone
+/// (`judy`: no filing, no link, her hop no index row) is marked by the pot row's spend pointer written, confirmed and
+/// demoted (a downgrade, `POT_UPDATE`'s class) and by the two statements the bytes step writes the pot's row with (the
+/// verdict group, the spender's facts: plain). Each is the production statement. An unverified marker under the same
+/// key (`mallory`'s) is never marked; once the index holds the hop spent by the pot, `pot_subjects` names the seat
+/// (that it is then written no more often than before is `seat_mark_1282`'s pin (d)).
+fn seat_mark_1282_paths(f: &Fixture) -> Result<(), String> {
+    let text = |s: &str| Value::Text(s.to_string());
+    let want = || marks("pot", "pot1282:0", &["judy"]);
+    let class = || -> i64 {
+        f.db.query_row(
+            "SELECT downgrade FROM owed_dirty WHERE identity='judy' AND source='pot' AND sourceKey='pot1282:0'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    for (who, hop, valid) in [("judy", "hop1282", 1), ("mallory", "hop1282m", 0)] {
+        f.execute(
+            "INSERT INTO hopparty_records(identity,opponentIdentity,gameId,hopVout,hopSats,seatSettlePubkey,seatSigHex,identitySigHex,containerOutputs,txid,outputIndex,createdAt,markerValid) VALUES (?1,'bob','game',0,1000,'k1282','s','i',2,?2,1,1,?3)",
+            vec![text(who), text(hop), valid.into()],
+        );
+    }
+    f.execute(
+        "INSERT INTO pot_records(txid,outputIndex,spent,createdAt,lockKind,paramsDecoded,pubA,pubB) VALUES ('pot1282',0,0,1,'covenant',1,'k1282','kb1282')",
+        vec![],
+    );
+    f.check(
+        "a belt-bound seat's pot spent (SEAT-MARK-1282)",
+        discovery::mark_spent_sql(false, false),
+        vec![
+            text("sp1282"),
+            text("sp1282"),
+            Value::Null,
+            Value::Null,
+            text("pot1282"),
+            0.into(),
+        ],
+        want(),
+    )?;
+    if class() != 1 {
+        return Err("a belt-bound seat's pot spent: dirty marks carry the wrong class".into());
+    }
+    f.check(
+        "a belt-bound seat's pot spend confirmed (SEAT-MARK-1282)",
+        discovery::confirm_spend_cas_sql(),
+        vec![10.into(), text("pot1282"), 0.into(), text("sp1282")],
+        want(),
+    )?;
+    if class() != 1 {
+        return Err(
+            "a belt-bound seat's pot spend confirmed: dirty marks carry the wrong class".into(),
+        );
+    }
+    f.check(
+        "a belt-bound seat's pot verdict latched by the bytes step (SEAT-MARK-1282)",
+        discovery::verdict_cas_sql(),
+        vec![
+            text("winner-a"),
+            text("sp1282"),
+            text("unresolved"),
+            text("pot1282"),
+            0.into(),
+            text("sp1282"),
+        ],
+        want(),
+    )?;
+    if class() != 0 {
+        return Err("a belt-bound seat's pot verdict: dirty marks carry the wrong class".into());
+    }
+    f.check(
+        "a belt-bound seat's pot spender facts written by the bytes step (SEAT-MARK-1282)",
+        discovery::spender_facts_cas_sql(),
+        vec![
+            text("sp1282"),
+            200.into(),
+            200.into(),
+            text("sp1282"),
+            10.into(),
+            10.into(),
+            text("sp1282"),
+            text("pot1282"),
+            0.into(),
+            text("sp1282"),
+        ],
+        want(),
+    )?;
+    if class() != 0 {
+        return Err(
+            "a belt-bound seat's pot spender facts: dirty marks carry the wrong class".into(),
+        );
+    }
+    f.check(
+        "a belt-bound seat's pot spend demoted (SEAT-MARK-1282)",
+        discovery::demote_confirmed_cas_sql(),
+        vec![text("pot1282"), 0.into(), text("sp1282")],
+        want(),
+    )?;
+    if class() != 1 {
+        return Err(
+            "a belt-bound seat's pot spend demoted: dirty marks carry the wrong class".into(),
+        );
+    }
+    // a column no belt-bound seat's judgement reads: the pot's other subjects' business alone
+    f.check(
+        "a belt-bound seat's pot payouts measured (SEAT-MARK-1282)",
+        discovery::spender_payouts_cas_sql(),
+        vec![
+            1000.into(),
+            0.into(),
+            text("pot1282"),
+            0.into(),
+            text("sp1282"),
+        ],
+        vec![],
+    )?;
+    // the index now holds the hop spent by the pot: `pot_subjects` names the seat, the bound-seat arm stands down
+    f.execute(
+        "INSERT INTO pot_records(txid,outputIndex,spent,spendingTxid,spentConfirmed,createdAt,lockKind) VALUES ('hop1282',0,1,'pot1282',1,1,'p2pkh')",
+        vec![],
+    );
+    f.check(
+        "a seat whose hop the index holds is told once (SEAT-MARK-1282)",
+        discovery::confirm_spend_cas_sql(),
+        vec![11.into(), text("pot1282"), 0.into(), text("sp1282")],
+        want(),
+    )?;
     Ok(())
 }
 
@@ -1975,8 +2106,8 @@ fn owed893_each_source_trigger_removed_or_not_advanced_alone_turns_the_productio
         .query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
     assert_eq!(
         names.len(),
-        50,
-        "fifteen source tables (released_hop_evidence_missing, D2-OWED-FOLD-8's, the fifteenth), refusal UPSERT's UPDATE and two word triggers per verb; FIX-1001's three (transactions' proof insert and update, a hop row's markerless filers); FIX-1010's fourteen (hand markers insert and update, proof markers, proof posts, the result re-latch, a transaction deleted, a party's other seats on insert and update, the seat derivation's pot insert, update and delete and its bytes, the word and spender-bytes sweeps); OWED-1173's two (a filed sweep's pot_beefs proof stored verified, and latched or withdrawn); OWED-1184's two (a word and a spender's bytes deleted reach the seats the index pointer names; the bytes' trigger, since fold 2, also the belt's evidence and an evicted pointer)"
+        51,
+        "SEAT-MARK-1282's one (a pot row's spend or bytes-step columns written reach the seats bound by committed key alone); fifteen source tables (released_hop_evidence_missing, D2-OWED-FOLD-8's, the fifteenth), refusal UPSERT's UPDATE and two word triggers per verb; FIX-1001's three (transactions' proof insert and update, a hop row's markerless filers); FIX-1010's fourteen (hand markers insert and update, proof markers, proof posts, the result re-latch, a transaction deleted, a party's other seats on insert and update, the seat derivation's pot insert, update and delete and its bytes, the word and spender-bytes sweeps); OWED-1173's two (a filed sweep's pot_beefs proof stored verified, and latched or withdrawn); OWED-1184's two (a word and a spender's bytes deleted reach the seats the index pointer names; the bytes' trigger, since fold 2, also the belt's evidence and an evicted pointer)"
     );
     for name in names {
         let err = paths(&Fixture::new(Some(&name)))

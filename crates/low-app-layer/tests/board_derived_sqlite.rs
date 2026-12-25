@@ -1142,9 +1142,16 @@ fn lb674_fold_l1_the_trigger_hand_score_is_the_app_layers() {
 ///   NEW (four rewrites): "a packed win's signers backfilled: 5991694 card bytes rewritten, past twice the card".
 ///   The seat relatch on a packed win's pot (the lens-3's LOW-1): 2,996,418 bytes, 742 pages; RED with
 ///   `PARTY_UPDATE`'s guard removed alone: "a seat on a packed win's pot relatched: 5992836 card bytes rewritten".
+///
+/// SEAT-MARK-1282 (bsv-low #1282) moved `PREPARED_MAX` from 256 KiB to 272 KiB, stated: the spend UPDATE of
+/// `pot_records` measured 261,072 bytes before it (1,072 under the bound) and the appended
+/// `owed_dirty_pot_records_update_bound_seats` adds one mark, 9,728 bytes: 270,800. No appended trigger on the spend
+/// columns fits in 1,072 bytes; the shape that fits (one mark for the pot's subjects, the filers and the bound seats:
+/// 250,016) replaces two shipped triggers by `DROP` and `CREATE`, which that lane was not to do. An `INSERT` into
+/// `pot_records` (the statement the seed loads are made of) is unmoved at 161,536.
 #[test]
 fn lb674_nomem_the_triggers_prepare_and_write_within_their_bound() {
-    const PREPARED_MAX: u64 = 256 * 1024;
+    const PREPARED_MAX: u64 = 272 * 1024;
     const PAGES_SLACK: u64 = 32;
     let path = std::env::temp_dir().join(format!("lb674-nomem-{}.db", std::process::id()));
     let _ = std::fs::remove_file(&path);

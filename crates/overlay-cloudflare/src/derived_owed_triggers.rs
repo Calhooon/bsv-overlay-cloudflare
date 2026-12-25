@@ -790,3 +790,45 @@ pub const SPENDER_BYTES_DELETE_POINTER: &str = trigger!(
         kept_spender_seats!("OLD.txid")
     )
 );
+
+// SEAT-MARK-1282 (bsv-low #1282): a write of a pot's row tells EVERY seat the judge can bind to it. `pot_subjects`
+// names the pot's filed parties, the linked markers and the markers of hops the index HOLDS spent by the pot. A seat
+// bound to the pot only by its verified hop marker and the #837 belt (no filing, no link, its hop no index row) is
+// read by the judge all the same (`owed::chain_marker_claims` over `join_spent_hops`), and `POT_UPDATE` marked nobody
+// for it: the pot's spend pointer recorded, confirmed or released, and the bytes step's write of the pot's row
+// (OWED-1282: the verdict group or the spender's facts, "so its seats are told"), left that seat's stored row as it
+// stood. Appended (never an edit of a shipped trigger).
+//
+// THE SUBJECTS: the VERIFIED hop markers whose settle key is one of the pot's committed keys (`idx_hopparty_seat`, the
+// seat triggers' seek; a settle key is derived per game, and only its holder can mint a verified marker under it: the
+// seat signature), LESS those `pot_subjects`' last arm already names in the same statement (the marker's hop an index
+// row spent by this pot: one primary-key probe a marker, read from the source rows, so the triggers' order does not
+// matter), so the ordinary hand's pot write reads two markers and two hop rows and writes nothing more.
+macro_rules! bound_seat_subjects {
+    ($row:literal) => {
+        concat!(
+            "SELECT hp.identity,hp.gameId FROM hopparty_records hp INDEXED BY idx_hopparty_seat WHERE hp.seatSettlePubkey IN (",
+            $row, ".pubA,", $row, ".pubB) AND hp.markerValid=1 AND NOT EXISTS (SELECT 1 FROM pot_records h WHERE h.txid=hp.txid AND h.outputIndex=hp.hopVout AND h.spent=1 AND lower(h.spendingTxid)=",
+            $row, ".txid AND ", $row, ".outputIndex=0)"
+        )
+    };
+}
+/// A covenant pot's spend columns or the columns the bytes step writes moved: the seats bound by committed key alone,
+/// under the pot's own pair and in `POT_UPDATE`'s class (a spend column changed is a downgrade, anything else plain:
+/// never weaker, never stronger than the pot's other subjects get). `UPDATE OF` the columns a belt-bound seat's
+/// judgement reads from the pot's row (`owed::MARKER_POT_SPENDS_SQL`: the pointer, its latch and height) and the ones
+/// the bytes step's write sets (`verdict_cas_sql`, `spender_facts_cas_sql`); the committed keys' own change is
+/// `POT_SEATS_UPDATE`'s. A hop's row (no committed keys) is refused on NEW alone, before any read.
+pub const POT_UPDATE_BOUND_SEATS: &str = trigger!(
+    "pot_records",
+    update_bound_seats,
+    "UPDATE OF spent,spendingTxid,spentConfirmed,spentHeight,verdict,verdictTxid,settleSigners,spenderFactsTxid",
+    mark!(
+        class "(OLD.spent IS NOT NEW.spent OR OLD.spendingTxid IS NOT NEW.spendingTxid OR OLD.spentConfirmed IS NOT NEW.spentConfirmed OR OLD.txid<>NEW.txid OR OLD.outputIndex<>NEW.outputIndex)",
+        "pot",
+        "NEW.txid || ':' || NEW.outputIndex",
+        created_at!("NEW"),
+        bound_seat_subjects!("NEW"),
+        " WHERE NEW.pubA IS NOT NULL AND NEW.pubB IS NOT NULL"
+    )
+);

@@ -106,10 +106,13 @@ fn owed893_migrations_preserve_the_shipped_prefix_and_pin_the_new_count() {
     // delete's seats gained the belt's evidence and the evicted pointer; 499..507 shipped on no D1, `main` ends at
     // 498): 1,703,856,683 then 455,313,374.
     assert_eq!(fingerprint(&OVERLAY_MIGRATIONS[..500]), 455_313_374);
-    const COUNT: usize = 507;
+    // bsv-low #1282 (SEAT-MARK-1282) appends one `owed_dirty` trigger on `pot_records` (a pot row's spend columns or
+    // the bytes step's columns written mark the seats bound by committed key alone); the 507 before it are untouched.
+    assert_eq!(fingerprint(&OVERLAY_MIGRATIONS[..507]), 1_586_666_789);
+    const COUNT: usize = 508;
     assert_eq!(OVERLAY_MIGRATIONS.len(), COUNT);
     assert_eq!(d1::OVERLAY_MIGRATION_COUNT, COUNT);
-    const FINGERPRINT: u32 = 1_586_666_789;
+    const FINGERPRINT: u32 = 3_771_469_727;
     assert_eq!(
         d1::migration_list_fingerprint(),
         FINGERPRINT,
