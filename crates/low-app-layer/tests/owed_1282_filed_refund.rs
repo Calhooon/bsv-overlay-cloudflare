@@ -601,10 +601,33 @@ async fn owed1282_g_the_backups_read_is_a_key_search_made_only_without_stored_by
             FILED_REFUNDS_OF_POT_SQL,
             &[Sql::Text(h.pot.clone()), Sql::Integer(0)],
         );
+        // a key search on the pot, then a sort of that pot's valid rows for the oldest-first order (no index holds
+        // the stamp); never a scan of the table
         assert!(
             plan.iter()
                 .any(|l| l.contains("idx_potrefund_pot (potTxid=? AND potVout=?)")),
             "{plan:?}"
         );
+        assert!(
+            plan.iter()
+                .any(|l| l.contains("USE TEMP B-TREE FOR ORDER BY")),
+            "{plan:?}"
+        );
+        assert!(plan.iter().all(|l| !l.starts_with("SCAN")), "{plan:?}");
     }
+    // the read's bound: past what one filer can file in a day
+    use low_app_layer::owed::FILED_REFUNDS_OF_POT_READ as READ;
+    assert!(READ as i64 > low_app_layer::record_post::RECORD_FILINGS_PER_IDENTITY_PER_DAY);
+    assert!(FILED_REFUNDS_OF_POT_SQL.ends_with(&format!("ORDER BY createdAt, rowid LIMIT {READ}")));
+    // the credit route's probe of the pot a transaction spends is a key search too
+    let db = Db::new();
+    let plan = db.plan(
+        low_app_layer::credit_beef::SPENT_BY_SQL,
+        &[Sql::Text("ab".repeat(32))],
+    );
+    assert!(
+        plan.iter()
+            .any(|l| l.contains("idx_pot_spending_lower (<expr>=?)")),
+        "{plan:?}"
+    );
 }

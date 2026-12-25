@@ -2473,7 +2473,10 @@ async fn discover_spend_for_row(
     // OWED-1282: a POT's spender's raw, read above to bind it, is kept BEFORE the pointer is written, so the row never
     // names a spender whose bytes were in hand and dropped. A hop's spender (a stranger's transaction, often) is not.
     if let Some(raw) = bound_raw.filter(|_| !is_hop) {
-        if store_spender_raw(pot_storage, &spender, &raw, None).await {
+        if store_spender_raw(pot_storage, &spender, &raw, None)
+            .await
+            .is_some()
+        {
             summary.spender_bytes += 1;
         }
     }
@@ -3233,14 +3236,15 @@ const DISPLACE_CAP_PER_TICK: usize = 4;
 const SPENDER_BYTES_CAP_PER_TICK: usize = 4;
 
 /// OWED-1282: store `spender`'s raw as the index stores a spender's bytes (its atomic BEEF under its own txid, with
-/// `bump_hex` when its proof is in hand), only when the bytes hash to `spender`. `true` when the write was made. A
-/// refusal or a fault is logged and never blocks the caller's pointer.
+/// `bump_hex` when its proof is in hand), only when the bytes hash to `spender`. `Some` when the write was made: the
+/// spender's facts as those bytes give them (its size; its fee is not in a lone raw). A refusal or a fault is logged
+/// and never blocks the caller's pointer.
 async fn store_spender_raw(
     pot_storage: &dyn overlay_discovery::pot::storage::PotStorage,
     spender: &str,
     raw_hex: &str,
     bump_hex: Option<&str>,
-) -> bool {
+) -> Option<overlay_discovery::tx_facts::TxFacts> {
     let Some(tx) = Transaction::from_hex(raw_hex)
         .ok()
         .filter(|tx| tx.id().eq_ignore_ascii_case(spender))
@@ -3248,11 +3252,16 @@ async fn store_spender_raw(
         push_log(&format!(
             "[spender-bytes] {spender}: the served raw is not that transaction, not stored"
         ));
-        return false;
+        return None;
+    };
+    let raw = tx.to_binary();
+    let facts = overlay_discovery::tx_facts::TxFacts {
+        size_bytes: raw.len() as u64,
+        fee_sats: None,
     };
     let unproven = || {
         let mut beef = Beef::new();
-        beef.merge_raw_tx(tx.to_binary(), None);
+        beef.merge_raw_tx(raw, None);
         beef.to_binary_atomic(spender).map_err(|e| e.to_string())
     };
     // THE 64-BYTE RULE: a path is no proof of a transaction of exactly 64 bytes, so none is stored with it.
@@ -3271,16 +3280,17 @@ async fn store_spender_raw(
         Ok(()) => push_log(&format!("[spender-bytes] {spender} stored")),
         Err(e) => push_log(&format!("[spender-bytes] {spender} not stored: {e}")),
     }
-    stored.is_ok()
+    stored.ok().map(|()| facts)
 }
 
 /// OWED-1282: the bytes of the CONFIRMED pot spends the index holds none of: the spends this pass just confirmed
 /// (`confirmed_now`, each with its verified bump), then rows confirmed by any road earlier, which no chase ever looks
 /// at again (the unmeasured-payouts set, `find_spender_payouts_unlatched`: a spent pot leaves it once its spender's
-/// bytes are read). Each raw comes from the couriers' ladder bound to the outpoint (`spender_binding_raw`), is stored
-/// hash-checked, and its verdict group is latched under the pointer CAS (that write marks the pot's seats; the bytes'
-/// own write marks none). At most [`SPENDER_BYTES_CAP_PER_TICK`] raws a pass, after the chase and the reconcile, so
-/// only budget they left is spent.
+/// bytes are read). At most [`SPENDER_BYTES_CAP_PER_TICK`] raws a pass, after the chase and the reconcile, so only
+/// budget they left is spent; a row is read only while a place is left.
+///
+/// A spend this pass confirmed is read whole first: the chase's candidate carries the pointer alone on D1 (no lock
+/// kind, no params: `pot_spent_unconfirmed_sql`), so a hop is told from a pot only by that read.
 async fn store_confirmed_spender_bytes(
     pot_storage: &dyn overlay_discovery::pot::storage::PotStorage,
     fetcher: &dyn AncestorFetcher,
@@ -3288,71 +3298,113 @@ async fn store_confirmed_spender_bytes(
     confirmed_now: Vec<(String, u32, String)>,
     summary: &mut SpendConfirmSummary,
 ) {
-    let mut rows = Vec::new();
-    for (txid, vout, bump) in confirmed_now {
-        // the chase's candidate carries the pointer alone: the row is read whole
-        if let Ok(Some(rec)) = pot_storage.get_spent_status(&txid, vout).await {
-            rows.push((rec, Some(bump)));
-        }
-    }
-    match pot_storage.find_spender_payouts_unlatched(limit).await {
-        Ok(earlier) => rows.extend(earlier.into_iter().map(|rec| (rec, None))),
-        Err(e) => push_log(&format!("[spender-bytes] candidate scan failed: {e}")),
-    }
     let mut asked = std::collections::HashSet::new();
-    for (rec, bump) in rows {
+    for (txid, vout, bump) in confirmed_now {
         if asked.len() >= SPENDER_BYTES_CAP_PER_TICK {
-            break;
+            return;
         }
-        let Some(spender) = rec
-            .spending_txid
-            .as_deref()
-            .filter(|_| rec.spent_confirmed && rec.lock_kind.as_deref() == Some("covenant"))
-        else {
-            continue;
-        };
-        if asked.contains(spender) || !matches!(pot_storage.has_beef(spender).await, Ok(false)) {
-            continue;
+        if let Ok(Some(rec)) = pot_storage.get_spent_status(&txid, vout).await {
+            store_one_spenders_bytes(pot_storage, fetcher, &rec, Some(&bump), &mut asked, summary)
+                .await;
         }
-        asked.insert(spender.to_string());
-        let raw = match fetcher
-            .spender_binding_raw(spender, &rec.txid, rec.output_index)
+    }
+    if asked.len() >= SPENDER_BYTES_CAP_PER_TICK {
+        return;
+    }
+    let earlier = match pot_storage.find_spender_payouts_unlatched(limit).await {
+        Ok(earlier) => earlier,
+        Err(e) => {
+            push_log(&format!("[spender-bytes] candidate scan failed: {e}"));
+            return;
+        }
+    };
+    for rec in earlier {
+        if asked.len() >= SPENDER_BYTES_CAP_PER_TICK {
+            return;
+        }
+        store_one_spenders_bytes(pot_storage, fetcher, &rec, None, &mut asked, summary).await;
+    }
+}
+
+/// One row of [`store_confirmed_spender_bytes`]: a confirmed covenant pot whose spender's bytes the index lacks has
+/// the raw fetched from the couriers' ladder bound to the outpoint (`spender_binding_raw`, one place of the pass
+/// whatever it answers) and stored hash-checked. Then THE POT'S OWN ROW IS WRITTEN, so its seats are told: the bytes'
+/// write marks nobody (a `pot_beefs` row under the spender's txid names no party of a pot), and a seat's judgement
+/// reads those bytes. Where the row carries no current verdict and the bytes classify, that write is the verdict
+/// group under the pointer CAS; where no verdict is written (already current, the row not decoded, no exit matched,
+/// the latch faulted) it is the spender's facts under the same CAS (`store_spender_facts`, the write the door's spend
+/// hook makes). Either is an UPDATE of `pot_records`, which the shipped `owed_dirty_pot_records_update` trigger marks
+/// `("pot", "<pot>:<vout>")` for the pot's parties and the markers of the hops it spent, and whose storage method
+/// notes that pair for the publish.
+async fn store_one_spenders_bytes(
+    pot_storage: &dyn overlay_discovery::pot::storage::PotStorage,
+    fetcher: &dyn AncestorFetcher,
+    rec: &overlay_discovery::pot::storage::PotRecord,
+    bump: Option<&str>,
+    asked: &mut std::collections::HashSet<String>,
+    summary: &mut SpendConfirmSummary,
+) {
+    let Some(spender) = rec
+        .spending_txid
+        .as_deref()
+        .filter(|_| rec.spent_confirmed && rec.lock_kind.as_deref() == Some("covenant"))
+    else {
+        return;
+    };
+    if asked.contains(spender) || !matches!(pot_storage.has_beef(spender).await, Ok(false)) {
+        return;
+    }
+    asked.insert(spender.to_string());
+    let raw = match fetcher
+        .spender_binding_raw(spender, &rec.txid, rec.output_index)
+        .await
+    {
+        Ok(Some(raw)) => raw,
+        Ok(None) => return,
+        Err(e) => {
+            push_log(&format!(
+                "[spender-bytes] {spender} raw unavailable (retried next pass): {e}"
+            ));
+            return;
+        }
+    };
+    let Some(facts) = store_spender_raw(pot_storage, spender, &raw, bump).await else {
+        return;
+    };
+    summary.spender_bytes += 1;
+    let group = if has_current_verdict(rec) {
+        None
+    } else {
+        stored_spend_verdict(pot_storage, rec, spender).await
+    };
+    if let Some(group) = group {
+        match pot_storage
+            .mark_verdict_for_spender(
+                &rec.txid,
+                rec.output_index,
+                spender,
+                group.write_concluded(),
+            )
             .await
         {
-            Ok(Some(raw)) => raw,
-            Ok(None) => continue,
-            Err(e) => {
-                push_log(&format!(
-                    "[spender-bytes] {spender} raw unavailable (retried next pass): {e}"
-                ));
-                continue;
+            Ok(()) => {
+                summary.verdicts += 1;
+                return;
             }
-        };
-        if !store_spender_raw(pot_storage, spender, &raw, bump.as_deref()).await {
-            continue;
+            Err(e) => push_log(&format!(
+                "[spender-bytes] {}:{} verdict write failed (the backfill retries): {e}",
+                rec.txid, rec.output_index
+            )),
         }
-        summary.spender_bytes += 1;
-        crate::pot_changes::note(&rec.txid, rec.output_index);
-        if has_current_verdict(&rec) {
-            continue;
-        }
-        if let Some(group) = stored_spend_verdict(pot_storage, &rec, spender).await {
-            match pot_storage
-                .mark_verdict_for_spender(
-                    &rec.txid,
-                    rec.output_index,
-                    spender,
-                    group.write_concluded(),
-                )
-                .await
-            {
-                Ok(()) => summary.verdicts += 1,
-                Err(e) => push_log(&format!(
-                    "[spender-bytes] {}:{} verdict write failed (the backfill retries): {e}",
-                    rec.txid, rec.output_index
-                )),
-            }
-        }
+    }
+    if let Err(e) = pot_storage
+        .store_spender_facts(&rec.txid, rec.output_index, spender, facts)
+        .await
+    {
+        push_log(&format!(
+            "[spender-bytes] {}:{} facts write failed, its seats are told by the pot's next write: {e}",
+            rec.txid, rec.output_index
+        ));
     }
 }
 
@@ -12577,7 +12629,7 @@ pub(crate) mod tests {
             for (n, pot) in pots.iter().enumerate() {
                 let (_, refund, raw) =
                     signed_refund_beef(pot, &p, 2500, &[&keys[0], &keys[1]], 900_040);
-                let verdict = (n == 0).then(|| VerdictWrite {
+                let verdict = (n == 0).then_some(VerdictWrite {
                     verdict: "refund",
                     settle_signers: Some("coop"),
                 });

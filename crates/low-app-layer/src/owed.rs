@@ -855,7 +855,8 @@ pub enum ChainMarkerClaim {
 
 /// OWED-1282: the spender's outputs as bytes the INDEX holds decode them (its stored BEEF, or a filed refund backup
 /// that hashes to it): `None` where only an explorer's copy, or nothing, is held. The one meaning of "held" for a pot's
-/// spend, read by the claim ([`chain_marker_claims`]) and by the belt's date (`owed_judge::belt_due`).
+/// spend: the claim ([`chain_marker_claims`]) reads it, and the belt's find never marks such bytes an explorer's
+/// (`owed_belt::Find::apply`).
 pub fn index_held_outputs<'a>(
     outputs: &'a HashMap<String, Vec<SpenderOutput>>,
     couriers: &HashSet<String>,
@@ -864,19 +865,31 @@ pub fn index_held_outputs<'a>(
     outputs.get(spender).filter(|_| !couriers.contains(spender))
 }
 
-/// OWED-1282: the distinct VALID refund backups filed for one pot, by anyone (`?1` pot txid, `?2` vout).
-pub const FILED_REFUNDS_OF_POT_SQL: &str = "SELECT DISTINCT refundRawHex FROM potrefund_records WHERE potTxid=?1 AND potVout=?2 AND refundValid=1 AND refundRawHex IS NOT NULL LIMIT 8";
+/// The most VALID refund backups of one pot a read takes ([`FILED_REFUNDS_OF_POT_SQL`]'s `LIMIT`): past what one
+/// filer can file in a day (`record_post::RECORD_FILINGS_PER_IDENTITY_PER_DAY`, 200; a seat holds both signatures and
+/// can file variants of its refund, one per game id it names), so one identity's whole day cannot fill the read ahead
+/// of the backup the chain holds. More identities can (a key is free): the read then finds none and the row waits for
+/// the overlay's passes, as before this read existed.
+pub const FILED_REFUNDS_OF_POT_READ: usize = 256;
 
-/// PURE (OWED-1282): the filed raw as the transaction `txid` names, or `None`. The hash is computed here over the
-/// filed bytes themselves (the double SHA-256 that names a transaction), never read from a stored column.
-pub fn filed_raw_named(raw_hex: &str, txid: &str) -> Option<bsv_rs::transaction::Transaction> {
+/// OWED-1282: the VALID refund backups filed for one pot, by anyone (`?1` pot txid, `?2` vout), OLDEST FIRST (the
+/// door's stamp, then the row's own order): the seats file theirs when the pot is funded, so a backup filed later never
+/// stands ahead of them. A key search on `idx_potrefund_pot` and a sort of that pot's valid rows (no index holds the
+/// stamp); the D1 judge and the owed actor run this one statement, and the actor's mirror keeps the record's rowids.
+pub const FILED_REFUNDS_OF_POT_SQL: &str = "SELECT refundRawHex FROM potrefund_records WHERE potTxid=?1 AND potVout=?2 AND refundValid=1 AND refundRawHex IS NOT NULL ORDER BY createdAt, rowid LIMIT 256";
+
+/// PURE (OWED-1282): the filed raw's BYTES when they are the transaction `txid` names, or `None`. The hash is computed
+/// here over the filed bytes themselves (the double SHA-256 that names a transaction), never read from a stored column.
+pub fn filed_bytes_named(raw_hex: &str, txid: &str) -> Option<Vec<u8>> {
     let raw = hex::decode(raw_hex).ok()?;
     let mut id = bsv_rs::primitives::hash::sha256d(&raw);
     id.reverse();
-    if !hex::encode(id).eq_ignore_ascii_case(txid) {
-        return None;
-    }
-    bsv_rs::transaction::Transaction::from_binary(&raw).ok()
+    hex::encode(id).eq_ignore_ascii_case(txid).then_some(raw)
+}
+
+/// PURE (OWED-1282): the filed raw as the transaction `txid` names ([`filed_bytes_named`]), parsed, or `None`.
+pub fn filed_raw_named(raw_hex: &str, txid: &str) -> Option<bsv_rs::transaction::Transaction> {
+    bsv_rs::transaction::Transaction::from_binary(&filed_bytes_named(raw_hex, txid)?).ok()
 }
 
 /// One chain-marker claim with the hop that binds it.

@@ -627,6 +627,11 @@ fn load_fault_response(fault: LoadFault) -> Result<Response> {
 /// BEEFs and preserving their proofs, and stops at any transaction that
 /// carries a bump.
 ///
+/// OWED-1282: a subject the index stores no body of is served from a seat's
+/// FILED refund backup when it is the recorded spender of a pot and the
+/// backup's bytes hash to it (`credit_beef::filed_subject`); the walk then
+/// reaches the pot's own stored BEEF as for any stored body.
+///
 /// `complete: false` is served with a 200 and the partial ancestry: the
 /// caller decides whether to retry (a parent may still be propagating). It is
 /// never dressed up as success — the flag is the contract.
@@ -670,6 +675,10 @@ pub async fn credit_beef(_req: Request, ctx: RouteContext<AuthState>) -> Result<
             json_error("stored BEEF unparseable", 500)
         }
         crate::credit_beef::Answer::Fault(fault) => load_fault_response(fault),
+        crate::credit_beef::Answer::ReadFault(e) => {
+            console_warn!("[credit-beef] filed-backup read failed for {txid}: {e}");
+            load_fault_response(LoadFault::Db)
+        }
     }
 }
 

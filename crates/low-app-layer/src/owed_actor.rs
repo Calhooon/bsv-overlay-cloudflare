@@ -5837,7 +5837,7 @@ pub fn lib_rev() -> &'static str {
 /// filed sweep mined no longer reads index-unspent once the sweep's tracker word ages out; every actor re-judges once
 /// under the bootstrap pace and D1's fleet re-judge (FOLD-13) runs once with the D1 judge on. Moved by OWED-1282: a
 /// filed refund backup that hashes to a pot's recorded spender is the spender's bytes, so a row stored as waiting for
-/// them is a payout, and a row still waiting is dated.
+/// them is a payout (a pot row still waiting for the index's bytes is not dated: no belt look can turn it).
 pub const JUDGE_VERSION: &str = "owed1282-2026-12-25";
 
 /// One class row after this isolate's samples: the stored rings with the new samples appended, the last
