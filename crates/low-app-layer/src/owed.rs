@@ -853,6 +853,32 @@ pub enum ChainMarkerClaim {
     BytesAbsent { spender: String },
 }
 
+/// OWED-1282: the spender's outputs as bytes the INDEX holds decode them (its stored BEEF, or a filed refund backup
+/// that hashes to it): `None` where only an explorer's copy, or nothing, is held. The one meaning of "held" for a pot's
+/// spend, read by the claim ([`chain_marker_claims`]) and by the belt's date (`owed_judge::belt_due`).
+pub fn index_held_outputs<'a>(
+    outputs: &'a HashMap<String, Vec<SpenderOutput>>,
+    couriers: &HashSet<String>,
+    spender: &str,
+) -> Option<&'a Vec<SpenderOutput>> {
+    outputs.get(spender).filter(|_| !couriers.contains(spender))
+}
+
+/// OWED-1282: the distinct VALID refund backups filed for one pot, by anyone (`?1` pot txid, `?2` vout).
+pub const FILED_REFUNDS_OF_POT_SQL: &str = "SELECT DISTINCT refundRawHex FROM potrefund_records WHERE potTxid=?1 AND potVout=?2 AND refundValid=1 AND refundRawHex IS NOT NULL LIMIT 8";
+
+/// PURE (OWED-1282): the filed raw as the transaction `txid` names, or `None`. The hash is computed here over the
+/// filed bytes themselves (the double SHA-256 that names a transaction), never read from a stored column.
+pub fn filed_raw_named(raw_hex: &str, txid: &str) -> Option<bsv_rs::transaction::Transaction> {
+    let raw = hex::decode(raw_hex).ok()?;
+    let mut id = bsv_rs::primitives::hash::sha256d(&raw);
+    id.reverse();
+    if !hex::encode(id).eq_ignore_ascii_case(txid) {
+        return None;
+    }
+    bsv_rs::transaction::Transaction::from_binary(&raw).ok()
+}
+
 /// One chain-marker claim with the hop that binds it.
 #[derive(Debug, Clone)]
 pub struct ChainMarker {
@@ -868,7 +894,8 @@ pub struct ChainMarker {
 
 /// PURE (OWED-1137, bsv-low #1137): a pot spend that pays my home is mine. For every hop of this identity whose
 /// marker VERIFIED (N1: a planted or garbled marker binds nothing), with the settle key K the hop output pays, whose
-/// pot P the index holds spent: the spend's outputs as the INDEX's stored bytes decode them (never a courier body)
+/// pot P the index holds spent: the spend's outputs as the INDEX's own bytes decode them (its stored BEEF, else a
+/// filed refund backup that hashes to the spender, OWED-1282; never a courier body)
 /// paying hash160(K) make a claim keyed on P's outpoint; a spend paying another key makes none; a spend whose bytes
 /// the index does not hold is pending. An output the index holds spent since (collected and moved on) is no claim.
 /// The refund and settle templates are one case here: both pay hash160(K).
@@ -905,8 +932,8 @@ pub fn chain_marker_claims(i: &OwedInputs) -> HashMap<String, ChainMarker> {
         if out.contains_key(&pot_key) {
             continue;
         }
-        let claim = match i.spender_outputs.get(&spender) {
-            Some(outputs) if !i.courier_spenders.contains(&spender) => {
+        let claim = match index_held_outputs(i.spender_outputs, i.courier_spenders, &spender) {
+            Some(outputs) => {
                 let homes: Vec<&SpenderOutput> = outputs
                     .iter()
                     .filter(|o| {
@@ -932,7 +959,7 @@ pub fn chain_marker_claims(i: &OwedInputs) -> HashMap<String, ChainMarker> {
                     outputs: homes.iter().map(|o| (o.vout, o.sats)).collect(),
                 }
             }
-            _ => ChainMarkerClaim::BytesAbsent { spender },
+            None => ChainMarkerClaim::BytesAbsent { spender },
         };
         out.insert(
             pot_key,

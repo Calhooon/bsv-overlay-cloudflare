@@ -243,3 +243,46 @@ async fn owed1282_e_a_row_waiting_for_bytes_has_a_dated_look() {
         );
     }
 }
+
+/// The cost: the backups' read is a key search on the pot, and it runs only for a spender whose bytes the index lacks
+/// (a pot whose spender is stored is judged by the statements the base ran, no more).
+#[tokio::test]
+async fn owed1282_g_the_backups_read_is_a_key_search_made_only_without_stored_bytes() {
+    use low_app_layer::owed::FILED_REFUNDS_OF_POT_SQL;
+    use rusqlite::types::Value as Sql;
+    let reads = |db: &Db| {
+        db.steps
+            .borrow()
+            .iter()
+            .filter(|(sql, _)| sql == FILED_REFUNDS_OF_POT_SQL)
+            .count()
+    };
+    for stored in [false, true] {
+        let db = Db::new();
+        let h = seed(&db, true);
+        file_backup(&db, X, 1, &h.pot, &h.raw, 1);
+        if stored {
+            let mut beef = bsv_rs::transaction::Beef::new();
+            beef.merge_raw_tx(h.raw.clone(), None);
+            db.conn
+                .borrow()
+                .execute(
+                    "INSERT INTO pot_beefs (txid, beef, createdAt, has_proof, proof_verified) VALUES (?1, ?2, 1, 0, 0)",
+                    rusqlite::params![h.refund, beef.to_binary_atomic(&h.refund).unwrap()],
+                )
+                .unwrap();
+        }
+        let r = pot_row(&db, &h.pot).await;
+        assert_eq!(r["facts"]["claimable"], true, "{r}");
+        assert_eq!(reads(&db) == 0, stored, "stored bytes: {stored}");
+        let plan = db.plan(
+            FILED_REFUNDS_OF_POT_SQL,
+            &[Sql::Text(h.pot.clone()), Sql::Integer(0)],
+        );
+        assert!(
+            plan.iter()
+                .any(|l| l.contains("idx_potrefund_pot (potTxid=? AND potVout=?)")),
+            "{plan:?}"
+        );
+    }
+}
