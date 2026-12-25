@@ -12231,6 +12231,117 @@ pub(crate) mod tests {
             );
         }
 
+        /// The store's bytes of `spender`, as the readers read them: parsed, bound to its txid.
+        async fn held_id(store: &MemoryPotStorage, spender: &str) -> Option<String> {
+            let beef = store.get_beef(spender).await.unwrap()?;
+            beef_limits::subject_from_beef(&beef, Some(spender), &beef_limits::STORED_BEEF_LIMITS)
+                .ok()
+                .map(|tx| tx.id())
+        }
+
+        /// OWED-1282 (f), THE DISCOVERY PASS keeps the raw it read to bind the spender: the pointer AND the bytes
+        /// are stored, the bytes hash to the pointer, and the verdict group rides the pointer's write. A courier
+        /// body that is not the named spender stores nothing (the pointer as before). RED on the base: no bytes.
+        #[tokio::test]
+        async fn owed1282_f1_the_discovery_pass_stores_the_spenders_bytes() {
+            let store = MemoryPotStorage::new();
+            let (keys, p) = real_key_params();
+            let pot = hex::encode([0x91u8; 32]);
+            let pot_lie = hex::encode([0x92u8; 32]);
+            for pot in [&pot, &pot_lie] {
+                store
+                    .store_record(&pre406_row(pot, &p, 2500))
+                    .await
+                    .unwrap();
+            }
+            let (_, refund, raw) =
+                signed_refund_beef(&pot, &p, 2500, &[&keys[0], &keys[1]], 900_040);
+            let lie = "ab".repeat(32);
+            let fetcher = MockProofFetcher {
+                spender_hints: [
+                    ((pot.clone(), 0u32), refund.clone()),
+                    ((pot_lie.clone(), 0u32), lie.clone()),
+                ]
+                .into_iter()
+                .collect(),
+                binding_raw: [(refund.clone(), raw.clone()), (lie.clone(), raw)]
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            };
+            let s = discover_spends_for_outpoints(
+                &store,
+                &fetcher,
+                &[(pot.clone(), 0), (pot_lie.clone(), 0)],
+            )
+            .await;
+            assert_eq!(s.discovered, 2, "{s:?}");
+            let row = store.get_spent_status(&pot, 0).await.unwrap().unwrap();
+            assert_eq!(row.spending_txid.as_deref(), Some(refund.as_str()));
+            assert_eq!(held_id(&store, &refund).await.as_ref(), Some(&refund));
+            assert_eq!(
+                group_of(&row),
+                (Some("refund"), Some(refund.as_str()), Some("coop"))
+            );
+            assert!(store.get_beef(&lie).await.unwrap().is_none());
+        }
+
+        /// OWED-1282 (f), THE CONFIRMATION PASS: a spend it proves whose bytes the index lacks is fetched through
+        /// the couriers' ladder, hash-checked and stored, and its verdict latched; and a row confirmed EARLIER and
+        /// still without bytes (never a chase candidate again) gets the same step. A body that is not the pointer's
+        /// transaction is not stored. The step is bounded a pass. RED on the base: no bytes for any.
+        #[tokio::test]
+        async fn owed1282_f2_the_confirmation_pass_stores_a_proven_spenders_bytes() {
+            let store = MemoryPotStorage::new();
+            let (keys, p) = real_key_params();
+            let mut binding_raw = std::collections::HashMap::new();
+            let mut refunds = Vec::new();
+            // 0: confirmed by this pass; 1: confirmed earlier; 2: confirmed earlier, the courier lies
+            for (n, byte) in [0x93u8, 0x94, 0x95].into_iter().enumerate() {
+                let pot = hex::encode([byte; 32]);
+                store
+                    .store_record(&pre406_row(&pot, &p, 2500))
+                    .await
+                    .unwrap();
+                let (_, refund, raw) =
+                    signed_refund_beef(&pot, &p, 2500, &[&keys[0], &keys[1]], 900_040);
+                store
+                    .mark_spent(&pot, 0, &refund, n > 0, None, None, None)
+                    .await
+                    .unwrap();
+                let served = if n == 2 {
+                    SUBJECT_RAW_HEX.trim().to_string()
+                } else {
+                    raw
+                };
+                binding_raw.insert(refund.clone(), served);
+                refunds.push((pot, refund));
+            }
+            let fetcher = MockProofFetcher {
+                minable: [refunds[0].1.clone()].into_iter().collect(),
+                binding_raw,
+                real_bumps: [(
+                    refunds[0].1.clone(),
+                    single_tx_bump(&refunds[0].1, 901_000).to_hex(),
+                )]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            };
+            let s = complete_spend_confirmations(&store, &fetcher, 20, 0).await;
+            assert_eq!((s.scanned, s.confirmed), (1, 1), "{s:?}");
+            for (pot, refund) in &refunds[..2] {
+                assert_eq!(held_id(&store, refund).await.as_ref(), Some(refund));
+                let row = store.get_spent_status(pot, 0).await.unwrap().unwrap();
+                assert!(row.spent_confirmed);
+                assert_eq!(
+                    group_of(&row),
+                    (Some("refund"), Some(refund.as_str()), Some("coop"))
+                );
+            }
+            assert!(store.get_beef(&refunds[2].1).await.unwrap().is_none());
+        }
+
         /// (c) THE BACKFILL'S SECOND CANDIDATE SET: the 27-shaped rows of READ-986 (spent, confirmed, a decoded
         /// covenant, no current verdict, the spender's BEEF held) are latched; a row whose spender bytes are ABSENT
         /// is not a candidate and never latched; an UNCONFIRMED pointer is not one either; a STALE group (keyed to
