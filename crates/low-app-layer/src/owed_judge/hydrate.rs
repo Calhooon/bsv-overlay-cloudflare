@@ -1005,7 +1005,11 @@ async fn hydrate_evidence(
         }
     }
     for sp in &named {
-        if let Some(facts) = db.tx_facts(sp, FactsFrom::Stored).await? {
+        let facts = match db.tx_facts(sp, FactsFrom::Stored).await? {
+            Some(facts) => Some(facts),
+            None => filed_refund_facts(db, i, sp).await?,
+        };
+        if let Some(facts) = facts {
             let mut outputs = facts.outputs;
             for r in read::<Value>(
                 db,
@@ -1087,6 +1091,32 @@ async fn hydrate_evidence(
     i.home_spends =
         owed::latched_home_words(&owed::courier_home_outputs(&i.as_inputs()), &home_memos).0;
     Ok(())
+}
+
+/// OWED-1282: the facts of a marker pot's recorded spender `spender` from a refund backup FILED for that pot, read only
+/// where the index stores no bytes of it: the backup whose raw hashes to the spender ([`owed::filed_raw_named`]) is the
+/// spender's bytes, whoever filed it. `None` for any other spender, and where no backup hashes to it.
+async fn filed_refund_facts(
+    db: &impl JudgeDb,
+    i: &JudgeInputs,
+    spender: &str,
+) -> Result<Option<TxFacts>, String> {
+    let Some((pot, vout)) = i.marker_pot_spends.iter().find_map(|(pot, m)| {
+        (m.spender.as_deref() == Some(spender)).then(|| (pot.clone(), m.pot_vout))
+    }) else {
+        return Ok(None);
+    };
+    let filed: Vec<Value> = read(
+        db,
+        owed::FILED_REFUNDS_OF_POT_SQL,
+        vec![Bind::Text(pot), Bind::Int(i64::from(vout))],
+    )
+    .await?;
+    Ok(filed
+        .iter()
+        .filter_map(|r| r["refundRawHex"].as_str())
+        .find_map(|raw| owed::filed_raw_named(raw, spender))
+        .map(|tx| TxFacts::of_tx(&tx)))
 }
 
 pub(super) async fn finish_rows(db: &impl JudgeDb, rows: &mut Vec<OwedRow>) -> Result<(), String> {
