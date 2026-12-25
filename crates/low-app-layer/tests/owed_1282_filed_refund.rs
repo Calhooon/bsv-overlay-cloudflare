@@ -405,6 +405,68 @@ async fn owed1282_h2_any_other_miss_and_a_stored_body_answer_as_before() {
     assert_eq!((complete, fetches, statements), (true, 0, 0));
 }
 
+/// (h3) REVIEW-4's LOW-1: bytes that hash to the asked txid and do not PARSE as a transaction are never served. The
+/// planted spender is the double SHA-256 of a refund with one byte after its end, so the hash alone binds them; no
+/// writer of the index records such a spender. RED at 144116cc: the bytes are served as a complete ancestry.
+#[tokio::test]
+async fn owed1282_h3_bytes_that_do_not_parse_are_never_served() {
+    use low_app_layer::credit_beef::{filed_subject, Answer};
+    let db = Db::new();
+    let h = seed(&db, true);
+    store_proven_pot(&db, &h);
+    let mut long = h.raw.clone();
+    long.push(0);
+    let mut id = bsv_rs::primitives::hash::sha256d(&long);
+    id.reverse();
+    let named = hex::encode(id);
+    db.exec(&format!(
+        "UPDATE pot_records SET spendingTxid='{named}' WHERE txid='{}'",
+        h.pot
+    ));
+    file_backup(&db, X, 1, &h.pot, &long, 1);
+    assert!(
+        low_app_layer::owed::filed_bytes_named(&hex::encode(&long), &named).is_some(),
+        "the hash alone binds them"
+    );
+    assert!(filed_subject(&db, &named).await.unwrap().is_none());
+    let (answer, statements) = credit(&db, &named).await;
+    assert!(matches!(answer, Answer::NotFound), "{answer:?}");
+    assert_eq!(statements, 2);
+}
+
+/// (h4) REVIEW-4's NOTE-1: the route reads a pot's spender as the judge's hydration does. A pointer on a row that is
+/// not SPENT names no spender (one statement, 404); a txid is matched in lower case, the asked one and the pot row's.
+/// RED at 144116cc: the unspent row's backup is served, and a pot row in upper case finds no backup.
+#[tokio::test]
+async fn owed1282_h4_the_spender_is_a_spent_pots_and_txids_match_in_lower_case() {
+    use low_app_layer::credit_beef::Answer;
+    for (set, asked_upper, served, reads) in [
+        ("spent=0", false, false, 1),
+        ("txid=upper(txid)", false, true, 2),
+        ("spent=1", true, true, 2),
+    ] {
+        let db = Db::new();
+        let h = seed(&db, true);
+        store_proven_pot(&db, &h);
+        file_backup(&db, X, 1, &h.pot, &h.raw, 1);
+        db.exec(&format!(
+            "UPDATE pot_records SET {set} WHERE txid='{}'",
+            h.pot
+        ));
+        let asked = if asked_upper {
+            h.refund.to_ascii_uppercase()
+        } else {
+            h.refund.clone()
+        };
+        let (answer, statements) = credit(&db, &asked).await;
+        let complete = matches!(answer, Answer::Assembled { complete: true, .. });
+        assert_eq!((complete, statements), (served, reads), "{set}: {answer:?}");
+        if !served {
+            assert!(matches!(answer, Answer::NotFound), "{answer:?}");
+        }
+    }
+}
+
 /// (i) REVIEW-1's LOW-1, Phase A (production's render): a belt look that lands AFTER the index stored the spender's
 /// bytes serves the payout. The look's find is an explorer's copy of bytes the hydration already read as the index's
 /// own, and it must not mark them an explorer's. RED on beta's head and at 75b16890: the look writes the waiting row
