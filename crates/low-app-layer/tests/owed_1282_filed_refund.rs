@@ -20,12 +20,19 @@ const K: &str = "021111111111111111111111111111111111111111111111111111111111111
 const K2: &str = "032222222222222222222222222222222222222222222222222222222222222222";
 const GAME: &str = "1282000000000000000000000000000000000000000000000000000000000001";
 const RECOVERY: u32 = 899_000;
+/// The pot's COMMITTED pay homes (`payPkhA`, `payPkhB`): what the refund pays, neither the hash of a settle key
+/// (bsv-low #1289).
+const HOME_A: &str = "c76a187c000000000000000000000000000000a1";
+const HOME_B: &str = "77585b61000000000000000000000000000000b2";
 
 fn pkh(key: &str) -> String {
     hex::encode(hash160(&hex::decode(key).unwrap()))
 }
 fn out(sats: u64, key: &str) -> TransactionOutput {
-    let pkh: [u8; 20] = hash160(&hex::decode(key).unwrap());
+    out_to(sats, &pkh(key))
+}
+fn out_to(sats: u64, pkh_hex: &str) -> TransactionOutput {
+    let pkh: [u8; 20] = hex::decode(pkh_hex).unwrap().try_into().unwrap();
     TransactionOutput {
         satoshis: Some(sats),
         locking_script: LockingScript::from_binary(&overlay_discovery::pot::p2pkh_lock(&pkh))
@@ -43,14 +50,15 @@ struct Hand {
     raw: Vec<u8>,
 }
 
-/// A refund of `pot` at `RECOVERY` (the input non-final): 19,800 to X's home, `other_sats` to the opponent's.
+/// A refund of `pot` at `RECOVERY` (the input non-final): 19,800 to X's committed home, `other_sats` to the
+/// opponent's.
 fn refund_of(pot: &str, other_sats: u64) -> Tx {
     let mut tx = Tx::new();
     let mut input = TransactionInput::new(pot.to_string(), 0);
     input.sequence = 0xffff_fffe;
     tx.inputs.push(input);
-    tx.outputs.push(out(19_800, K));
-    tx.outputs.push(out(other_sats, K2));
+    tx.outputs.push(out_to(19_800, HOME_A));
+    tx.outputs.push(out_to(other_sats, HOME_B));
     tx.lock_time = RECOVERY;
     tx
 }
@@ -74,7 +82,7 @@ fn seed(db: &Db, confirmed: bool) -> Hand {
     let made = (db.now.get() as i64 - 2 * HOUR) / 1000;
     db.exec(&format!("INSERT INTO pot_records(txid,outputIndex,spent,spendingTxid,spentConfirmed,createdAt,lockKind) VALUES ('{hop}',0,1,'{pot}',1,{made},'p2pkh');"));
     db.exec(&format!("INSERT INTO hopparty_records(identity,opponentIdentity,gameId,hopVout,hopSats,seatSettlePubkey,seatSigHex,identitySigHex,containerOutputs,txid,outputIndex,createdAt,markerValid) VALUES ('{X}','{OTHER}','{GAME}',0,20000,'{K}','00','00',2,'{hop}',1,{made},1);"));
-    db.exec(&format!("INSERT INTO pot_records(txid,outputIndex,spent,createdAt,lockKind,pubA,pubB,payPkhA,payPkhB,paramsDecoded,recoveryHeight,stakeA,stakeB,potSats) VALUES ('{pot}',0,0,{made},'covenant','{K}','{K2}','{a}','{b}',1,{RECOVERY},20000,20000,40000);", a = pkh(K), b = pkh(K2)));
+    db.exec(&format!("INSERT INTO pot_records(txid,outputIndex,spent,createdAt,lockKind,pubA,pubB,payPkhA,payPkhB,paramsDecoded,recoveryHeight,stakeA,stakeB,potSats) VALUES ('{pot}',0,0,{made},'covenant','{K}','{K2}','{a}','{b}',1,{RECOVERY},20000,20000,40000);", a = HOME_A, b = HOME_B));
     db.exec(&format!(
         "UPDATE pot_records SET spent=1,spendingTxid='{}',spentConfirmed={},spentHeight={} WHERE txid='{pot}' AND outputIndex=0;",
         refund.id(),
@@ -108,15 +116,17 @@ fn file_party(db: &Db, pot: &str) {
 
 /// An explorer's copy of `raw` in the belt's store (`owed_spender_bytes`), as the belt's find writes it.
 fn explorer_copy(db: &Db, h: &Hand) {
-    let output = |vout, key| low_app_layer::owed::SpenderOutput {
+    let output = |vout, home: &str| low_app_layer::owed::SpenderOutput {
         vout,
-        pkh_hex: Some(pkh(key)),
+        pkh_hex: Some(home.to_string()),
         sats: 19_800,
         spent: None,
         pot_lock: false,
     };
-    let bytes =
-        StoredSpenderBytes::from_parts(&[(h.pot.clone(), 0)], &[output(0, K), output(1, K2)]);
+    let bytes = StoredSpenderBytes::from_parts(
+        &[(h.pot.clone(), 0)],
+        &[output(0, HOME_A), output(1, HOME_B)],
+    );
     db.conn
         .borrow()
         .execute(
@@ -169,7 +179,7 @@ async fn owed1282_a_a_filed_backup_that_is_the_recorded_spender_offers_the_colle
     assert_eq!(r["facts"]["claimable"], true, "{r}");
     assert_eq!(r["sats"], 19_800, "{r}");
     assert_eq!(r["facts"]["payTxid"], h.refund, "{r}");
-    assert_eq!(r["facts"]["payPkh"], pkh(K), "{r}");
+    assert_eq!(r["facts"]["payPkh"], HOME_A, "{r}");
     assert_eq!(r["facts"]["payVout"], 0, "{r}");
     assert_eq!(r["atHeight"], 899_500, "{r}");
 }

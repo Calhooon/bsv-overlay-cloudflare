@@ -783,8 +783,9 @@ pub struct OwedInputs<'a> {
     pub join_spent_hops: &'a HashMap<String, String>,
     /// OWED-1137 (bsv-low #1137): pot txid (lowercase) -> the index's spend of that pot's covenant output, for every
     /// pot a VERIFIED hop marker of this identity funded (the hop's spender, or the #837 belt's held JOIN). The chain
-    /// marker's rule reads it ([`chain_marker_claims`]): a spend that pays hash160(the marker's settle key) is owed to
-    /// this identity, with or without its filings.
+    /// marker's rule reads it ([`chain_marker_claims`]): a spend that pays the COMMITTED pay home of the seat whose
+    /// committed settle key is the marker's (the pot's own lock, bsv-low #1289) is owed to this identity, with or
+    /// without its filings.
     pub marker_pot_spends: &'a HashMap<String, MarkerPotSpend>,
 }
 
@@ -842,7 +843,8 @@ pub const CHAIN_MARKER_BYTES_PENDING_REASON: &str =
 /// OWED-1137: what the chain marker's rule concludes for one pot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChainMarkerClaim {
-    /// The index's stored bytes of the spend pay hash160(K): `(vout, sats)` of each output to that home.
+    /// The index's stored bytes of the spend pay the seat's committed pay home ([`marker_committed_home`]): `(vout,
+    /// sats)` of each output to that home.
     Pays {
         spender: String,
         home_pkh: String,
@@ -905,13 +907,39 @@ pub struct ChainMarker {
     pub claim: ChainMarkerClaim,
 }
 
+/// PURE (bsv-low #1289): the pay home the pot's own lock commits for the seat whose committed settle key is `key`
+/// (a hop marker's), lowercase hex: `payPkhA` when the key is `pubA` and not `pubB`, `payPkhB` when it is `pubB` and
+/// not `pubA`. `None` when the key is committed on both seats or on neither, when the params are not decoded, or
+/// when the seat's home is not a 20-byte hash: no seat to name, no home. [`evicted_pot_homes`]' rule and the results
+/// road's ([`my_committed_pay_pkh`]), for a pot the index holds.
+pub fn marker_committed_home(params: Option<&MarkerPotParams>, key: &str) -> Option<String> {
+    let p = params?;
+    let key = key.to_ascii_lowercase();
+    if key.is_empty() {
+        return None;
+    }
+    let home = match (
+        key == p.pub_a.to_ascii_lowercase(),
+        key == p.pub_b.to_ascii_lowercase(),
+    ) {
+        (true, false) => p.pay_pkh_a.as_deref(),
+        (false, true) => p.pay_pkh_b.as_deref(),
+        _ => None,
+    }?
+    .to_ascii_lowercase();
+    (home.len() == 40 && home.bytes().all(|b| b.is_ascii_hexdigit())).then_some(home)
+}
+
 /// PURE (OWED-1137, bsv-low #1137): a pot spend that pays my home is mine. For every hop of this identity whose
 /// marker VERIFIED (N1: a planted or garbled marker binds nothing), with the settle key K the hop output pays, whose
 /// pot P the index holds spent: the spend's outputs as the INDEX's own bytes decode them (its stored BEEF, else a
 /// filed refund backup that hashes to the spender, OWED-1282; never a courier body)
-/// paying hash160(K) make a claim keyed on P's outpoint; a spend paying another key makes none; a spend whose bytes
-/// the index does not hold is pending. An output the index holds spent since (collected and moved on) is no claim.
-/// The refund and settle templates are one case here: both pay hash160(K).
+/// paying the seat's HOME make a claim keyed on P's outpoint; a spend paying another key makes none; a spend whose
+/// bytes the index does not hold is pending. An output the index holds spent since (collected and moved on) is no
+/// claim. THE HOME (bsv-low #1289) is the pot's own commitment, [`marker_committed_home`]: every exit of the covenant
+/// (winner A, winner B, tie, refund) pays `payPkhA` / `payPkhB`, the pay home the client derives APART from the
+/// settle key, so hash160(K) is the hop's lock and never a home. With no seat to name (K committed on both seats, on
+/// neither, or the params not decoded) there is no home and so no payout claim; the bytes-pending row needs none.
 pub fn chain_marker_claims(i: &OwedInputs) -> HashMap<String, ChainMarker> {
     let mut out: HashMap<String, ChainMarker> = HashMap::new();
     for h in i.hops {
@@ -937,16 +965,18 @@ pub fn chain_marker_claims(i: &OwedInputs) -> HashMap<String, ChainMarker> {
         let Some(spender) = spend.spender.clone() else {
             continue;
         };
-        let Ok(key) = hex::decode(&h.seat_settle_pubkey) else {
+        if hex::decode(&h.seat_settle_pubkey).is_err() {
             continue;
-        };
-        let home = hex::encode(bsv_rs::primitives::hash::hash160(&key));
+        }
+        let home = marker_committed_home(spend.params.as_ref(), &h.seat_settle_pubkey);
         let pot_key = outpoint_key(&pot, spend.pot_vout);
         if out.contains_key(&pot_key) {
             continue;
         }
         let claim = match index_held_outputs(i.spender_outputs, i.courier_spenders, &spender) {
             Some(outputs) => {
+                // no seat to name is no home: the seat keeps the row it has
+                let Some(home) = home else { continue };
                 let homes: Vec<&SpenderOutput> = outputs
                     .iter()
                     .filter(|o| {
