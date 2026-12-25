@@ -17,6 +17,10 @@ const OTHER: &str = "03bb0000000000000000000000000000000000000000000000000000000
 const K: &str = "021111111111111111111111111111111111111111111111111111111111111111";
 const K2: &str = "032222222222222222222222222222222222222222222222222222222222222222";
 const GAME: &str = "1137000000000000000000000000000000000000000000000000000000000001";
+/// The pot's COMMITTED pay homes (`payPkhA`, `payPkhB`): every exit of the covenant pays these, and neither is the
+/// hash of a settle key (bsv-low #1289: the client derives the pay home apart from the settle key).
+const HOME_A: &str = "c76a187c000000000000000000000000000000a1";
+const HOME_B: &str = "77585b61000000000000000000000000000000b2";
 const RECOVERY: u64 = 899_000;
 
 fn pkh(key: &str) -> String {
@@ -37,7 +41,7 @@ fn out(sats: u64, lock: LockingScript) -> TransactionOutput {
 }
 
 /// The hop (P2PKH to hash160(K) at vout 0), the JOIN spending it into the pot at vout 0, and the pot's spend R
-/// paying 19,800 to `my_home` and 19,800 to the opponent's home: (hop, join, spend, the spend's atomic BEEF).
+/// paying 19,800 to `my_home` and 19,800 to the opponent's committed home: (hop, join, spend, the spend's atomic BEEF).
 fn chain(my_home: &str) -> (Tx, Tx, Tx, Vec<u8>) {
     let mut hop = Tx::new();
     hop.add_input(TransactionInput::new("41".repeat(32), 0))
@@ -54,7 +58,7 @@ fn chain(my_home: &str) -> (Tx, Tx, Tx, Vec<u8>) {
     input.source_transaction = Some(Box::new(join.clone()));
     spend.inputs.push(input);
     spend.outputs.push(out(19_800, p2pkh(my_home)));
-    spend.outputs.push(out(19_800, p2pkh(&pkh(K2))));
+    spend.outputs.push(out(19_800, p2pkh(HOME_B)));
     let beef = Beef::from_binary(&spend.to_beef(true).unwrap())
         .unwrap()
         .to_binary_atomic(&spend.id())
@@ -70,7 +74,7 @@ struct Hand {
 }
 
 /// The overlay's rows of one hand: the hop's row spent by the JOIN, X's hop marker (`verified`), the pot's covenant
-/// row (decoded, committing K and K2, homes hash160(K) and hash160(K2)), spent by R (`spent`), R's stored BEEF
+/// row (decoded, committing K and K2, pay homes `HOME_A` and `HOME_B`, apart from the keys' hashes), spent by R (`spent`), R's stored BEEF
 /// (`bytes`) and the index's proof latch on the spend. No potparty, potrefund or result row for X.
 fn seed(db: &Db, my_home: &str, verified: bool, spent: bool, bytes: bool) -> Hand {
     let (hop, join, spend, beef) = chain(my_home);
@@ -78,7 +82,7 @@ fn seed(db: &Db, my_home: &str, verified: bool, spent: bool, bytes: bool) -> Han
     let made = (db.now.get() as i64 - 2 * HOUR) / 1000;
     db.exec(&format!("INSERT INTO pot_records(txid,outputIndex,spent,spendingTxid,spentConfirmed,createdAt,lockKind) VALUES ('{hop_txid}',0,1,'{pot}',1,{made},'p2pkh');"));
     db.exec(&format!("INSERT INTO hopparty_records(identity,opponentIdentity,gameId,hopVout,hopSats,seatSettlePubkey,seatSigHex,identitySigHex,containerOutputs,txid,outputIndex,createdAt,markerValid) VALUES ('{X}','{OTHER}','{GAME}',0,20000,'{K}','00','00',2,'{hop_txid}',1,{made},{v});", v = i64::from(verified)));
-    db.exec(&format!("INSERT INTO pot_records(txid,outputIndex,spent,createdAt,lockKind,pubA,pubB,payPkhA,payPkhB,paramsDecoded,recoveryHeight,stakeA,stakeB,potSats) VALUES ('{pot}',0,0,{made},'covenant','{K}','{K2}','{a}','{b}',1,{RECOVERY},20000,20000,40000);", a = pkh(K), b = pkh(K2)));
+    db.exec(&format!("INSERT INTO pot_records(txid,outputIndex,spent,createdAt,lockKind,pubA,pubB,payPkhA,payPkhB,paramsDecoded,recoveryHeight,stakeA,stakeB,potSats) VALUES ('{pot}',0,0,{made},'covenant','{K}','{K2}','{a}','{b}',1,{RECOVERY},20000,20000,40000);", a = HOME_A, b = HOME_B));
     let hand = Hand {
         hop: hop_txid,
         pot,
@@ -120,11 +124,11 @@ async fn judged(db: &Db) -> Value {
 }
 
 /// Pin 1: the verified marker alone attributes the landed spend to X: one claimable `internalize` payout keyed on the
-/// pot's outpoint, the spend R its paying transaction, 19,800 sats to hash160(K), `source` chain-marker.
+/// pot's outpoint, the spend R its paying transaction, 19,800 sats to X's COMMITTED home, `source` chain-marker.
 #[tokio::test]
 async fn owed1137_a_the_marker_alone_owes_the_landed_spend_to_its_seat() {
     let db = Db::new();
-    let h = seed(&db, &pkh(K), true, true, true);
+    let h = seed(&db, HOME_A, true, true, true);
     let body = judged(&db).await;
     let op = format!("{}:0", h.pot);
     let rows = rows_of(&body, &op);
@@ -135,7 +139,8 @@ async fn owed1137_a_the_marker_alone_owes_the_landed_spend_to_its_seat() {
     assert_eq!(r["facts"]["claimable"], true, "{r}");
     assert_eq!(r["facts"]["settleTxid"], h.spend, "{r}");
     assert_eq!(r["facts"]["payTxid"], h.spend, "{r}");
-    assert_eq!(r["facts"]["payPkh"], pkh(K), "{r}");
+    assert_eq!(r["facts"]["payPkh"], HOME_A, "{r}");
+    assert_eq!(r["facts"]["payPkhSource"], "chain-marker", "{r}");
     assert_eq!(r["facts"]["payVout"], 0, "{r}");
     assert_eq!(r["facts"]["source"], "chain-marker", "{r}");
     assert_eq!(r["sats"], 19_800, "{r}");
@@ -148,7 +153,7 @@ async fn owed1137_a_the_marker_alone_owes_the_landed_spend_to_its_seat() {
 #[tokio::test]
 async fn owed1137_b_an_unverified_marker_binds_nothing() {
     let db = Db::new();
-    let h = seed(&db, &pkh(K), false, true, true);
+    let h = seed(&db, HOME_A, false, true, true);
     let body = judged(&db).await;
     assert!(rows_of(&body, &format!("{}:0", h.pot)).is_empty(), "{body}");
 }
@@ -173,7 +178,7 @@ async fn owed1137_c_a_spend_paying_another_key_yields_nothing() {
 #[tokio::test]
 async fn owed1137_a2_a_latched_verdict_without_a_filing_is_owed_by_the_marker() {
     let db = Db::new();
-    let h = seed(&db, &pkh(K), true, true, true);
+    let h = seed(&db, HOME_A, true, true, true);
     db.exec(&format!("UPDATE pot_records SET verdict='refund',verdictTxid='{sp}' WHERE txid='{pot}' AND outputIndex=0;", sp = h.spend, pot = h.pot));
     let body = judged(&db).await;
     let rows = rows_of(&body, &format!("{}:0", h.pot));
@@ -208,7 +213,7 @@ fn owed1137_g_the_marker_pots_read_is_a_key_search() {
 #[tokio::test]
 async fn owed1137_d_the_filed_row_wins() {
     let db = Db::new();
-    let h = seed(&db, &pkh(K), true, true, true);
+    let h = seed(&db, HOME_A, true, true, true);
     let made = (db.now.get() as i64 - HOUR) / 1000;
     db.exec(&format!("INSERT INTO potparty_records(identity,opponentIdentity,gameId,potTxid,potVout,recoveryHeight,sigHex,txid,outputIndex,createdAt,seatSettlePubkey,seatSigHex,sigValid) VALUES ('{X}','{OTHER}','{GAME}','{pot}',0,{RECOVERY},'3045ab','{}',0,{made},'{K}','00',1);", "d4".repeat(32), pot = h.pot));
     db.exec(&format!("INSERT INTO potrefund_records(identity,gameId,potTxid,potVout,refundRawHex,sigHex,txid,outputIndex,createdAt,refundValid) VALUES ('{X}','{GAME}','{pot}',0,'00','3045ab','{}',0,{made},1);", "d5".repeat(32), pot = h.pot));
@@ -224,7 +229,7 @@ async fn owed1137_d_the_filed_row_wins() {
 #[tokio::test]
 async fn owed1137_e_a_spend_whose_bytes_the_index_lacks_is_pending() {
     let db = Db::new();
-    let h = seed(&db, &pkh(K), true, true, false);
+    let h = seed(&db, HOME_A, true, true, false);
     let body = judged(&db).await;
     let rows = rows_of(&body, &format!("{}:0", h.pot));
     assert_eq!(rows.len(), 1, "{body}");
@@ -245,7 +250,7 @@ async fn owed1137_e_a_spend_whose_bytes_the_index_lacks_is_pending() {
 #[tokio::test]
 async fn owed1137_f_recording_the_spend_marks_the_marker_seat_and_the_next_judge_owes_it() {
     let db = Db::new();
-    let h = seed(&db, &pkh(K), true, false, true);
+    let h = seed(&db, HOME_A, true, false, true);
     drain_all(&db).await;
     assert_eq!(db.int("SELECT COUNT(*) FROM owed_dirty"), 0);
     record_spend(&db, &h, true);
@@ -267,7 +272,7 @@ async fn owed1137_f_recording_the_spend_marks_the_marker_seat_and_the_next_judge
 /// no potparty, potrefund, result or handfile row of X's. The hop body carries the frozen golden marker (real
 /// signatures) at vout 1 naming its P2PKH at vout 0; the hopparty lookup service writes the record from the
 /// `tm_lowfund` admission of vout 0 (and nothing for the change at vout 2), the overlay's writer lands it, and the
-/// pot spent by a refund paying hash160(K) 19,800 with the index's proof latched is owed to X: the claimable
+/// pot spent by a refund paying X's committed home 19,800 with the index's proof latched is owed to X: the claimable
 /// `internalize` row, `source` chain-marker. RED on main: the service read `tm_hopparty` alone, no record, no row.
 #[tokio::test]
 async fn owed1137_h_the_marker_the_hop_body_carries_under_tm_lowfund_owes_the_spend() {
@@ -324,8 +329,8 @@ async fn owed1137_h_the_marker_the_hop_body_carries_under_tm_lowfund_owes_the_sp
     let mut input = TransactionInput::new(join.id(), 0);
     input.source_transaction = Some(Box::new(join.clone()));
     spend.inputs.push(input);
-    spend.outputs.push(out(19_800, p2pkh(&pkh(&k))));
-    spend.outputs.push(out(19_800, p2pkh(&pkh(K2))));
+    spend.outputs.push(out(19_800, p2pkh(HOME_A)));
+    spend.outputs.push(out(19_800, p2pkh(HOME_B)));
     let spend_beef = Beef::from_binary(&spend.to_beef(true).unwrap())
         .unwrap()
         .to_binary_atomic(&spend.id())
@@ -361,7 +366,7 @@ async fn owed1137_h_the_marker_the_hop_body_carries_under_tm_lowfund_owes_the_sp
         1,
         "the golden marker in a hop that pays it latches verified"
     );
-    db.exec(&format!("INSERT INTO pot_records(txid,outputIndex,spent,createdAt,lockKind,pubA,pubB,payPkhA,payPkhB,paramsDecoded,recoveryHeight,stakeA,stakeB,potSats) VALUES ('{pot}',0,0,{made},'covenant','{k}','{K2}','{a}','{b}',1,{RECOVERY},20000,20000,40000);", a = pkh(&k), b = pkh(K2)));
+    db.exec(&format!("INSERT INTO pot_records(txid,outputIndex,spent,createdAt,lockKind,pubA,pubB,payPkhA,payPkhB,paramsDecoded,recoveryHeight,stakeA,stakeB,potSats) VALUES ('{pot}',0,0,{made},'covenant','{k}','{K2}','{a}','{b}',1,{RECOVERY},20000,20000,40000);", a = HOME_A, b = HOME_B));
     db.conn
         .borrow()
         .execute(
@@ -389,7 +394,7 @@ async fn owed1137_h_the_marker_the_hop_body_carries_under_tm_lowfund_owes_the_sp
     assert_eq!(r["facts"]["claimable"], true, "{r}");
     assert_eq!(r["facts"]["source"], "chain-marker", "{r}");
     assert_eq!(r["facts"]["payTxid"], sp, "{r}");
-    assert_eq!(r["facts"]["payPkh"], pkh(&k), "{r}");
+    assert_eq!(r["facts"]["payPkh"], HOME_A, "{r}");
     assert_eq!(r["sats"], 19_800, "{r}");
     assert_eq!(r["gameId"], game, "{r}");
 }
@@ -557,19 +562,19 @@ async fn owed1146_a_the_backfilled_marker_alone_offers_the_index_unspent_hop_swe
 /// pot's covenant row decoded and unspent committing K as seat A (the derived `pot_hop_seats` link), the JOIN's own
 /// bytes stored (the #837 belt reads the spend of the hop from them), no filing of X's. The hop's row carries the
 /// pot's recovery height, X's stake and the refund's payout to X, never a press; at the gate, the unlocked sentence.
-/// Then the refund recorded with the index's proof paying hash160(K): the `internalize` row is the press, and the
+/// Then the refund recorded with the index's proof paying X's committed home: the `internalize` row is the press, and the
 /// hop's row carries no "unlocks" words.
 /// RED on main: the hop's row is `unbound` with no height (`JOINED_POT_UNLINKED_REASON`).
 #[tokio::test]
 async fn owed1145_f_a_marker_bound_seat_before_the_refund_sees_the_height_and_its_share() {
     let db = Db::new();
     db.tip.set(Some(898_990));
-    let (hop, join, spend, spend_beef) = chain(&pkh(K));
+    let (hop, join, spend, spend_beef) = chain(HOME_A);
     let (hop_txid, pot) = (hop.id(), join.id());
     let made = (db.now.get() as i64 - 2 * HOUR) / 1000;
     db.exec(&format!("INSERT INTO pot_records(txid,outputIndex,spent,createdAt,lockKind) VALUES ('{hop_txid}',0,0,{made},'p2pkh');"));
     db.exec(&format!("INSERT INTO hopparty_records(identity,opponentIdentity,gameId,hopVout,hopSats,seatSettlePubkey,seatSigHex,identitySigHex,containerOutputs,txid,outputIndex,createdAt,markerValid) VALUES ('{X}','{OTHER}','{GAME}',0,20000,'{K}','00','00',2,'{hop_txid}',1,{made},1);"));
-    db.exec(&format!("INSERT INTO pot_records(txid,outputIndex,spent,createdAt,lockKind,pubA,pubB,payPkhA,payPkhB,paramsDecoded,recoveryHeight,stakeA,stakeB,feeSats,potSats) VALUES ('{pot}',0,0,{made},'covenant','{K}','{K2}','{a}','{b}',1,{RECOVERY},20000,20000,400,40000);", a = pkh(K), b = pkh(K2)));
+    db.exec(&format!("INSERT INTO pot_records(txid,outputIndex,spent,createdAt,lockKind,pubA,pubB,payPkhA,payPkhB,paramsDecoded,recoveryHeight,stakeA,stakeB,feeSats,potSats) VALUES ('{pot}',0,0,{made},'covenant','{K}','{K2}','{a}','{b}',1,{RECOVERY},20000,20000,400,40000);", a = HOME_A, b = HOME_B));
     let join_beef = Beef::from_binary(&join.to_beef(true).unwrap())
         .unwrap()
         .to_binary_atomic(&join.id())

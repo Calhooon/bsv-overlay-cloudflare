@@ -1,0 +1,50 @@
+{
+  "the key committed on both seats": [
+    {
+      "atHeight": 899500,
+      "facts": {
+        "beltNextAtMs": null,
+        "coinWord": {
+          "height": null,
+          "tier": "host",
+          "txid": "ddfecab8b9caab29e7f5c8a0ba84f7bee162f77f34e2b40c04fd1c98f44e9fd6",
+          "verifyPath": null,
+          "word": "pending"
+        },
+        "committedKeys": null,
+        "firstPartyMarkerAtMs": 1789992800000,
+        "mySeat": null,
+        "outcome": "unresolved",
+        "outcomeSource": null,
+        "potAdmittedAtMs": 1789992800000,
+        "potTxid": "d2d53267e2d73637f25920cdf072c12aa98737aba1c8d2a39d000fc23c0671f2",
+        "potVout": 0,
+        "recoveryHeight": 899000,
+        "settleSigners": null,
+        "settleTxid": "ddfecab8b9caab29e7f5c8a0ba84f7bee162f77f34e2b40c04fd1c98f44e9fd6",
+        "spenderWord": {
+          "at": null,
+          "height": null,
+          "hints": [],
+          "source": null,
+          "suspect": false,
+          "tier": "host",
+          "verifyPath": null,
+          "word": "unknown"
+        },
+        "spent": true,
+        "spentConfirmed": true,
+        "stakeSats": null,
+        "verdict": null
+      },
+      "family": "unbound",
+      "gameId": "1289000000000000000000000000000000000000000000000000000000000001",
+      "opponentIdentity": "03bb00000000000000000000000000000000000000000000000000000000001289",
+      "outpoint": "d2d53267e2d73637f25920cdf072c12aa98737aba1c8d2a39d000fc23c0671f2:0",
+      "reason": "the spend is not classified yet (no verdict)",
+      "sats": null
+    }
+  ],
+  "the key committed on neither seat": [],
+  "the params not decoded": []
+}
