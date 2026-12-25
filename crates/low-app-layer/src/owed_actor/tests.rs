@@ -25192,6 +25192,102 @@ mod owed1137 {
     }
 }
 
+/// OWED-1282: the seat's row from a FILED refund backup that is the pot's recorded spender (the index holds no bytes of
+/// it), judged by the actor over its own mirror as the D1 judge judges it: warm (the pointer and the confirmation
+/// recorded bare, then the event's apply) and cold, stored equal, and no difference by the fleet compare's own
+/// comparison ([`diff_rows`]). RED on the base: both judges serve the bytes-pending `unbound` row.
+mod owed1282 {
+    use super::*;
+    use bsv_rs::primitives::hash::hash160;
+    use bsv_rs::script::LockingScript;
+    use bsv_rs::transaction::{Transaction, TransactionInput, TransactionOutput};
+
+    const K: &str = "021111111111111111111111111111111111111111111111111111111111111111";
+    const K2: &str = "032222222222222222222222222222222222222222222222222222222222222222";
+
+    fn pkh(key: &str) -> [u8; 20] {
+        hash160(&hex::decode(key).unwrap())
+    }
+    fn out(sats: u64, lock: Vec<u8>) -> TransactionOutput {
+        TransactionOutput {
+            satoshis: Some(sats),
+            locking_script: LockingScript::from_binary(&lock).unwrap(),
+            change: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn owed1282_d_the_actor_judges_the_filed_backup_as_the_d1_judge_does() {
+        let made = (NOW_MS / 1000) as i64 - 7_200;
+        let game = h("12", 82);
+        let lock = |key: &str| overlay_discovery::pot::p2pkh_lock(&pkh(key));
+        let mut hop = Transaction::new();
+        hop.inputs.push(TransactionInput::new("41".repeat(32), 0));
+        hop.outputs.push(out(20_000, lock(K)));
+        let mut join = Transaction::new();
+        join.inputs.push(TransactionInput::new(hop.id(), 0));
+        join.outputs.push(out(40_000, vec![0x51]));
+        let mut refund = Transaction::new();
+        let mut input = TransactionInput::new(join.id(), 0);
+        input.sequence = 0xffff_fffe;
+        refund.inputs.push(input);
+        refund.outputs.push(out(19_800, lock(K)));
+        refund.outputs.push(out(19_800, lock(K2)));
+        refund.lock_time = 899_000;
+        let (hop, pot, sp) = (hop.id(), join.id(), refund.id());
+        let raw = hex::encode(refund.to_binary());
+        let (a, b) = (hex::encode(pkh(K)), hex::encode(pkh(K2)));
+        let fixture = Fixture {
+            name: "owed1282 a filed backup is the recorded spender",
+            seed: vec![
+                format!("INSERT INTO pot_records(txid,outputIndex,spent,spendingTxid,spentConfirmed,createdAt,lockKind) VALUES ('{hop}',0,1,'{pot}',1,{made},'p2pkh')"),
+                format!("INSERT INTO hopparty_records(identity,opponentIdentity,gameId,hopVout,hopSats,seatSettlePubkey,seatSigHex,identitySigHex,containerOutputs,txid,outputIndex,createdAt,markerValid) VALUES ('owner','other','{game}',0,20000,'{K}','00','00',2,'{hop}',1,{made},1)"),
+                format!("INSERT INTO pot_records(txid,outputIndex,spent,createdAt,lockKind,pubA,pubB,payPkhA,payPkhB,paramsDecoded,recoveryHeight,stakeA,stakeB,potSats) VALUES ('{pot}',0,0,{made},'covenant','{K}','{K2}','{a}','{b}',1,899000,20000,20000,40000)"),
+                format!("INSERT INTO potrefund_records(identity,gameId,potTxid,potVout,refundRawHex,sigHex,txid,outputIndex,createdAt,refundValid) VALUES ('other','{game}','{pot}',0,'{raw}','00','{}',0,{made},1)", h("e2", 1)),
+            ],
+            identities: vec!["owner".into()],
+        };
+        let d1 = d1_judge(&fixture).await;
+        let (local, _) = actor_judge(&d1, "owner").await;
+        d1.conn
+            .execute_batch(&format!("UPDATE pot_records SET spent=1,spendingTxid='{sp}',spentConfirmed=1,spentHeight=899500 WHERE txid='{pot}' AND outputIndex=0"))
+            .unwrap();
+        let games = games_of(&d1, "owner");
+        crate::owed_judge::judge_subjects(&d1, "owner", &games, "d1")
+            .await
+            .unwrap();
+        apply(
+            &d1,
+            &local,
+            &Fakes,
+            "owner",
+            &games,
+            Some(("pot", 2)),
+            Some(TIP),
+            None,
+        )
+        .await
+        .unwrap();
+        let (cold, _) = actor_judge(&d1, "owner").await;
+        for (name, db) in [("d1", &d1), ("warm", &local), ("cold", &cold)] {
+            let (family, sats, facts): (String, Option<i64>, String) = db
+                .conn
+                .query_row(
+                    "SELECT family,sats,facts FROM owed_rows WHERE identity='owner' AND outpoint=?1",
+                    [format!("{pot}:0")],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            let facts: Value = serde_json::from_str(&facts).unwrap();
+            assert_eq!(family, "payout", "{name}: {facts}");
+            assert_eq!(sats, Some(19_800), "{name}: {facts}");
+            assert_eq!(facts["claimable"], true, "{name}: {facts}");
+            assert_eq!(facts["settleTxid"], json!(sp), "{name}: {facts}");
+            assert_eq!(stored(db, "owner"), stored(&d1, "owner"), "{name}");
+        }
+    }
+}
+
 /// OWED-1173 (bsv-low #1173): the actor's path through the issue's shape, over the captured pair 13 (beta's own seat
 /// 030d9e9f..., its JOIN evicted, its hop released, its VERIFIED marker): the seat FILES its sweep of the hop to its
 /// committed home, the sweep is SEEN and mined (`tx_words` `mined`) and its verified proof is in `pot_beefs`; no
