@@ -13999,7 +13999,7 @@ mod fix986 {
                 crate::owed_judge::TxFacts::from_json(&old).expect("pre-move facts still parse");
             assert_eq!((old.raw, old.bump_height), (None, None));
             assert_eq!(old.inputs, f.inputs);
-            assert_eq!(JUDGE_VERSION, "owed1173-2026-11-11", "moved by OWED-1173");
+            assert_eq!(JUDGE_VERSION, "owed1282-2026-12-25", "moved by OWED-1282");
             assert_eq!(ACTOR_TABLES_VERSION, "applied-per-game-1", "no table moves");
         }
     }
