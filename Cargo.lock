@@ -184,7 +184,7 @@ dependencies = [
 
 [[package]]
 name = "bsv-overlay-discovery"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "async-trait",
  "base64",
@@ -202,7 +202,7 @@ dependencies = [
 
 [[package]]
 name = "bsv-overlay-engine"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "async-trait",
  "bsv-overlay-engine",
@@ -1329,7 +1329,7 @@ dependencies = [
 
 [[package]]
 name = "overlay-integration-tests"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "async-trait",
  "bsv-overlay-discovery",
@@ -1356,7 +1356,7 @@ dependencies = [
 
 [[package]]
 name = "parity-harness"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "clap",
