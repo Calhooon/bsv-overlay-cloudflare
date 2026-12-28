@@ -236,8 +236,17 @@ async function settleThenPoll(reference, path) {
   if (!w.settled) return { verdict: w.verdict }
   const ended = await waitRunEnded(process.env.EF_LOG, reference)
   if (ended) return { verdict: ended }
-  const res = await fetch(`${BASE}${path}`)
-  const text = await res.text()
+  // The repository's issue 374: this one poll races the local dev server's own queue work for the job (its replays and
+  // the dead-letter park) and can be lost by it: the server then never answers THAT request and serves the next at once.
+  // A bound and two more tries tell a lost request from a wrong answer; every try past the first is printed.
+  let res = null, text = '', tries = 0
+  for (; tries < 3 && res === null; ) {
+    tries += 1
+    try { res = await fetch(`${BASE}${path}`, { signal: AbortSignal.timeout(30_000) }); text = await res.text() }
+    catch (e) { console.log(`NOTE  the poll of ${path.slice(0, 28)}… got no answer in 30 s (try ${tries}): ${e.name}`); res = null }
+  }
+  if (res === null) throw new Error('the poll got no answer in three tries of 30 s')
+  if (tries > 1) console.log(`NOTE  the poll answered on try ${tries}`)
   try { return { status: res.status, json: JSON.parse(text) } } catch { return { status: res.status, text } }
 }
 
