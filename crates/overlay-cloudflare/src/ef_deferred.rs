@@ -366,7 +366,10 @@ pub fn settle(status: u16) -> Settle {
 /// (`walk-could-not-run`, lane DOOR-ITEM-LIMB-FOLD) is the answer, though its
 /// status is a 503: the door read it from the bytes, so every later run of the
 /// same bytes answers the same. The poll serves it whole, with its `limb`,
-/// `retryable` and `retryAfterSecs`. Every other answer is [`settle`]'s.
+/// `retryable` and `retryAfterSecs`. Every other answer is [`settle`]'s: the
+/// refusal of an unproven transaction of the unlisted form (400,
+/// `routes::UNLISTED_FORM_CODE`) settles the job, and the "not now" of a chain
+/// tracker that did not answer for its merkle path (503, no code) runs it again.
 pub fn settle_answer(status: u16, body: &str) -> Settle {
     if resume_point(status, body).is_some() {
         return Settle::Again;
