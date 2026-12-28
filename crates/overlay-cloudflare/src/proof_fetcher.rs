@@ -3248,7 +3248,8 @@ const SPENDER_BYTES_CAP_PER_TICK: usize = 4;
 /// OWED-1282: store `spender`'s raw as the index stores a spender's bytes (its atomic BEEF under its own txid, with
 /// `bump_hex` when its proof is in hand), only when the bytes hash to `spender`. `Some` when the write was made: the
 /// spender's facts as those bytes give them (its size; its fee is not in a lone raw). A refusal or a fault is logged
-/// and never blocks the caller's pointer.
+/// and never blocks the caller's pointer. A spender of the unlisted form (`overlay_engine::unlisted_form`) is stored
+/// only with its path: with none in hand nothing is written and the answer is `None`.
 async fn store_spender_raw(
     pot_storage: &dyn overlay_discovery::pot::storage::PotStorage,
     spender: &str,
@@ -3265,6 +3266,7 @@ async fn store_spender_raw(
         return None;
     };
     let raw = tx.to_binary();
+    let of_the_form = overlay_engine::unlisted_form::is_unlisted_form(&raw);
     let facts = overlay_discovery::tx_facts::TxFacts {
         size_bytes: raw.len() as u64,
         fee_sats: None,
@@ -3279,6 +3281,16 @@ async fn store_spender_raw(
         .filter(|_| !beef_limits::hex_is_ambiguous_merkle_leaf(raw_hex))
         .and_then(|bump| assemble_spender_beef(raw_hex, bump, spender).ok())
         .map_or_else(unproven, Ok);
+    if of_the_form
+        && !beef
+            .as_ref()
+            .is_ok_and(|beef| beef_limits::has_proof(beef, spender))
+    {
+        push_log(&format!(
+            "[spender-bytes] {spender}: a transaction of this form is stored only with its merkle path (GHSA-hv77-8rpq-h6j9), not stored"
+        ));
+        return None;
+    }
     let stored = match beef {
         Ok(beef) => pot_storage
             .store_beef(spender, &beef)
@@ -12781,6 +12793,81 @@ pub(crate) mod tests {
                 .unwrap();
             assert_eq!(row.verdict.as_deref(), Some("refund"));
             assert_eq!(row.spender_facts_txid, None);
+        }
+
+        /// `pot:0` spent by a transaction of the unlisted form: (its txid, its raw hex).
+        fn of_the_form(pot: &str) -> (String, String) {
+            let mut tx = Transaction::new();
+            let mut input = bsv_rs::transaction::TransactionInput::new(pot.to_string(), 0);
+            input.unlocking_script =
+                Some(bsv_rs::script::UnlockingScript::from_binary(&[]).unwrap());
+            tx.inputs.push(input);
+            tx.outputs.push(bsv_rs::transaction::TransactionOutput::new(
+                0,
+                bsv_rs::script::LockingScript::from_binary(
+                    &overlay_engine::unlisted_form::UNLISTED_FORM_PREFIX,
+                )
+                .unwrap(),
+            ));
+            (tx.id(), tx.to_hex())
+        }
+
+        /// A courier's raw of the unlisted form is stored only with a verified path. THE DISCOVERY PASS holds none:
+        /// the pointer is written and counted as before, no bytes are, and none are counted. THE CONFIRMATION PASS
+        /// stores the one it proved now, its path kept, and not the one confirmed earlier whose path it does not hold.
+        #[tokio::test]
+        async fn form_w3_a_spender_of_the_unlisted_form_is_stored_only_with_its_path() {
+            let store = MemoryPotStorage::new();
+            let (_, p) = real_key_params();
+            let pots = [0xd0u8, 0xd1, 0xd2].map(|byte| hex::encode([byte; 32]));
+            let spenders = [0, 1, 2].map(|n| of_the_form(&pots[n]));
+            for pot in &pots {
+                store
+                    .store_record(&pre406_row(pot, &p, 2500))
+                    .await
+                    .unwrap();
+            }
+            let binding_raw: std::collections::HashMap<_, _> = spenders.iter().cloned().collect();
+            let found = MockProofFetcher {
+                spender_hints: [((pots[0].clone(), 0u32), spenders[0].0.clone())]
+                    .into_iter()
+                    .collect(),
+                binding_raw: binding_raw.clone(),
+                ..Default::default()
+            };
+            let s = discover_spends_for_outpoints(&store, &found, &[(pots[0].clone(), 0)]).await;
+            assert_eq!(
+                (s.discovered, s.spender_bytes, s.faults),
+                (1, 0, 0),
+                "{s:?}"
+            );
+            let row = store.get_spent_status(&pots[0], 0).await.unwrap().unwrap();
+            assert_eq!(row.spending_txid.as_deref(), Some(spenders[0].0.as_str()));
+            assert!(store.get_beef(&spenders[0].0).await.unwrap().is_none());
+
+            // 1: confirmed by this pass, its path in hand; 2: confirmed earlier, none in hand
+            for n in [1usize, 2] {
+                store
+                    .mark_spent(&pots[n], 0, &spenders[n].0, n == 2, None, None, None)
+                    .await
+                    .unwrap();
+            }
+            let proven = MockProofFetcher {
+                minable: [spenders[1].0.clone()].into_iter().collect(),
+                binding_raw,
+                real_bumps: [(
+                    spenders[1].0.clone(),
+                    single_tx_bump(&spenders[1].0, 901_000).to_hex(),
+                )]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            };
+            let s = complete_spend_confirmations(&store, &proven, 20, 0).await;
+            assert_eq!((s.confirmed, s.spender_bytes), (1, 1), "{s:?}");
+            let held = store.get_beef(&spenders[1].0).await.unwrap().unwrap();
+            assert!(beef_limits::has_proof(&held, &spenders[1].0));
+            assert!(store.get_beef(&spenders[2].0).await.unwrap().is_none());
         }
 
         /// (c) THE BACKFILL'S SECOND CANDIDATE SET: the 27-shaped rows of READ-986 (spent, confirmed, a decoded
