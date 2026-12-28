@@ -142,7 +142,10 @@
 //! `txid` is mined; then, by the line's `table=`:
 //! - `transactions`, by the line's `position=`:
 //!   - `subject` (the entry is the row's own transaction): if it is mined,
-//!     nothing is evicted, the proof completion writes its path into the row.
+//!     nothing is evicted, the proof completion writes its path into the row,
+//!     UNLESS the row is retired (`retired_ms` set): the completion passes a
+//!     retired row by, and its path is then written by a pushed proof or by
+//!     hand.
 //!     If not, evict each of the row's outpoints (`/admin/evictOutpoint`).
 //!     THAT DELETES FOR GOOD: the `outputs` row, then the `transactions` row
 //!     with its last output. There is no twin and no undo, and a plain
@@ -159,21 +162,31 @@
 //!   - `unread`: the door refuses the body (its `REFUSED` line is beside it),
 //!     so the place is not known: find it by hand, and evict nothing before.
 //! - `pot_beefs`: no route takes out one row. While the row is not latched
-//!   (`proof_verified` 0) and holds no path of its own, the proof completion
-//!   replaces the body, once the row's own transaction is mined, with that
-//!   transaction and its path alone: an `ancestor` or `stray` entry goes with
-//!   it and a `subject` gains its path. Any other row is a repair by hand.
+//!   (`proof_verified` 0), is not marked `structurally_unprovable`, and holds
+//!   no path of its own, the proof completion replaces the body, once the
+//!   row's own transaction is mined, with that transaction and its path
+//!   alone: an `ancestor` or `stray` entry goes with it and a `subject` gains
+//!   its path. Any other row (a latched one, one marked
+//!   `structurally_unprovable`, which the completion passes by) is a repair
+//!   by hand.
 //! - `transactions_evicted`: no step while the row is there; no route takes out
 //!   one row. A readmission moves it back into `transactions` as it is: run
 //!   the check again after one, and follow the `transactions` step.
 //! - `hopsweep_records`, `potrefund_records`, `potrefund_records_evicted`,
 //!   `handfile_batches` (`position=raw`): A FILED ROW IS LEFT. These rows are
 //!   never deleted. Give the line's key to the app layer's holder, who adds
-//!   the read filters at the two routes that serve it. A raw column carries
+//!   the read filters at EVERY route that serves it: a refund at the refund
+//!   backups and the credit bundle, a sweep's raw on the owed list, a batch's
+//!   payloads wherever a batched row is served. A raw column carries
 //!   no path, so a MINED transaction of the form there is this class too and
 //!   still fails the run: check it by its txid; a mined one needs nothing.
 //! - `mutation_dead_letters`: discard the letter by its key
-//!   (`/internal/discard-dead-letters`).
+//!   (`/internal/discard-dead-letters`). THAT DELETES FOR GOOD: the row, and
+//!   its object in the bucket with it. The letter cannot land as it stands
+//!   (the engine refuses these bytes while an entry has no path), but keep
+//!   the export, and the saved object, when the letter's own transaction is
+//!   honest or the entry is mined: a re-submit with the path is then made
+//!   from them.
 //! - `ef_deferred_jobs`, `gasp_deferred_graphs`: let the job or the graph settle
 //!   or be swept, and run the check again.
 //!
