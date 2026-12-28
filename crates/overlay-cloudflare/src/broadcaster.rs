@@ -169,7 +169,8 @@ pub(crate) fn bound_witness_look(look: WitnessLook, bound: &crate::door_words::L
 ///   (retryable against a fallback broadcaster).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArcOutcome {
-    /// Network accepted (or already knew) the tx; carries ARC's txid.
+    /// The tx was taken, by the verdict's own bar and never by an answer's free
+    /// text; carries ARC's txid.
     Accepted(String),
     /// Network definitively rejected the tx; carries the reason.
     Rejected(String),
@@ -183,6 +184,11 @@ pub enum ArcOutcome {
     /// tracker lagging must not read as the network refusing) but must NOT
     /// latch `network_seen` — the SEEN witness arrives via the background
     /// re-checks / #371 latch / reconcile, and money views stay gated on it.
+    ///
+    /// From [`arc_verdict`] and [`corroborator_verdict`] it is a RECEIPT: the
+    /// answer's free text reads "already known" ([`already_known`]) and no
+    /// typed status word says so. A receipt is no accept and no refusal, and
+    /// it names no broadcaster for the `network_seen` latch.
     AcceptedPending(String),
 }
 
@@ -272,10 +278,10 @@ fn contains_word(hay: &str, needle: &str) -> bool {
 ///   nLockTime 257 not satisfied
 ///
 /// WHICH WAY TO FAIL — the two errors are NOT symmetric, so this is biased on
-/// purpose. A FALSE POSITIVE turns a definitive network rejection into
-/// `ArcOutcome::Accepted`, admitting the tx and letting the client stamp
-/// `broadcast_ok` (its 0-conf credit authority) — money-visible and silent,
-/// the #212 bug itself. A FALSE NEGATIVE makes a redundant re-broadcast look
+/// purpose. A FALSE POSITIVE reads a definitive network rejection as a
+/// receipt (the #212 bug, when a receipt was still an accept): a submit can
+/// then go on as pending where it should have been refused. A FALSE
+/// NEGATIVE makes a redundant re-broadcast look
 /// like a failure: the caller retries an idempotent step, costing a retry and
 /// nothing else. Where the evidence is ambiguous, take the false NEGATIVE.
 ///
@@ -338,16 +344,17 @@ fn code_257(t: &str) -> bool {
     false
 }
 
-/// "The network already has this exact tx" — a redundant re-broadcast is
-/// SUCCESS, whatever HTTP dress it arrives in (mirrors the bsv-low client's
-/// `alreadyKnown`, incl. the literal 257 txn-already-known node code).
+/// Does this free text READ as "the network already has this exact tx"
+/// (mirrors the bsv-low client's `alreadyKnown`, incl. the literal 257
+/// txn-already-known node code)? Text is never a node's word: the two verdicts
+/// below answer it with a RECEIPT ([`ArcOutcome::AcceptedPending`]), never an
+/// accept.
 /// NEGATED forms are stripped first: "unknown"/"unseen"/"not seen" are failures.
 /// An ORPHAN dress is never already-known (bsv-low #652): `SEEN_IN_ORPHAN_MEMPOOL` carries `seen`, and an orphan
 /// view says the network does NOT hold the parents (the client's `isOrphanDress`, #267).
 ///
 /// bsv-low #212, belt AND braces on a money path — a false positive here turns
-/// a DEFINITIVE network rejection into `ArcOutcome::Accepted`, which admits the
-/// tx and lets the client stamp `broadcast_ok` (its 0-conf credit authority):
+/// a DEFINITIVE network rejection into a receipt:
 ///  1. long hex runs are stripped first, so an echoed txid cannot supply a
 ///     needle;
 ///  2. the numeric node code must appear as a CODE and not as a number in prose
@@ -358,9 +365,9 @@ fn code_257(t: &str) -> bool {
 /// `ARC_ALREADY_KNOWN` / `already_known` dress (`_` is a word char). `mined` is
 /// the ONE exception: it is WORD-BOUNDED here to match the client's
 /// `\bmined\b`. Unbounded (as this was) `MINED_IN_STALE_BLOCK` read as
-/// "already known", so a non-2xx stale-block body returned `Accepted` instead
-/// of the transient `Err` finding 6 requires — and any body containing
-/// `undetermined` / `examined` was accepted outright. That was a real
+/// "already known", so a non-2xx stale-block body missed the transient `Err`
+/// finding 6 requires — and so did any body containing `undetermined` /
+/// `examined`. That was a real
 /// TS/Rust divergence AND a false positive in the money-visible direction.
 ///
 /// This function is a character-for-character mirror of the bsv-low client's
@@ -396,7 +403,8 @@ fn known_needle(stripped: &str) -> bool {
 /// trouble (adversarial review 2026-07-17, finding 1 — the classification is
 /// LOAD-BEARING: a definitive rejection refuses admission with NO fallback, so
 /// only ARC's actual PER-TX verdict class may land there):
-/// - "already known/mined" in any dress → `Accepted` (redundant re-broadcast);
+/// - free text that reads "already known/mined" → `AcceptedPending`, a receipt
+///   (a redundant re-broadcast is no failure, and text is no accept);
 /// - HTTP 460–479 (ARC's per-tx validation codes: 460 malformed, 461 unlock
 ///   invalid, 462/463/464, 465 fee floor, 473…) and 2xx-with-error-`txStatus`
 ///   → `Rejected` (definitive — a second broadcaster would say the same);
@@ -417,9 +425,9 @@ pub fn arc_verdict(status: u16, body: &str) -> Result<ArcOutcome, String> {
         let is_orphan = arc_resp.extra_info.to_uppercase().contains("ORPHAN")
             || upper_status.contains("ORPHAN");
         if error_statuses.iter().any(|s| upper_status == *s) || is_orphan {
-            // A redundant re-broadcast dressed as an error is SUCCESS.
+            // A redundant re-broadcast dressed as an error: a receipt.
             if already_known(&arc_resp.extra_info) {
-                return Ok(ArcOutcome::Accepted(arc_resp.txid));
+                return Ok(ArcOutcome::AcceptedPending(arc_resp.txid));
             }
             return Ok(ArcOutcome::Rejected(
                 format!("{} {}", arc_resp.tx_status, arc_resp.extra_info)
@@ -432,12 +440,12 @@ pub fn arc_verdict(status: u16, body: &str) -> Result<ArcOutcome, String> {
         }
         return Ok(ArcOutcome::Accepted(arc_resp.txid));
     }
-    // Non-2xx: an already-known/mined body is a redundant re-broadcast = ok.
+    // Non-2xx whose text reads already-known/mined: a receipt.
     if already_known(body) {
         let txid = serde_json::from_str::<ArcResponse>(body)
             .map(|r| r.txid)
             .unwrap_or_default();
-        return Ok(ArcOutcome::Accepted(txid));
+        return Ok(ArcOutcome::AcceptedPending(txid));
     }
     if (460..480).contains(&status) {
         return Ok(ArcOutcome::Rejected(format!("ARC HTTP {status}: {body}")));
@@ -544,12 +552,16 @@ pub async fn broadcast_tx_hex_gated(
 /// broadcaster's explicit REJECTED — a 200-shaped ack without a real
 /// network-accept marker must NOT do that. The bar is the SAME one the primary
 /// Arcade gate uses: `txStatus` rank ≥ `ARCADE_GATE_STATUS`
-/// (`SEEN_ON_NETWORK`; ARC and Arcade share the status vocabulary), or an
-/// already-known dress (the network provably HAS the tx).
+/// (`SEEN_ON_NETWORK`; ARC and Arcade share the status vocabulary), read from
+/// the typed field of a 2xx answer and from nowhere else.
 ///
-/// Three-way contract (mirrors [`arc_verdict`]'s):
+/// The contract (mirrors [`arc_verdict`]'s):
 /// - `Ok(Accepted)` — a REAL network accept: `txStatus` ≥ SEEN_ON_NETWORK
-///   (SEEN/SEEN_MULTIPLE/MINED/IMMUTABLE) or already-known in any dress;
+///   (SEEN/SEEN_MULTIPLE/MINED/IMMUTABLE);
+/// - `Ok(AcceptedPending)` — a RECEIPT: free text that reads "already known"
+///   ([`already_known`]) in a non-2xx answer or beside a typed refusal. It
+///   names no latch; where Arcade accepted the bytes the subject is admitted
+///   pending, everywhere else it decides nothing ([`receipt_decides_nothing`]);
 /// - `Ok(Rejected)` — a definitive per-tx refusal: 2xx error `txStatus`
 ///   (REJECTED/DOUBLE_SPEND_ATTEMPTED/INVALID/MALFORMED) or HTTP 460–479;
 /// - `Err` — transport trouble OR an INCONCLUSIVE answer (sub-SEEN status,
@@ -562,56 +574,141 @@ pub async fn broadcast_tx_hex_gated(
 /// rejects it): "I cannot see the parent" is exactly the stale-view failure
 /// mode this corroboration exists to catch, not a script/fee refusal of the
 /// subject — an orphan answer must never CONFIRM another provider's REJECTED.
+///
+/// A 2xx body that is JSON but not an object is a fault too (`Err`).
 pub fn corroborator_verdict(status: u16, body: &str) -> Result<ArcOutcome, String> {
+    corroborator_read(status, body).1
+}
+
+/// PURE: the ONE parse of a corroborator's answer: the txid it names (empty when it names none) and its verdict
+/// ([`corroborator_verdict`]), both from the same reading of the body.
+fn corroborator_read(status: u16, body: &str) -> (String, Result<ArcOutcome, String>) {
     if (200..300).contains(&status) {
-        let arc_resp: ArcResponse = match serde_json::from_str(body) {
-            Ok(r) => r,
-            Err(e) => return Err(format!("corroborator: unparseable 2xx body: {e} — {body}")),
+        return match serde_json::from_str::<ArcResponse>(body) {
+            // serde reads a struct from an array too: only an object names its fields
+            Ok(_) if !body.trim_start().starts_with('{') => (
+                String::new(),
+                Err("corroborator: 2xx body is not a JSON object — inconclusive".to_string()),
+            ),
+            Ok(r) => (r.txid.clone(), corroborator_typed_verdict(r)),
+            Err(e) => (
+                String::new(),
+                Err(format!("corroborator: unparseable 2xx body: {e} — {body}")),
+            ),
         };
-        let upper_status = arc_resp.tx_status.to_uppercase();
-        let is_orphan = arc_resp.extra_info.to_uppercase().contains("ORPHAN")
-            || upper_status.contains("ORPHAN");
-        if is_orphan {
-            return Err(format!(
-                "corroborator: orphan view (inconclusive): {} {}",
-                arc_resp.tx_status, arc_resp.extra_info
-            ));
-        }
-        let error_statuses = ["DOUBLE_SPEND_ATTEMPTED", "REJECTED", "INVALID", "MALFORMED"];
-        if error_statuses.iter().any(|s| upper_status == *s) {
-            // A redundant re-broadcast dressed as an error is SUCCESS.
-            if already_known(&arc_resp.extra_info) {
-                return Ok(ArcOutcome::Accepted(arc_resp.txid));
-            }
-            return Ok(ArcOutcome::Rejected(
-                format!("{} {}", arc_resp.tx_status, arc_resp.extra_info)
-                    .trim()
-                    .to_string(),
-            ));
-        }
-        // THE accept gate: the corroborator's own network-accept marker, the
-        // same bar as the primary Arcade gate. MINED_IN_STALE_BLOCK, RECEIVED,
-        // STORED, ACCEPTED_BY_NETWORK, empty and unknown statuses all rank
-        // below it → inconclusive.
-        if arcade_status_rank(&upper_status) >= arcade_status_rank(ARCADE_GATE_STATUS) {
-            return Ok(ArcOutcome::Accepted(arc_resp.txid));
-        }
+    }
+    let named = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.get("txid")?.as_str().map(str::to_string))
+        .unwrap_or_default();
+    // Non-2xx whose text reads already-known/mined: a receipt, never the
+    // network's word.
+    let verdict = if already_known(body) {
+        Ok(ArcOutcome::AcceptedPending(named.clone()))
+    } else if (460..480).contains(&status) {
+        Ok(ArcOutcome::Rejected(format!("ARC HTTP {status}: {body}")))
+    } else {
+        Err(format!("corroborator: ARC HTTP {status}: {body}"))
+    };
+    (named, verdict)
+}
+
+/// PURE: [`corroborator_verdict`]'s 2xx arm, over the parsed answer.
+fn corroborator_typed_verdict(arc_resp: ArcResponse) -> Result<ArcOutcome, String> {
+    let upper_status = arc_resp.tx_status.to_uppercase();
+    let is_orphan =
+        arc_resp.extra_info.to_uppercase().contains("ORPHAN") || upper_status.contains("ORPHAN");
+    if is_orphan {
         return Err(format!(
-            "corroborator: 2xx without a network-accept marker (txStatus {:?}) — inconclusive",
-            arc_resp.tx_status
+            "corroborator: orphan view (inconclusive): {} {}",
+            arc_resp.tx_status, arc_resp.extra_info
         ));
     }
-    // Non-2xx: an already-known/mined body = the network HAS the tx = accept.
-    if already_known(body) {
-        let txid = serde_json::from_str::<ArcResponse>(body)
-            .map(|r| r.txid)
-            .unwrap_or_default();
-        return Ok(ArcOutcome::Accepted(txid));
+    let error_statuses = ["DOUBLE_SPEND_ATTEMPTED", "REJECTED", "INVALID", "MALFORMED"];
+    if error_statuses.iter().any(|s| upper_status == *s) {
+        // A redundant re-broadcast dressed as an error: a receipt.
+        if already_known(&arc_resp.extra_info) {
+            return Ok(ArcOutcome::AcceptedPending(arc_resp.txid));
+        }
+        return Ok(ArcOutcome::Rejected(
+            format!("{} {}", arc_resp.tx_status, arc_resp.extra_info)
+                .trim()
+                .to_string(),
+        ));
     }
-    if (460..480).contains(&status) {
-        return Ok(ArcOutcome::Rejected(format!("ARC HTTP {status}: {body}")));
+    // THE accept gate: the corroborator's own network-accept marker, the
+    // same bar as the primary Arcade gate. MINED_IN_STALE_BLOCK, RECEIVED,
+    // STORED, ACCEPTED_BY_NETWORK, empty and unknown statuses all rank
+    // below it → inconclusive.
+    if arcade_status_rank(&upper_status) >= arcade_status_rank(ARCADE_GATE_STATUS) {
+        return Ok(ArcOutcome::Accepted(arc_resp.txid));
     }
-    Err(format!("corroborator: ARC HTTP {status}: {body}"))
+    Err(format!(
+        "corroborator: 2xx without a network-accept marker (txStatus {:?}) — inconclusive",
+        arc_resp.tx_status
+    ))
+}
+
+/// The words of [`receipt_decides_nothing`] that no other answer carries.
+const RECEIPT_ALONE: &str = "could not confirm it by a typed status word";
+
+/// The words of [`fold_refuse_bar`]'s receipt beside a typed refusal that no other answer carries.
+const RECEIPT_BESIDE_REFUSAL: &str = "; the other answered in free text)";
+
+/// PURE: the retryable answer (`Err`, the caller's 502) where a corroborator's
+/// receipt is all there is: Arcade refused the subject, or was never asked. The
+/// provider's text is left out, and [`already_known`] reads false on it.
+fn receipt_decides_nothing(subject_txid: &str) -> String {
+    format!(
+        "a broadcaster answered for {subject_txid} in free text but the corroborating broadcaster {RECEIPT_ALONE} — not admitting, not refusing (retryable)"
+    )
+}
+
+/// PURE: is this retryable answer one a receipt decided, whatever fold carried it? The submit answer's reason class.
+pub(crate) fn is_receipt_answer(error: &str) -> bool {
+    error.contains(RECEIPT_ALONE) || error.contains(RECEIPT_BESIDE_REFUSAL)
+}
+
+/// PURE: which of the three receipt arms made this retryable answer, for the log; `None` for every other answer.
+/// `efs_len` 0 is the mined claim ([`corroborated_mined_claim`]).
+fn receipt_arm(error: &str, efs_len: usize) -> Option<&'static str> {
+    if !is_receipt_answer(error) {
+        None
+    } else if error.contains(RECEIPT_BESIDE_REFUSAL) {
+        Some("beside the other host's typed refusal")
+    } else if efs_len == 0 {
+        Some("on a mined claim")
+    } else {
+        Some("after Arcade's refusal")
+    }
+}
+
+/// PURE: the log line of a 502 whose words a receipt decided, naming its arm ([`receipt_arm`]); `None` for every
+/// other answer.
+pub(crate) fn receipt_answer_line(
+    subject_txid: &str,
+    error: &str,
+    efs_len: usize,
+) -> Option<String> {
+    receipt_arm(error, efs_len).map(|arm| {
+        format!(
+            "POST /submit(broadcast-gated): {subject_txid} answered 502 on a second broadcaster's free text ({arm})"
+        )
+    })
+}
+
+/// PURE: [`corroborator_verdict`] of an answer to a POST of `txid`. An answer that names another transaction is a
+/// fault (`Err`, inconclusive) whatever its status: never an accept, a refusal or a receipt for this one. An empty
+/// or absent txid passes, and ASCII case is ignored. The id compared is the one the verdict's own parse read
+/// ([`corroborator_read`]), and it is left out of the fault's text.
+fn corroborator_answer(status: u16, body: &str, txid: &str) -> Result<ArcOutcome, String> {
+    let (named, verdict) = corroborator_read(status, body);
+    if !named.is_empty() && !named.eq_ignore_ascii_case(txid) {
+        return Err(format!(
+            "corroborator: HTTP {status} about a different transaction than {txid} — inconclusive"
+        ));
+    }
+    verdict
 }
 
 /// PURE (#214): fold the corroborator's word into an EXHAUSTED Arcade ladder.
@@ -629,6 +726,8 @@ pub fn corroborator_verdict(status: u16, body: &str) -> Result<ArcOutcome, Strin
 /// - Corroborator transport/inconclusive → `Err` → 502. Better an honest
 ///   "unavailable" (the client's direct-ARC fallback keeps money moving) than
 ///   a false "refused" (which the client treats as terminal, by design).
+/// - Corroborator RECEIPT → `Err` → 502: text does not overrule Arcade's typed
+///   refusal, and does not confirm it.
 fn corroborated_exhaustion(
     corroborator: Result<ArcOutcome, String>,
     subject_txid: &str,
@@ -638,12 +737,7 @@ fn corroborated_exhaustion(
         Ok(ArcOutcome::Rejected(r)) => Ok(ArcOutcome::Rejected(format!(
             "network did not accept {subject_txid}; retried; corroborated by second broadcaster: {r}"
         ))),
-        // Corroborators are ARC transports; they answer Accepted/Rejected or
-        // Err — a pending outcome cannot originate there. Honest Err if the
-        // impossible arrives (never an admit on a nonsense answer).
-        Ok(ArcOutcome::AcceptedPending(_)) => Err(format!(
-            "corroborator produced a pending outcome for {subject_txid} — impossible by construction; not admitting"
-        )),
+        Ok(ArcOutcome::AcceptedPending(_)) => Err(receipt_decides_nothing(subject_txid)),
         Err(t) => Err(format!(
             "Arcade did not accept {subject_txid} and the corroborating broadcaster was inconclusive — not admitting, not refusing: {t}"
         )),
@@ -667,6 +761,10 @@ fn corroborated_exhaustion(
 ///   and neither single-provider verdict is the network's
 ///   ([`gate_accept_claim_with`]'s exact doctrine). Fail closed on admission,
 ///   keep the refusal retryable.
+/// - Corroborator RECEIPT → `Ok(AcceptedPending)` whatever the ancestry: Arcade
+///   validated and queued these bytes, which is what the fast answer admits
+///   pending on, and a second submit of a tx the corroborator holds is no
+///   failure. Never latched here: the pending watch reads Arcade's typed word.
 /// - Corroborator transport/inconclusive → the tiers split on ancestry:
 ///     * UNPROVEN ancestry (`has_unproven_ancestry`) → `Err` → 502. The #267
 ///       bar stands: a 0-conf-ancestry subject (the JOIN) never enters the
@@ -689,9 +787,9 @@ fn corroborated_unseen(
             "providers CONFLICT on {subject_txid}: Arcade accepted the EF synchronously but the \
              corroborating broadcaster refused it ({r}) — not admitting, not refusing (#397/#214)"
         )),
-        Ok(ArcOutcome::AcceptedPending(_)) => Err(format!(
-            "corroborator produced a pending outcome for {subject_txid} — impossible by construction; not admitting"
-        )),
+        Ok(ArcOutcome::AcceptedPending(_)) => {
+            Ok(ArcOutcome::AcceptedPending(subject_txid.to_string()))
+        }
         Err(t) => {
             if has_unproven_ancestry(efs_len) {
                 Err(format!(
@@ -728,6 +826,8 @@ fn corroborated_unseen(
 ///   refused), so neither single-provider verdict is the network's — #214's
 ///   own doctrine. Fail CLOSED on admission (refuse to admit) but keep the
 ///   refusal honest ("unavailable", retryable), never terminal.
+/// - Corroborator RECEIPT → `Ok(AcceptedPending)`: Arcade's typed claim stands
+///   as the fast answer takes it, admitted pending and never latched here.
 /// - Corroborator transport/inconclusive → `Err` → 502. A degraded
 ///   corroborator must NEVER fall back to trusting Arcade alone — that is
 ///   the incident. The client's direct-ARC fallback keeps money moving.
@@ -746,10 +846,9 @@ fn corroborated_accept_claim(
 ) -> Result<ArcOutcome, String> {
     match corroborator {
         Ok(ArcOutcome::Accepted(_)) => Ok(ArcOutcome::Accepted(subject_txid.to_string())),
-        // #397: corroborators are ARC transports and cannot pend — honest Err.
-        Ok(ArcOutcome::AcceptedPending(_)) => Err(format!(
-            "corroborator produced a pending outcome for {subject_txid} — impossible by construction; not admitting"
-        )),
+        Ok(ArcOutcome::AcceptedPending(_)) => {
+            Ok(ArcOutcome::AcceptedPending(subject_txid.to_string()))
+        }
         Ok(ArcOutcome::Rejected(r)) => Err(format!(
             "Arcade claims {subject_txid} accepted but the corroborating broadcaster rejected it ({r}) — conflicting single-provider verdicts; not admitting, not refusing"
         )),
@@ -766,29 +865,25 @@ fn corroborated_accept_claim(
 /// network contact: a fake bump on the subject itself made `beef_to_ef_batch`
 /// return no legs and the gate said "already mined — skipping broadcast".
 /// Now the claim must be corroborated against a real provider — the
-/// subject's RAW bytes are re-broadcast (TAAL → GorillaPool): a genuinely
-/// mined tx comes back "already known/mined" (= accept, idempotent); a
-/// still-valid-but-unmined tx gets genuinely network-accepted (which is
-/// exactly the gate's bar); a fabricated claim yields orphan/inconclusive
-/// or a refusal.
+/// subject's RAW bytes are re-broadcast (TAAL → GorillaPool), and only a typed
+/// status word at SEEN_ON_NETWORK or above (MINED is one) admits. An "already
+/// mined" in free text is a receipt, and decides nothing here; an orphan view
+/// is inconclusive.
 ///
 /// - Corroborator ACCEPTED → `Ok(Accepted(subject))` (our subject txid,
 ///   never the corroborator's echo — the usual identity discipline).
 /// - Corroborator REJECTED → `Err` → 502, deliberately NOT a 422: one
 ///   provider's definitive refusal contradicting the submitter's bump is
 ///   still ONE provider's word (#214) — refuse admission, keep it retryable.
-/// - Transport/inconclusive → `Err` → 502. Never admit on the submitter's
-///   unvalidated bump alone — that is the #268 hole itself.
+/// - Transport/inconclusive, or a RECEIPT → `Err` → 502. Never admit on the
+///   submitter's unvalidated bump alone — that is the #268 hole itself.
 fn corroborated_mined_claim(
     corroborator: Result<ArcOutcome, String>,
     subject_txid: &str,
 ) -> Result<ArcOutcome, String> {
     match corroborator {
         Ok(ArcOutcome::Accepted(_)) => Ok(ArcOutcome::Accepted(subject_txid.to_string())),
-        // #397: corroborators are ARC transports and cannot pend — honest Err.
-        Ok(ArcOutcome::AcceptedPending(_)) => Err(format!(
-            "corroborator produced a pending outcome for {subject_txid} — impossible by construction; not admitting"
-        )),
+        Ok(ArcOutcome::AcceptedPending(_)) => Err(receipt_decides_nothing(subject_txid)),
         Ok(ArcOutcome::Rejected(r)) => Err(format!(
             "submitter claims {subject_txid} already mined (bump attached) but the corroborating broadcaster rejected it ({r}) — refusing to admit an unverified mined-claim (#268); not refusing definitively"
         )),
@@ -809,6 +904,9 @@ fn corroborated_mined_claim(
 ///   requires two independent providers, the same bar #214 demands of a
 ///   rejection before it may terminate the ladder; previously ONE host's
 ///   460–479/REJECTED settled the corroboration alone);
+/// - a RECEIPT beside another receipt or an inconclusive answer → the receipt;
+///   beside a definitive rejection → `Err`: the typed word is not overruled by
+///   text, and one provider's is not definitive;
 /// - anything else (one-sided reject + inconclusive, double inconclusive)
 ///   → `Err` — an honest "unavailable" (502, retryable), never a
 ///   single-provider refusal.
@@ -830,11 +928,13 @@ fn fold_refuse_bar(
             "one-provider rejection is not definitive (taal inconclusive: {a}; gorillapool rejected: {b})"
         )),
         (Err(a), Err(b)) => Err(format!("taal: {a}; gorillapool: {b}")),
-        // #397: `corroborator_verdict` never produces a pending outcome — an
-        // impossible arm reads as inconclusive, never as an admit or refusal.
-        (Ok(ArcOutcome::AcceptedPending(_)), _) | (_, Ok(ArcOutcome::AcceptedPending(_))) => Err(
-            "corroborator host produced a pending outcome — impossible by construction".to_string(),
-        ),
+        (Ok(ArcOutcome::Rejected(r)), Ok(ArcOutcome::AcceptedPending(_)))
+        | (Ok(ArcOutcome::AcceptedPending(_)), Ok(ArcOutcome::Rejected(r))) => Err(format!(
+            "one-provider rejection is not definitive (one host rejected: {r}{RECEIPT_BESIDE_REFUSAL}"
+        )),
+        (Ok(ArcOutcome::AcceptedPending(t)), _) | (_, Ok(ArcOutcome::AcceptedPending(t))) => {
+            Ok(ArcOutcome::AcceptedPending(t))
+        }
     }
 }
 
@@ -848,7 +948,8 @@ fn fold_refuse_bar(
 /// This is a REAL broadcast attempt, not a status read — deliberately: the
 /// corroborator proves network acceptance by the same means the client's
 /// direct-ARC fallback would, and a re-broadcast of an already-accepted tx
-/// is idempotent (already-known = accept).
+/// is idempotent. TAAL's receipt (free text) consults GorillaPool too: its
+/// typed word may still be the accept.
 ///
 /// `host`: NL-6d, both hosts' base replaced by one (`CORROBORATOR_URL`, the
 /// route tier's local fixture, so a CI witness never posts to TAAL or
@@ -856,15 +957,19 @@ fn fold_refuse_bar(
 ///
 /// bsv-low #621 (L5): the answer also names the broadcaster whose answer ACCEPTED (TAAL first, then GorillaPool),
 /// `None` when neither did; the verdict is unchanged.
+///
+/// `txid` is the transaction `tx_hex` holds: each host's answer is read as an answer about it
+/// ([`corroborator_answer`]).
 pub(crate) async fn corroborate_tx_hex(
     taal_api_key: Option<&str>,
     host: Option<&str>,
+    txid: &str,
     tx_hex: &str,
 ) -> (Result<ArcOutcome, String>, Option<crate::ops::SeenSource>) {
     let taal_url = host.unwrap_or(WorkerArcBroadcaster::ARC_URL);
     let gp_url = host.unwrap_or(GORILLAPOOL_ARC_URL);
     let taal = match post_arc_raw(taal_url, taal_api_key, tx_hex).await {
-        Ok((status, body)) => corroborator_verdict(status, &body),
+        Ok((status, body)) => corroborator_answer(status, &body, txid),
         Err(e) => Err(e),
     };
     if matches!(taal, Ok(ArcOutcome::Accepted(_))) {
@@ -877,12 +982,11 @@ pub(crate) async fn corroborate_tx_hex(
             Ok(ArcOutcome::Rejected(r)) => format!("rejected: {r}"),
             Err(e) => format!("inconclusive: {e}"),
             Ok(ArcOutcome::Accepted(_)) => unreachable!("accept short-circuits"),
-            // #397: corroborator_verdict never pends.
-            Ok(ArcOutcome::AcceptedPending(_)) => unreachable!("corroborators never pend"),
+            Ok(ArcOutcome::AcceptedPending(_)) => "a receipt in free text".to_string(),
         }
     );
     let gp = match post_arc_raw(gp_url, None, tx_hex).await {
-        Ok((status, body)) => corroborator_verdict(status, &body),
+        Ok((status, body)) => corroborator_answer(status, &body, txid),
         Err(e) => Err(e),
     };
     let by = accepting_corroborator(&taal, Some(&gp));
@@ -948,14 +1052,14 @@ fn accepting_corroborator(
 ///   transport blip is fine — the submit only primes the mempool). A parent
 ///   submit NEVER causes an Accept, and a parent submit FAILURE never flips the
 ///   subject's verdict.
-async fn corroborate_batch_with<F, Fut>(
-    efs: &[EfTx],
+async fn corroborate_batch_with<'a, F, Fut>(
+    efs: &'a [EfTx],
     subject_txid: &str,
     window: LegWindow,
     mut submit_one: F,
 ) -> LegWalk
 where
-    F: FnMut(String) -> Fut,
+    F: FnMut(&'a EfTx) -> Fut,
     Fut: std::future::Future<Output = Result<ArcOutcome, String>>,
 {
     // NL-6d: no count refuses here. Until NL-6d a batch of more than 32 legs
@@ -975,13 +1079,13 @@ where
     let from = window.from.min(ancestors.len());
 
     // SUBJECT-FIRST (#272): only a genuine ACCEPT short-circuits — the same
-    // strict bar as everywhere ([`corroborator_verdict`]'s SEEN-or-better /
-    // already-known). Anything else (inconclusive, transport, or a rejection
+    // strict bar as everywhere ([`corroborator_verdict`]'s typed
+    // SEEN-or-better). Anything else (inconclusive, transport, a receipt, or a rejection
     // that may be a missing-parent artifact of the corroborator's own view)
     // falls through to the primed attempt, whose verdict is final. A walk
     // resumed past its first leg has asked it already (NL-6d).
     if from == 0 {
-        let first = submit_one(hex::encode(&subject_ef.ef)).await;
+        let first = submit_one(subject_ef).await;
         if matches!(first, Ok(ArcOutcome::Accepted(_))) {
             return LegWalk::Decided(first);
         }
@@ -995,7 +1099,7 @@ where
         .saturating_add(window.budget.max(1))
         .min(ancestors.len());
     for ef in &ancestors[from..end] {
-        let _ = submit_one(hex::encode(&ef.ef)).await;
+        let _ = submit_one(ef).await;
     }
     if end < ancestors.len() {
         return LegWalk::Paused { reached: end };
@@ -1004,7 +1108,7 @@ where
     // ONLY the subject's (primed) verdict decides accept/reject — a primed
     // parent can never admit on its own (the #192/#193 invariant: admission
     // still requires a REAL network-accept marker on the SUBJECT).
-    LegWalk::Decided(submit_one(hex::encode(&subject_ef.ef)).await)
+    LegWalk::Decided(submit_one(subject_ef).await)
 }
 
 /// NL-6d: where a corroboration's ancestor walk starts and how many ancestors
@@ -1082,13 +1186,9 @@ impl ArcBroadcaster for WorkerArcBroadcaster {
     async fn broadcast(&self, raw_tx_hex: &str) -> Result<String, String> {
         // Same wire + verdict as the gated path (arc_verdict) — one dialect.
         match post_arc_tx(Self::ARC_URL, Some(&self.api_key), raw_tx_hex).await? {
-            ArcOutcome::Accepted(txid) => Ok(txid),
+            // The delivery is all this answers, so a receipt is one too.
+            ArcOutcome::Accepted(txid) | ArcOutcome::AcceptedPending(txid) => Ok(txid),
             ArcOutcome::Rejected(reason) => Err(format!("ARC broadcast rejected: {reason}")),
-            // #397: `arc_verdict` never produces a pending outcome (that arm
-            // is minted only by the gated ladder's corroborated_unseen).
-            ArcOutcome::AcceptedPending(_) => {
-                Err("ARC verdict pended — impossible by construction".to_string())
-            }
         }
     }
 }
@@ -1574,12 +1674,21 @@ pub(crate) fn probe_answer(
 }
 
 /// The pending arm's log words (the B-DOOR-3 lens's L2): a witnessed-mode pending admission on a stored Reached echo
-/// (#636's probe, #637's standing duplicate) is not #397's lagging tracker.
-pub(crate) fn pending_admission_words(fast_answer: bool, duplicate_echo: bool) -> &'static str {
+/// (#636's probe, #637's standing duplicate) is not #397's lagging tracker. `receipt`: a second broadcaster answered
+/// for the subject in free text ([`ArcadeBroadcaster::receipt_answered`]), which is what the witnessed mode then
+/// admits on, never an inconclusive answer.
+pub(crate) fn pending_admission_words(
+    fast_answer: bool,
+    duplicate_echo: bool,
+    receipt: bool,
+) -> &'static str {
     match (fast_answer, duplicate_echo) {
         (true, true) => "the fast answer on a stored Reached echo",
         (true, false) => "the fast answer",
         (false, true) => "a stored Reached echo: the pre-flight probe (#636) or a standing duplicate (#637)",
+        (false, false) if receipt => {
+            "Arcade accepted, the corroborator answered with a receipt in free text"
+        }
         (false, false) => "tracker lagging, corroborator inconclusive (#397)",
     }
 }
@@ -1773,7 +1882,7 @@ enum SubmitRung {
 /// Which corroborating broadcast the ladder requests: the #214 subject-only
 /// leg, the #216 ancestry-primed batch, or the #268 mined-claim probe (the
 /// subject's RAW bytes re-broadcast to a real provider — a genuinely mined
-/// tx answers "already known/mined"; a fake-bumped one cannot).
+/// tx answers typed MINED; a fake-bumped one cannot).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CorroborationKind {
     SubjectOnly,
@@ -2863,6 +2972,9 @@ pub struct ArcadeBroadcaster {
     /// pre-flight probe names none since bsv-low #636 (it admits pending).
     /// The route latches `network_seen` under this name ([`Self::witnessed_by`]).
     witnessed_by: std::cell::Cell<Option<(crate::ops::SeenSource, Option<i64>)>>,
+    /// Set when a corroboration of the request's SUBJECT answered with a receipt ([`Self::note_receipt`]). Kept
+    /// apart from the ladder's error text, which a later step can replace.
+    receipt_answered: std::cell::Cell<bool>,
     /// bsv-low #836 fold (the lens's M1): the chaintracks tip a non-final word's hold is bounded by.
     chain_tracker: Option<std::rc::Rc<dyn bsv_rs::transaction::ChainTracker>>,
     /// The subject's own lock, read from the bytes the door broadcasts (`broadcast_efs_gated`).
@@ -2980,6 +3092,7 @@ impl ArcadeBroadcaster {
             evicted_at_ms: None,
             terminal_ms: std::cell::Cell::new(0.0),
             terminal_judged: std::cell::Cell::new(None),
+            receipt_answered: std::cell::Cell::new(false),
             not_final_seen: NotFinalHold::default(),
             woc_api_key: None,
             proof_sources: crate::proof_fetcher::ProofSources::default(),
@@ -3170,6 +3283,43 @@ impl ArcadeBroadcaster {
         }
     }
 
+    /// Whether a second broadcaster answered for this request's subject with a receipt: free text that reads
+    /// "already known", alone or beside the other host's typed refusal.
+    pub(crate) fn receipt_answered(&self) -> bool {
+        self.receipt_answered.get()
+    }
+
+    /// Note a corroboration's answer for `txid` when it is a receipt and `txid` is the request's subject (an
+    /// ancestor's answer decides nothing).
+    fn note_receipt(&self, txid: &str, answer: &Result<ArcOutcome, String>) {
+        let receipt = match answer {
+            Ok(ArcOutcome::AcceptedPending(_)) => true,
+            Err(e) => is_receipt_answer(e),
+            Ok(_) => false,
+        };
+        if receipt && txid.eq_ignore_ascii_case(&self.request_subject.borrow()) {
+            self.receipt_answered.set(true);
+        }
+    }
+
+    /// The one call every corroboration of this request makes ([`corroborate_tx_hex`] at this broadcaster's hosts),
+    /// its receipt noted.
+    async fn corroborate_tx(
+        &self,
+        txid: &str,
+        tx_hex: &str,
+    ) -> (Result<ArcOutcome, String>, Option<crate::ops::SeenSource>) {
+        let (res, by) = corroborate_tx_hex(
+            self.corroborator_taal_key.as_deref(),
+            self.corroborator_url.as_deref(),
+            txid,
+            tx_hex,
+        )
+        .await;
+        self.note_receipt(txid, &res);
+        (res, by)
+    }
+
     /// Milliseconds ACCUMULATED inside the SEEN-gate poll loop across this
     /// broadcaster instance (bsv-low #272 — read per request in routes.rs
     /// as the `arcade-poll` Server-Timing segment; the remainder of
@@ -3182,12 +3332,9 @@ impl ArcadeBroadcaster {
     /// accounting its wall-clock into [`Self::corroborate_ms`].
     async fn corroborate_subject(&self, subject_ef: &EfTx) -> Result<ArcOutcome, String> {
         let started = worker::js_sys::Date::now();
-        let (res, by) = corroborate_tx_hex(
-            self.corroborator_taal_key.as_deref(),
-            self.corroborator_url.as_deref(),
-            &hex::encode(&subject_ef.ef),
-        )
-        .await;
+        let (res, by) = self
+            .corroborate_tx(&subject_ef.txid, &hex::encode(&subject_ef.ef))
+            .await;
         self.note_witness(by, None);
         self.corroborate_ms
             .set(self.corroborate_ms.get() + (worker::js_sys::Date::now() - started));
@@ -3197,18 +3344,18 @@ impl ArcadeBroadcaster {
     /// Run the #268 mined-claim corroborating broadcast: the subject's RAW
     /// bytes (its EF does not exist — the submitter attached a bump, so
     /// `beef_to_ef_batch` skipped it) re-broadcast to TAAL → GorillaPool. A
-    /// genuinely mined tx is answered "already known/mined" by any honest
-    /// provider (raw suffices — its parents are on-chain); a fake-bumped
-    /// unmined tx yields orphan/missing-input inconclusive or a refusal.
+    /// typed status word is read as [`corroborator_verdict`] reads it, free
+    /// text at most as a receipt; [`corroborated_mined_claim`] folds the answer.
     /// Wall-clock accounted into [`Self::corroborate_ms`].
-    async fn corroborate_mined_raw(&self, subject_raw: &[u8]) -> Result<ArcOutcome, String> {
+    async fn corroborate_mined_raw(
+        &self,
+        subject_txid: &str,
+        subject_raw: &[u8],
+    ) -> Result<ArcOutcome, String> {
         let started = worker::js_sys::Date::now();
-        let (res, by) = corroborate_tx_hex(
-            self.corroborator_taal_key.as_deref(),
-            self.corroborator_url.as_deref(),
-            &hex::encode(subject_raw),
-        )
-        .await;
+        let (res, by) = self
+            .corroborate_tx(subject_txid, &hex::encode(subject_raw))
+            .await;
         self.note_witness(by, None);
         self.corroborate_ms
             .set(self.corroborate_ms.get() + (worker::js_sys::Date::now() - started));
@@ -3236,17 +3383,13 @@ impl ArcadeBroadcaster {
         subject_txid: &str,
     ) -> Result<ArcOutcome, String> {
         let started = worker::js_sys::Date::now();
-        let key = self.corroborator_taal_key.clone();
-        let host = self.corroborator_url.clone();
         // bsv-low #621: the LAST call's accepting broadcaster; the subject's verdict is always the last call
         // (subject-first's accept returns at once; otherwise the primed subject closes the walk)
         let last_by: std::rc::Rc<std::cell::Cell<Option<crate::ops::SeenSource>>> = Default::default();
-        let walk = corroborate_batch_with(efs, subject_txid, self.legs, |tx_hex| {
-            let key = key.clone();
-            let host = host.clone();
+        let walk = corroborate_batch_with(efs, subject_txid, self.legs, |ef| {
             let last_by = last_by.clone();
             async move {
-                let (res, by) = corroborate_tx_hex(key.as_deref(), host.as_deref(), &tx_hex).await;
+                let (res, by) = self.corroborate_tx(&ef.txid, &hex::encode(&ef.ef)).await;
                 last_by.set(by);
                 res
             }
@@ -3594,7 +3737,7 @@ impl ArcadeBroadcaster {
                     // #268: the "already mined" claim probe. No raw in the
                     // BEEF (txid-only subject) → inconclusive → refuse.
                     CorroborationKind::MinedClaim => match mined_subject_raw {
-                        Some(raw) => self.corroborate_mined_raw(raw).await,
+                        Some(raw) => self.corroborate_mined_raw(subject_txid, raw).await,
                         None => Err(format!(
                             "all-proven BEEF for {subject_txid} carries no subject raw — cannot corroborate the mined-claim; refusing to admit (#268)"
                         )),
@@ -4051,6 +4194,30 @@ impl ArcBroadcaster for ArcadeBroadcaster {
     }
 }
 
+/// The shipped ladder over a second submit in the witnessed mode, for the pin that follows it into the pending
+/// watch (`admit_fast`): Arcade's own step, then the second broadcaster's wire answer.
+#[cfg(test)]
+pub(crate) async fn second_submit_answer(
+    legs: usize,
+    subject_txid: &str,
+    tracker_silent: bool,
+    corroborator: (u16, &str),
+) -> Result<ArcOutcome, String> {
+    broadcast_efs_gated_with(
+        legs,
+        subject_txid,
+        |_| async move {
+            Ok(if tracker_silent {
+                GateStep::AcceptedUnseen
+            } else {
+                reached_submit_echo(false)
+            })
+        },
+        |_| async move { corroborator_verdict(corroborator.0, corroborator.1) },
+    )
+    .await
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic, reason = "test code")]
 mod tests {
@@ -4408,16 +4575,16 @@ mod tests {
                 "HTTP {status}"
             );
         }
-        // Already-known in any dress = the network HAS the tx = accept.
+        // Already-known in free text is a receipt, never an accept.
         assert!(matches!(
             corroborator_verdict(422, "txn-already-known (code 257)").unwrap(),
-            ArcOutcome::Accepted(_)
+            ArcOutcome::AcceptedPending(_)
         ));
         let dressed =
             r#"{"txid":"ab","txStatus":"REJECTED","extraInfo":"transaction already mined"}"#;
         assert!(matches!(
             corroborator_verdict(200, dressed).unwrap(),
-            ArcOutcome::Accepted(_)
+            ArcOutcome::AcceptedPending(_)
         ));
         // ORPHAN is INCONCLUSIVE for a corroborator (unlike arc_verdict): "I
         // can't see the parent" is the stale-view failure mode itself and must
@@ -4513,7 +4680,7 @@ mod tests {
     async fn whole_batch<F, Fut>(
         efs: &[EfTx],
         subject: &str,
-        submit_one: F,
+        mut submit_one: F,
     ) -> Result<ArcOutcome, String>
     where
         F: FnMut(String) -> Fut,
@@ -4523,7 +4690,9 @@ mod tests {
             from: 0,
             budget: usize::MAX,
         };
-        match corroborate_batch_with(efs, subject, window, submit_one).await {
+        match corroborate_batch_with(efs, subject, window, |ef| submit_one(hex::encode(&ef.ef)))
+            .await
+        {
             LegWalk::Decided(res) => res,
             LegWalk::Paused { reached } => panic!("a whole window paused at {reached}"),
         }
@@ -4851,7 +5020,8 @@ mod tests {
         let subject_hex = hex::encode([0xffu8, 0xff, 0xff]);
         let ancestors = efs.len() - 1;
         let posts = std::cell::Cell::new(0usize);
-        let walk = corroborate_batch_with(efs, subject, window, |tx_hex| {
+        let walk = corroborate_batch_with(efs, subject, window, |ef| {
+            let tx_hex = hex::encode(&ef.ef);
             posts.set(posts.get() + 1);
             let is_subject = tx_hex == subject_hex;
             if !is_subject {
@@ -4947,14 +5117,13 @@ mod tests {
         let (efs, subject) = chain_batch(10);
         let subject_hex = hex::encode([0xffu8, 0xff, 0xff]);
         let order = std::cell::RefCell::new(Vec::<String>::new());
-        let walk =
-            corroborate_batch_with(&efs, &subject, LegWindow { from: 4, budget: 3 }, |tx_hex| {
-                order.borrow_mut().push(tx_hex);
-                async {
-                    corroborator_verdict(200, r#"{"txid":"subject","txStatus":"SEEN_ON_NETWORK"}"#)
-                }
-            })
-            .await;
+        let walk = corroborate_batch_with(&efs, &subject, LegWindow { from: 4, budget: 3 }, |ef| {
+            order.borrow_mut().push(hex::encode(&ef.ef));
+            async {
+                corroborator_verdict(200, r#"{"txid":"subject","txStatus":"SEEN_ON_NETWORK"}"#)
+            }
+        })
+        .await;
         assert_eq!(walk, LegWalk::Paused { reached: 7 });
         let posted = order.borrow().clone();
         assert_eq!(
@@ -4967,7 +5136,7 @@ mod tests {
             &efs,
             &subject,
             LegWindow { from: 9, budget: 0 },
-            |_tx_hex| async {
+            |_ef| async {
                 corroborator_verdict(200, r#"{"txid":"subject","txStatus":"SEEN_ON_NETWORK"}"#)
             },
         )
@@ -5738,9 +5907,9 @@ mod tests {
                         if kind != CorroborationKind::WithAncestry {
                             return LegWalk::Decided(Err("inconclusive".into()));
                         }
-                        corroborate_batch_with(efs, &efs[300].txid, window, |body| {
+                        corroborate_batch_with(efs, &efs[300].txid, window, |ef| {
                             calls.set(calls.get() + 2);
-                            let subject = body == hex::encode(&efs[300].ef);
+                            let subject = ef.txid == efs[300].txid;
                             async move {
                                 if subject {
                                     Ok(ArcOutcome::Accepted("subject".into()))
@@ -6309,7 +6478,7 @@ mod tests {
             "a single-provider rejection must be Err/502, never Ok"
         );
 
-        // Genuine corroborator accept (already-known/mined) → admit, under
+        // Genuine corroborator accept (typed) → admit, under
         // OUR subject txid.
         let out = broadcast_efs_gated_with(
             0,
@@ -6358,14 +6527,16 @@ mod tests {
     fn mined_claim_fold_semantics() {
         // The pure #268 fold: accept → Accepted(subject); reject → Err
         // (refuse, retryable — never a single-provider 422); inconclusive →
-        // Err. An "already mined" body IS the accept dress a genuinely mined
-        // tx produces on re-broadcast.
+        // Err. A typed MINED is the accept a genuinely mined tx produces on
+        // re-broadcast; "already known" in free text is retryable.
         let subject = "2c50a257da80421f8a31c98bedc728b19e437edff0e2e84b74278f4b20d82256";
-        let already = corroborator_verdict(422, "txn-already-known (code 257)");
+        let mined = corroborator_verdict(200, r#"{"txid":"ab","txStatus":"MINED"}"#);
         assert_eq!(
-            corroborated_mined_claim(already, subject).unwrap(),
+            corroborated_mined_claim(mined, subject).unwrap(),
             ArcOutcome::Accepted(subject.to_string())
         );
+        let already = corroborator_verdict(422, "txn-already-known (code 257)");
+        assert!(corroborated_mined_claim(already, subject).is_err());
         let rejected = corroborator_verdict(461, "unlock invalid");
         let err = corroborated_mined_claim(rejected, subject)
             .expect_err("one provider's rejection must not admit OR mint a 422");
@@ -6943,7 +7114,10 @@ mod tests {
         let b = ArcadeBroadcaster::new("");
         assert_eq!(b.take_probe(Some(&body("subject", "RECEIVED", None)), "subject", now), None);
         assert!(!b.duplicate_echo());
-        assert_ne!(pending_admission_words(false, true), pending_admission_words(false, false));
+        assert_ne!(
+            pending_admission_words(false, true, false),
+            pending_admission_words(false, false, false)
+        );
 
         // the shipped arm returns the step's answer and decides nothing of its own
         let src = include_str!("broadcaster.rs");
@@ -7249,23 +7423,23 @@ mod tests {
     }
 
     #[test]
-    fn verdict_already_known_is_success_in_any_dress() {
-        // Finding 2 (HIGH): a redundant re-broadcast of a tx the network
-        // already has is SUCCESS — the client's battle-tested `alreadyKnown`
-        // semantics, mirrored (incl. the literal 257 node code).
+    fn verdict_already_known_is_a_receipt_in_any_dress() {
+        // A redundant re-broadcast of a tx the network already has is neither
+        // a refusal nor, in free text, an accept (incl. the literal 257 node
+        // code).
         assert!(matches!(
             arc_verdict(422, "txn-already-known (code 257)").unwrap(),
-            ArcOutcome::Accepted(_)
+            ArcOutcome::AcceptedPending(_)
         ));
         assert!(matches!(
             arc_verdict(465, "already in block chain").unwrap(),
-            ArcOutcome::Accepted(_)
+            ArcOutcome::AcceptedPending(_)
         ));
         let dressed =
             r#"{"txid":"ab","txStatus":"REJECTED","extraInfo":"transaction already mined"}"#;
         assert!(matches!(
             arc_verdict(200, dressed).unwrap(),
-            ArcOutcome::Accepted(_)
+            ArcOutcome::AcceptedPending(_)
         ));
         // NEGATED forms are failures, not already-known.
         assert!(arc_verdict(500, "unknown transaction").is_err());
@@ -7306,8 +7480,8 @@ mod tests {
     fn verdict_460_class_body_echoing_a_257_txid_stays_rejected() {
         // The load-bearing one: ARC's own 461/465 bodies ECHO the txid, and
         // `arc_verdict` runs `already_known(body)` BEFORE the 460–479 verdict
-        // class. A false positive there returns `Accepted` — admitting a tx
-        // the network definitively refused.
+        // class. A false positive there reads a definitive refusal as a
+        // receipt.
         for txid in REAL_LEDGER_TXIDS_CONTAINING_257 {
             for status in [460u16, 461, 465, 473] {
                 let body = format!(
@@ -7398,11 +7572,11 @@ mod tests {
         ] {
             assert!(already_known(s), "true positive lost: {s}");
         }
-        // …and the 2xx already-known dress still classifies as Accepted.
+        // …and the 2xx already-known dress still classifies as a receipt.
         let dressed = r#"{"txid":"2c50a257da80421f8a31c98bedc728b19e437edff0e2e84b74278f4b20d82256","txStatus":"REJECTED","extraInfo":"txn-already-known (code 257)"}"#;
         assert!(matches!(
             arc_verdict(200, dressed).unwrap(),
-            ArcOutcome::Accepted(_)
+            ArcOutcome::AcceptedPending(_)
         ));
     }
 
@@ -7411,8 +7585,8 @@ mod tests {
     // The hex strip closed the txid channel, but a bare `\b257\b` still fired
     // on any standalone decimal 257 — and a rejection body quoting a fee floor,
     // a script op index or an nLockTime height is entirely plausible. Same
-    // money-bug class: a false positive turns a definitive rejection into
-    // `Accepted`, admitting the tx and letting the client stamp `broadcast_ok`.
+    // class: a false positive turns a definitive rejection into a receipt
+    // (`AcceptedPending`), which is no refusal and no accept.
     //
     // THIS CORPUS IS SHARED, verbatim, with the client mirror
     // (`bsv-low` `app/src/lib/broadcast.alreadyKnown.test.ts`, `CODE_257_TRUE`
@@ -7488,11 +7662,13 @@ mod tests {
     }
 
     /// bsv-low #652: the non-2xx arm (ARC's 460-class answer) read `SEEN_IN_ORPHAN_MEMPOOL` and `not seen yet` as
-    /// already-known (`Accepted`). Bare, in ARC's non-2xx body echoing a txid, and in the overlay's 422 wrapper:
-    /// never already-known, and neither verdict ever `Accepted`.
+    /// already-known (then an accept; a receipt today). Bare, in ARC's non-2xx body echoing a txid, and in the overlay's 422 wrapper:
+    /// never already-known, and each verdict a refusal or an error, never an accept and never a receipt.
     #[test]
     fn i652_an_orphan_or_not_seen_body_is_never_already_known() {
         let txid = REAL_LEDGER_TXIDS_CONTAINING_257[0];
+        let refused_or_error =
+            |v: &Result<ArcOutcome, String>| matches!(v, Ok(ArcOutcome::Rejected(_)) | Err(_));
         for body in ALREADY_KNOWN_NOT_HELD_FALSE {
             assert!(!already_known(body), "bare: {body}");
             let dressed = [
@@ -7504,12 +7680,12 @@ mod tests {
                 assert!(!already_known(&d), "dressed: {d}");
                 for status in [460u16, 465, 473, 500] {
                     assert!(
-                        !matches!(arc_verdict(status, &d), Ok(ArcOutcome::Accepted(_))),
-                        "arc_verdict({status}) accepted {d}"
+                        refused_or_error(&arc_verdict(status, &d)),
+                        "arc_verdict({status}) took {d} for an accept or a receipt"
                     );
                     assert!(
-                        !matches!(corroborator_verdict(status, &d), Ok(ArcOutcome::Accepted(_))),
-                        "corroborator_verdict({status}) accepted {d}"
+                        refused_or_error(&corroborator_verdict(status, &d)),
+                        "corroborator_verdict({status}) took {d} for an accept or a receipt"
                     );
                 }
             }
@@ -7573,8 +7749,8 @@ mod tests {
         ))));
         assert!(already_known(&overlay_422(&format!("REJECTED {known}"))));
         match arc_verdict(465, &body).unwrap() {
-            ArcOutcome::Accepted(_) => {}
-            other => panic!("genuine already-known must be Accepted, got {other:?}"),
+            ArcOutcome::AcceptedPending(_) => {}
+            other => panic!("genuine already-known must be a receipt, got {other:?}"),
         }
     }
 
@@ -7752,6 +7928,695 @@ mod tests {
         assert_eq!(body.matches("accepting_corroborator(&taal, None)").count(), 1, "the TAAL short-circuit");
         assert_eq!(body.matches("accepting_corroborator(&taal, Some(&gp))").count(), 1, "the GorillaPool return");
         assert!(!body.contains("SeenSource::"), "no literal source in corroborate_tx_hex");
+    }
+
+    // ── a broadcaster's free text is a receipt: it names no seen word and latches nothing ──
+
+    /// Every text the belt reads as already-known, and one needle alone.
+    fn receipt_texts() -> Vec<String> {
+        CODE_257_TRUE
+            .iter()
+            .map(|s| s.to_string())
+            .chain(["already".to_string()])
+            .collect()
+    }
+
+    /// A non-2xx answer whose free text reads already-known is a receipt whatever its HTTP number, and so is a 2xx
+    /// typed refusal whose `extraInfo` does: never an accept, never a refusal, and it names no latch.
+    #[test]
+    fn free_text_is_a_receipt_and_names_no_latch() {
+        let receipt =
+            |v: &Result<ArcOutcome, String>| matches!(v, Ok(ArcOutcome::AcceptedPending(_)));
+        for text in receipt_texts() {
+            let refused =
+                serde_json::json!({"txid": "ab", "txStatus": "REJECTED", "extraInfo": text})
+                    .to_string();
+            let titled = serde_json::json!({"status": 465, "title": "Not valid", "txid": "ab", "extraInfo": text})
+                .to_string();
+            let mut answers = vec![(200u16, refused.clone())];
+            for status in [400u16, 409, 422, 460, 465, 479, 500, 503] {
+                answers.push((status, text.clone()));
+                answers.push((status, titled.clone()));
+                answers.push((status, refused.clone()));
+            }
+            // a JSON fragment is a body of its own; quoted inside another it is not a text the belt reads
+            if text.contains('"') {
+                answers.retain(|(_, body)| *body == text);
+            }
+            for (status, body) in answers {
+                let v = corroborator_verdict(status, &body);
+                assert!(receipt(&v), "HTTP {status} {body}: {v:?}");
+                assert_eq!(
+                    accepting_corroborator(&v, None),
+                    None,
+                    "HTTP {status} {body}"
+                );
+                assert_eq!(
+                    accepting_corroborator(&Err("down".into()), Some(&v)),
+                    None,
+                    "HTTP {status} {body}"
+                );
+                let a = arc_verdict(status, &body);
+                assert!(receipt(&a), "arc_verdict HTTP {status} {body}: {a:?}");
+            }
+        }
+    }
+
+    /// The latch is named only by a typed status word at SEEN_ON_NETWORK or above in a 2xx answer, whatever the text
+    /// beside it; and the route's two broadcaster latches take the name from nowhere else.
+    #[test]
+    fn only_a_typed_word_at_seen_or_above_names_the_latch() {
+        use crate::ops::SeenSource;
+        for text in ["", "txn-already-known (code 257)"] {
+            for (word, seen) in [
+                ("SEEN_ON_NETWORK", true),
+                ("SEEN_MULTIPLE_NODES", true),
+                ("MINED", true),
+                ("IMMUTABLE", true),
+                ("RECEIVED", false),
+                ("STORED", false),
+                ("SENT_TO_NETWORK", false),
+                ("ACCEPTED_BY_NETWORK", false),
+                ("REJECTED", false),
+                ("DOUBLE_SPEND_ATTEMPTED", false),
+                ("A_WORD_NOBODY_DEFINES", false),
+                ("", false),
+            ] {
+                let body = serde_json::json!({"txid": "ab", "txStatus": word, "extraInfo": text})
+                    .to_string();
+                let v = corroborator_verdict(200, &body);
+                assert_eq!(
+                    accepting_corroborator(&v, None),
+                    seen.then_some(SeenSource::Taal),
+                    "{body}: {v:?}"
+                );
+                assert_eq!(
+                    accepting_corroborator(&corroborator_verdict(422, &body), None),
+                    None,
+                    "422 {body}"
+                );
+            }
+        }
+        // the dual push latches on the accept and its name together; the accepted arm on the request's witness
+        let route: String = include_str!("routes.rs").split_whitespace().collect();
+        assert!(route.contains(
+            "(Ok(crate::broadcaster::ArcOutcome::Accepted(_)),Some(by))=>{crate::ops::latch_network_seen(&dual_db,&dual_txid,by,None)"
+        ));
+        assert!(route.contains(
+            "ifarcade.admission_is_witnessed(){match(env.d1(\"OVERLAY_DB\"),arcade.witnessed_by()){"
+        ));
+    }
+
+    /// Where Arcade refused, where Arcade never spoke (the mined claim), or where the other host refused by its typed
+    /// word, a receipt decides nothing: the retryable answer, whose words no reader of text takes for a success.
+    #[tokio::test]
+    async fn a_receipt_never_overrides_a_refusal_and_never_refuses() {
+        let receipt = || corroborator_verdict(422, "already");
+        let refused = || corroborator_verdict(461, "unlock invalid");
+        let mut answers = vec![
+            ("exhausted", corroborated_exhaustion(receipt(), "subject")),
+            (
+                "mined claim",
+                corroborated_mined_claim(receipt(), "subject"),
+            ),
+            ("receipt, refused", fold_refuse_bar(receipt(), refused())),
+            ("refused, receipt", fold_refuse_bar(refused(), receipt())),
+        ];
+        for legs in [0usize, 1, 2] {
+            let out = broadcast_efs_gated_with(
+                legs,
+                "subject",
+                |_| async { Ok(GateStep::AsyncRejected("Arcade REJECTED".into())) },
+                |_| async { corroborator_verdict(422, "already") },
+            )
+            .await;
+            answers.push(("ladder", out));
+        }
+        for (road, answer) in answers {
+            let e = answer.expect_err(road);
+            assert!(!already_known(&e), "{road}: {e}");
+        }
+        // a receipt beside no answer stays a receipt; a typed accept beside it is the accept
+        for other in [receipt(), Err("down".into())] {
+            assert!(matches!(
+                fold_refuse_bar(receipt(), other.clone()),
+                Ok(ArcOutcome::AcceptedPending(_))
+            ));
+            assert!(matches!(
+                fold_refuse_bar(other, receipt()),
+                Ok(ArcOutcome::AcceptedPending(_))
+            ));
+        }
+        assert!(matches!(
+            fold_refuse_bar(receipt(), corroborator_verdict(200, CORR_SEEN_BODY)),
+            Ok(ArcOutcome::Accepted(_))
+        ));
+        // a receipt from the first host asks the second: no arm of the shipped two-host read panics on it
+        let src = include_str!("broadcaster.rs");
+        let at = src.find("pub(crate) async fn corroborate_tx_hex(").unwrap();
+        let body = &src[at..at + src[at..].find("\n}\n").unwrap()];
+        assert_eq!(
+            body.matches("unreachable!").count(),
+            1,
+            "the accept short-circuit's alone"
+        );
+    }
+
+    /// Each of the three retryable answers a receipt decides counts in the receipt class and in no other, whatever
+    /// fold it comes through, and its log names the arm; its words are pinned whole. An answer no receipt decided
+    /// keeps its own class and names no arm.
+    #[tokio::test]
+    async fn the_three_receipt_arms_count_in_their_own_class() {
+        use crate::submit_counters::Reason;
+        const ALONE: &str = "a broadcaster answered for subject in free text but the corroborating broadcaster could not confirm it by a typed status word — not admitting, not refusing (retryable)";
+        const BESIDE: &str = "one-provider rejection is not definitive (one host rejected: ARC HTTP 461: unlock invalid; the other answered in free text)";
+        let receipt = || corroborator_answer(422, "already", "subject");
+        let refused = || corroborator_answer(461, "unlock invalid", "subject");
+        let queued = || {
+            corroborator_answer(
+                200,
+                r#"{"txid":"subject","txStatus":"RECEIVED"}"#,
+                "subject",
+            )
+        };
+        // the shipped ladder over one corroborating answer; Arcade refused, or its tracker holds the subject
+        let ladder = |legs: usize, arcade_holds: bool, answer: Result<ArcOutcome, String>| async move {
+            broadcast_efs_gated_with(
+                legs,
+                "subject",
+                |_| async move {
+                    Ok(if arcade_holds {
+                        reached_submit_echo(false)
+                    } else {
+                        GateStep::AsyncRejected("Arcade REJECTED".into())
+                    })
+                },
+                |_| {
+                    let answer = answer.clone();
+                    async move { answer }
+                },
+            )
+            .await
+        };
+        const MINED: &str = "on a mined claim";
+        const REFUSED: &str = "after Arcade's refusal";
+        const HOST: &str = "beside the other host's typed refusal";
+        let mut seen = Vec::new();
+        for (legs, arm) in [(0usize, MINED), (1, REFUSED), (2, REFUSED)] {
+            let e = ladder(legs, false, receipt()).await.unwrap_err();
+            assert_eq!(e, ALONE);
+            seen.push((e, legs, arm));
+        }
+        for beside in [
+            fold_refuse_bar(receipt(), refused()),
+            fold_refuse_bar(refused(), receipt()),
+        ] {
+            assert_eq!(beside, Err(BESIDE.to_string()));
+            // through the mined claim, the exhaustion and the accept claim
+            for (legs, holds) in [(0usize, false), (1, false), (2, false), (2, true)] {
+                let e = ladder(legs, holds, beside.clone()).await.unwrap_err();
+                assert!(e.ends_with(BESIDE), "{e}");
+                seen.push((e, legs, HOST));
+            }
+            let e = corroborated_unseen(beside.clone(), 2, "subject").unwrap_err();
+            seen.push((e, 2, HOST));
+        }
+        for (e, legs, arm) in seen {
+            assert_eq!(Reason::broadcast(&e), Reason::CorroboratorReceipt, "{e}");
+            assert_eq!(receipt_arm(&e, legs), Some(arm), "{e}");
+            assert_eq!(
+                receipt_answer_line("subject", &e, legs),
+                Some(format!("POST /submit(broadcast-gated): subject answered 502 on a second broadcaster's free text ({arm})"))
+            );
+        }
+        // no receipt: the mined claim and the accept claim keep the unconfirmed class, the exhaustion the fault
+        for other in [
+            queued(),
+            fold_refuse_bar(refused(), queued()),
+            fold_refuse_bar(queued(), queued()),
+            Err("down".into()),
+        ] {
+            for (legs, holds, class) in [
+                (0usize, false, Reason::CorroboratorUnconfirmed),
+                (2, true, Reason::CorroboratorUnconfirmed),
+                (1, false, Reason::BroadcastFault),
+                (2, false, Reason::BroadcastFault),
+            ] {
+                let e = ladder(legs, holds, other.clone()).await.unwrap_err();
+                assert_eq!(Reason::broadcast(&e), class, "{e}");
+                assert_eq!(receipt_answer_line("subject", &e, legs), None, "{e}");
+            }
+        }
+        assert!(crate::submit_counters::all_names().contains(
+            &"submit_answer_reason_corroborating_broadcaster_answered_in_free_text_total"
+                .to_string()
+        ));
+    }
+
+    /// One gated submit through the shipped steps: the request's ladder over Arcade's `steps` and the second
+    /// broadcaster's `answers` (each in order), the not-final hold's end, and the counters as the route feeds them
+    /// (`run`: a deferred job's run). What it answers, and the counters it leaves.
+    async fn counted_submit(
+        run: bool,
+        legs: usize,
+        steps: Vec<Result<GateStep, String>>,
+        answers: Vec<LegWalk>,
+        not_final: Option<&str>,
+    ) -> (
+        Result<ArcOutcome, String>,
+        std::collections::BTreeMap<String, u64>,
+    ) {
+        use crate::submit_counters::{Reason, SubmitCounters};
+        let b = ArcadeBroadcaster::new("");
+        b.begin_request("subject");
+        if let Some(word) = not_final {
+            b.not_final_seen.note(word.to_string());
+        }
+        let steps = std::cell::RefCell::new(steps.into_iter());
+        let answers = std::cell::RefCell::new(answers.into_iter());
+        let (answer, paused) = broadcast_efs_gated_in_window_with(
+            legs,
+            "subject",
+            LegWindow::in_request(),
+            |_, _| {
+                let step = steps.borrow_mut().next().expect("a step for each rung");
+                async move { step }
+            },
+            |_| {
+                let walk = answers
+                    .borrow_mut()
+                    .next()
+                    .expect("an answer for each corroboration");
+                if let LegWalk::Decided(answer) = &walk {
+                    b.note_receipt("subject", answer);
+                }
+                async move { walk }
+            },
+        )
+        .await;
+        let (answer, held) = b.not_final_seen.end(answer);
+        let counters = SubmitCounters::new();
+        counters.ladder_ended(b.receipt_answered(), &answer);
+        let status = match &answer {
+            _ if paused.is_some() => {
+                counters.reason(Reason::Queued);
+                202
+            }
+            Ok(ArcOutcome::Rejected(_)) => 422,
+            Ok(_) => {
+                counters.admitted();
+                200
+            }
+            Err(_) if held => {
+                counters.reason(Reason::TerminalNotFinal);
+                502
+            }
+            Err(e) => {
+                counters.reason(Reason::broadcast(e));
+                502
+            }
+        };
+        let counters = if run {
+            counters.finish_run(status)
+        } else {
+            counters.finish_answer(status)
+        };
+        (answer, counters.take_deltas())
+    }
+
+    fn arcade_refused() -> Result<GateStep, String> {
+        Ok(GateStep::AsyncRejected("Arcade REJECTED".into()))
+    }
+
+    /// A second broadcaster's answer about `subject`, as the shipped reading gives it.
+    fn second_host(status: u16, body: &str) -> LegWalk {
+        LegWalk::Decided(corroborator_answer(status, body, "subject"))
+    }
+
+    const ON_RECEIPT: &str = "submit_not_accepted_on_receipt_total";
+    const RECEIPT_REASON: &str =
+        "submit_answer_reason_corroborating_broadcaster_answered_in_free_text_total";
+
+    /// The not-final hold puts its own words in a receipt's place: the answer counts as judged not-final, and the
+    /// receipt behind it is counted once.
+    #[tokio::test]
+    async fn a_receipt_under_the_not_final_hold_is_counted_once() {
+        let (answer, counted) = counted_submit(
+            false,
+            1,
+            vec![arcade_refused(), arcade_refused()],
+            vec![second_host(422, "already")],
+            Some("TX_LOCK_TIME, retryable"),
+        )
+        .await;
+        assert_eq!(answer, Err("TX_LOCK_TIME, retryable".into()));
+        assert_eq!(
+            counted.get("submit_answer_reason_terminal_judged_not_final_total"),
+            Some(&1)
+        );
+        assert_eq!(counted.get(RECEIPT_REASON), None);
+        assert_eq!(counted.get(ON_RECEIPT), Some(&1), "{counted:?}");
+    }
+
+    /// A receipt before the batch rung, and a later step that fails in other words: the answer keeps its own class
+    /// and the receipt is counted once. A walk that pauses instead ends the request in a 202 deferral, or the run in
+    /// another: neither settled accepted, and each counts its receipt once. So one submission can count more than
+    /// once: at its deferral, and at each run that ends short of accepted.
+    #[tokio::test]
+    async fn a_receipt_before_the_batch_rung_is_counted_once_whatever_fails_later() {
+        let refused = || vec![arcade_refused(), arcade_refused()];
+        let mut fault = refused();
+        fault.push(Err("Arcade submit HTTP 503".into()));
+        let asked_again = || vec![arcade_refused(), arcade_refused(), arcade_refused()];
+        for (steps, second) in [
+            (fault, None),
+            (asked_again(), Some(second_host(503, "unavailable"))),
+        ] {
+            let answers = std::iter::once(second_host(422, "already"))
+                .chain(second)
+                .collect();
+            let (answer, counted) = counted_submit(false, 2, steps, answers, None).await;
+            assert!(!is_receipt_answer(&answer.unwrap_err()));
+            assert_eq!(
+                counted.get("submit_answer_reason_broadcast_fault_total"),
+                Some(&1)
+            );
+            assert_eq!(counted.get(RECEIPT_REASON), None);
+            assert_eq!(counted.get(ON_RECEIPT), Some(&1), "{counted:?}");
+        }
+        for run in [false, true] {
+            let answers = vec![second_host(422, "already"), LegWalk::Paused { reached: 32 }];
+            let (_, counted) = counted_submit(run, 41, asked_again(), answers, None).await;
+            assert_eq!(counted.get(ON_RECEIPT), Some(&1), "run {run}: {counted:?}");
+        }
+    }
+
+    /// A receipt inside the ancestry walk itself: the shipped walk, each of its calls noted as `corroborate_tx` notes
+    /// it. The subject-first receipt is noted at its call, before any ancestor is posted, and is counted once whether
+    /// the walk goes on to an inconclusive last ask or pauses. Ancestors' receipts alone are never noted.
+    #[tokio::test]
+    async fn a_receipt_inside_the_ancestry_walk_is_noted_at_its_call_and_counted_once() {
+        use crate::submit_counters::{Reason, SubmitCounters};
+        let budget = LegWindow::in_request().budget;
+        for (ancestors, pauses) in [(3, false), (budget + 1, true)] {
+            for (first, receipt) in [((422, "already"), true), ((503, "unavailable"), false)] {
+                for run in [false, true] {
+                    let (efs, subject) = chain_batch(ancestors);
+                    let (efs, subject) = (&efs, subject.as_str());
+                    let b = &ArcadeBroadcaster::new("");
+                    b.begin_request(subject);
+                    // each call's transaction, and whether the note was set once it was answered
+                    let calls = &std::cell::RefCell::new(Vec::<(String, bool)>::new());
+                    let (answer, paused) = broadcast_efs_gated_in_window_with(
+                        efs.len(),
+                        subject,
+                        LegWindow::in_request(),
+                        |_, _| async { Ok(GateStep::Orphan("no parents".into())) },
+                        |kind| async move {
+                            assert_eq!(kind, CorroborationKind::WithAncestry);
+                            corroborate_batch_with(efs, subject, LegWindow::in_request(), |ef| {
+                                let (status, body) = if ef.txid != subject {
+                                    (422, "already")
+                                } else if calls.borrow().is_empty() {
+                                    first
+                                } else {
+                                    (503, "unavailable")
+                                };
+                                async move {
+                                    let res = corroborator_answer(status, body, &ef.txid);
+                                    b.note_receipt(&ef.txid, &res);
+                                    calls
+                                        .borrow_mut()
+                                        .push((ef.txid.clone(), b.receipt_answered()));
+                                    res
+                                }
+                            })
+                            .await
+                        },
+                    )
+                    .await;
+
+                    let mut posted = vec![subject.to_string()];
+                    posted.extend((0..ancestors.min(budget)).map(|i| format!("p{i}")));
+                    if !pauses {
+                        posted.push(subject.to_string());
+                    }
+                    let noted: Vec<_> = posted.into_iter().map(|txid| (txid, receipt)).collect();
+                    assert_eq!(*calls.borrow(), noted);
+                    assert_eq!(paused, pauses.then_some(budget));
+                    assert!(!is_receipt_answer(answer.as_ref().unwrap_err()));
+
+                    let counters = SubmitCounters::new();
+                    counters.ladder_ended(b.receipt_answered(), &answer);
+                    let status = if pauses {
+                        counters.reason(Reason::Queued);
+                        202
+                    } else {
+                        counters.reason(Reason::broadcast(answer.as_ref().unwrap_err()));
+                        502
+                    };
+                    let counted = if run {
+                        counters.finish_run(status)
+                    } else {
+                        counters.finish_answer(status)
+                    }
+                    .take_deltas();
+                    assert_eq!(
+                        counted.get(ON_RECEIPT),
+                        receipt.then_some(&1),
+                        "pauses {pauses}, run {run}: {counted:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A deferred job's run counts no answer, and the receipt it ended on once; the run and the request both reach
+    /// the count in the route.
+    #[tokio::test]
+    async fn a_deferred_run_that_ends_on_a_receipt_is_counted_once() {
+        let beside = fold_refuse_bar(
+            corroborator_answer(422, "already", "subject"),
+            corroborator_answer(461, "unlock invalid", "subject"),
+        );
+        for second in [second_host(422, "already"), LegWalk::Decided(beside)] {
+            let (answer, counted) = counted_submit(
+                true,
+                1,
+                vec![arcade_refused(), arcade_refused()],
+                vec![second],
+                None,
+            )
+            .await;
+            assert!(is_receipt_answer(&answer.unwrap_err()));
+            assert_eq!(
+                counted,
+                std::collections::BTreeMap::from([(ON_RECEIPT.to_string(), 1)])
+            );
+        }
+
+        // the wiring: one call to the second broadcaster in the ladder, its receipt noted; the route's two ends
+        let src = include_str!("broadcaster.rs");
+        let prod = &src[..src.find("#[cfg(test)]").unwrap()];
+        let imp = &prod[prod.find("impl ArcadeBroadcaster {").unwrap()..];
+        assert_eq!(imp.matches(" corroborate_tx_hex(").count(), 1);
+        assert!(imp.contains("self.note_receipt(txid, &res);"));
+        assert_eq!(imp.matches(".corroborate_tx(").count(), 3);
+        let route = include_str!("routes.rs");
+        let noted = "counters.ladder_ended(arcade.receipt_answered(), &arcade_outcome);";
+        assert_eq!(
+            route.matches(noted).count(),
+            2,
+            "the paused walk and the ladder's end"
+        );
+        let resumed = &route[route.find("pub(crate) async fn submit_resumed(").unwrap()..];
+        let resumed = &resumed[..resumed.find("async fn submit_parts(").unwrap()];
+        let (counted, flushed) = (
+            resumed.find("counters.finish_run(").unwrap(),
+            resumed.find("counters.flush(db)").unwrap(),
+        );
+        assert!(counted < flushed);
+        let ops = include_str!("ops.rs");
+        let read = &ops[ops.find("async fn read_counters(").unwrap()..];
+        let seeded = &read[..read.find("obj[name] = json!(0);").unwrap()];
+        assert!(seeded.contains("COUNTER_SUBMIT_NOT_ACCEPTED_ON_RECEIPT,"));
+        assert_eq!(
+            crate::ops::COUNTER_SUBMIT_NOT_ACCEPTED_ON_RECEIPT,
+            ON_RECEIPT
+        );
+    }
+
+    /// Not counted: a request or run that ends accepted with a receipt along the way (pending on it, or on a later
+    /// typed accept), even where a later step of it fails; an inconclusive answer with no receipt; an ancestor's
+    /// receipt.
+    #[tokio::test]
+    async fn an_accept_after_a_receipt_and_an_answer_with_none_are_not_counted() {
+        const SEEN: &str = r#"{"txid":"subject","txStatus":"SEEN_ON_NETWORK"}"#;
+        for run in [false, true] {
+            for (legs, steps, answers) in [
+                (
+                    2,
+                    vec![Ok(GateStep::Accepted)],
+                    vec![second_host(422, "already")],
+                ),
+                (
+                    2,
+                    vec![arcade_refused(), arcade_refused(), arcade_refused()],
+                    vec![second_host(422, "already"), second_host(200, SEEN)],
+                ),
+            ] {
+                let (answer, counted) = counted_submit(run, legs, steps, answers, None).await;
+                assert!(answer.is_ok(), "{answer:?}");
+                assert_eq!(counted.get(ON_RECEIPT), None, "{counted:?}");
+            }
+            for (status, body) in [
+                (503, "unavailable"),
+                (200, r#"{"txid":"subject","txStatus":"RECEIVED"}"#),
+                (461, "unlock invalid"),
+            ] {
+                let (answer, counted) = counted_submit(
+                    run,
+                    1,
+                    vec![arcade_refused(), arcade_refused()],
+                    vec![second_host(status, body)],
+                    None,
+                )
+                .await;
+                assert!(!matches!(
+                    answer,
+                    Ok(ArcOutcome::Accepted(_) | ArcOutcome::AcceptedPending(_))
+                ));
+                assert_eq!(
+                    counted.get(ON_RECEIPT),
+                    None,
+                    "{status} {body}: {counted:?}"
+                );
+            }
+        }
+        // an accepted ladder clears the note: a later fault of the same request is not the receipt's
+        let counters = crate::submit_counters::SubmitCounters::new();
+        counters.ladder_ended(true, &Err("paused".into()));
+        counters.ladder_ended(true, &Ok(ArcOutcome::AcceptedPending("subject".into())));
+        assert_eq!(
+            counters.finish_answer(500).take_deltas().get(ON_RECEIPT),
+            None
+        );
+        let b = ArcadeBroadcaster::new("");
+        b.begin_request("subject");
+        b.note_receipt("ancestor", &corroborator_answer(422, "already", "ancestor"));
+        assert!(!b.receipt_answered());
+        b.note_receipt("SUBJECT", &corroborator_answer(422, "already", "subject"));
+        assert!(b.receipt_answered());
+    }
+
+    /// The witnessed mode's log of a pending admission says a receipt was a receipt, and an inconclusive answer that.
+    #[test]
+    fn a_receipts_admission_is_logged_as_a_receipt() {
+        let receipt = pending_admission_words(false, false, true);
+        assert!(receipt.contains("receipt") && !receipt.contains("inconclusive"));
+        assert!(pending_admission_words(false, false, false).contains("inconclusive"));
+        for (fast, echo) in [(true, true), (true, false), (false, true)] {
+            assert_eq!(
+                pending_admission_words(fast, echo, true),
+                pending_admission_words(fast, echo, false)
+            );
+        }
+    }
+
+    /// The txid compared is the one the verdict's parse read, and a 2xx body that is JSON but not an object is a
+    /// fault: an array of an answer's fields neither accepts nor names a latch, whichever transaction it names.
+    #[test]
+    fn a_corroborators_2xx_body_that_is_no_object_is_a_fault() {
+        for body in [
+            r#"["other","SEEN_ON_NETWORK",""]"#,
+            r#" ["other","MINED",""]"#,
+            r#"["subject","SEEN_ON_NETWORK",""]"#,
+            r#"["other","REJECTED","already"]"#,
+            "[]",
+            "null",
+            r#""SEEN_ON_NETWORK""#,
+        ] {
+            let v = corroborator_answer(200, body, "subject");
+            assert!(v.is_err(), "{body}: {v:?}");
+            assert_eq!(accepting_corroborator(&v, None), None);
+            assert_eq!(accepting_corroborator(&Err("down".into()), Some(&v)), None);
+        }
+        let spaced = " \r\n\t{\"txid\":\"subject\",\"txStatus\":\"SEEN_ON_NETWORK\"}";
+        assert_eq!(
+            corroborator_answer(200, spaced, "subject"),
+            Ok(ArcOutcome::Accepted("subject".into()))
+        );
+    }
+
+    /// A corroborator's answer is read as an answer about the transaction that was sent: one naming another txid is a
+    /// fault, never an accept, a refusal or a receipt, and it names no latch. Ours (in either case), an empty txid
+    /// and none are read as `corroborator_verdict` reads them. Both hosts' answers go through this one reading.
+    #[test]
+    fn a_corroborators_answer_about_another_transaction_is_a_fault() {
+        let (ours, other) = ("ab".repeat(32), "cd".repeat(32));
+        for (status, word, text) in [
+            (200u16, "SEEN_ON_NETWORK", ""),
+            (200, "MINED", ""),
+            (200, "REJECTED", "fee too low"),
+            (200, "REJECTED", "already"),
+            (422, "", "already"),
+            (461, "", "unlock invalid"),
+        ] {
+            let body = |txid: &str| {
+                serde_json::json!({"txid": txid, "txStatus": word, "extraInfo": text}).to_string()
+            };
+            let v = corroborator_answer(status, &body(&other), &ours);
+            assert!(v.is_err(), "HTTP {status} {word} {text}: {v:?}");
+            assert_eq!(accepting_corroborator(&v, None), None);
+            assert_eq!(accepting_corroborator(&Err("down".into()), Some(&v)), None);
+            assert!(!already_known(&v.unwrap_err()));
+            // a null beside it hides nothing
+            let nulled =
+                serde_json::json!({"txid": other, "txStatus": word, "extraInfo": null}).to_string();
+            assert!(corroborator_answer(status, &nulled, &ours).is_err());
+            for same in [ours.clone(), ours.to_uppercase(), String::new()] {
+                let v = corroborator_answer(status, &body(&same), &ours);
+                assert!(v.is_ok(), "HTTP {status} {word} {text} {same}: {v:?}");
+                assert_eq!(v, corroborator_verdict(status, &body(&same)));
+            }
+        }
+        for (status, body) in [
+            (200u16, r#"{"txStatus":"SEEN_ON_NETWORK"}"#),
+            (422, "already"),
+            (461, "unlock invalid"),
+            (503, "unavailable"),
+        ] {
+            assert_eq!(
+                corroborator_answer(status, body, &ours),
+                corroborator_verdict(status, body)
+            );
+        }
+        let src = include_str!("broadcaster.rs");
+        let at = src.find("pub(crate) async fn corroborate_tx_hex(").unwrap();
+        let body = &src[at..at + src[at..].find("\n}\n").unwrap()];
+        assert_eq!(
+            body.matches("corroborator_answer(status, &body, txid)")
+                .count(),
+            2
+        );
+        assert!(!body.contains("corroborator_verdict("));
+    }
+
+    /// The same transaction submitted again: the second broadcaster's true "already known" is no refusal. Arcade's
+    /// stored SEEN and Arcade's silent tracker both end admitted pending, whatever the ancestry.
+    #[tokio::test]
+    async fn an_honest_second_submit_ends_pending() {
+        for text in ["txn-already-known (code 257)", "transaction already mined"] {
+            for legs in [1usize, 2, 41] {
+                for tracker_silent in [false, true] {
+                    assert_eq!(
+                        second_submit_answer(legs, "subject", tracker_silent, (422, text)).await,
+                        Ok(ArcOutcome::AcceptedPending("subject".into())),
+                        "{legs} leg(s), tracker silent {tracker_silent}: {text}"
+                    );
+                }
+            }
+        }
     }
 
     /// PORT-0811 (bsv-low #836 on the gated arm): the not-final hold keeps the ladder. Arcade's `TX_LOCK_TIME`

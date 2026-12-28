@@ -320,6 +320,11 @@ pub const COUNTER_ARC_INGEST_REFUSAL_UNCORROBORATED: &str =
 pub const COUNTER_ARC_INGEST_PUSH_UNVERIFIED: &str = "arc_ingest_push_unverified_total";
 /// Stored Reached POST echoes, including refused witnessed duplicates (#637).
 pub const COUNTER_SUBMIT_DUPLICATE_IN_FLIGHT: &str = "submit_duplicate_in_flight_total";
+/// Gated submits not accepted (a 4xx or 5xx answer, a 202 deferral, or a deferred job's run that did not settle
+/// accepted) after a second broadcaster answered for the subject in free text: once a request or run, whatever reason
+/// class the answer has. One submission can count more than once (at its deferral, and at each run that ends short of
+/// accepted), also when its job later settles accepted: counting high is the safe direction.
+pub const COUNTER_SUBMIT_NOT_ACCEPTED_ON_RECEIPT: &str = "submit_not_accepted_on_receipt_total";
 /// Pending fast admissions from stored Reached POST echoes, separate from new accepts.
 pub const COUNTER_SUBMIT_FAST_ADMITTED_ECHO: &str = "submit_fast_admitted_echo_total";
 /// Pending admission classes have disjoint counters.
@@ -1793,6 +1798,7 @@ async fn read_counters(db: &D1Database) -> serde_json::Value {
         COUNTER_ARC_INGEST_AMBIGUOUS_SPENDER,
         COUNTER_SUBMIT_FAST_ADMITTED,
         COUNTER_SUBMIT_DUPLICATE_IN_FLIGHT,
+        COUNTER_SUBMIT_NOT_ACCEPTED_ON_RECEIPT,
         COUNTER_SUBMIT_FAST_ADMITTED_ECHO,
         COUNTER_SUBMIT_PENDING_ADMITTED,
         COUNTER_SUBMIT_PENDING_SEEN_LATCHED,

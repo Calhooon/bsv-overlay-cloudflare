@@ -6292,6 +6292,99 @@ mod tests {
         }
     }
 
+    /// The pending watch over scripted Arcade bodies, its latch the shipped statement under real SQLite.
+    struct ScriptedWatch {
+        conn: rusqlite::Connection,
+        bodies: std::cell::RefCell<std::collections::VecDeque<(&'static str, &'static str)>>,
+    }
+
+    impl RefusalSettle for ScriptedWatch {
+        async fn record(&self, _: &'static str, _: &str) -> Result<(), String> {
+            panic!("the script refuses nothing");
+        }
+        async fn bump(&self, _: &'static str) {}
+        async fn flush(&self) {}
+        fn log(&self, _: String) {}
+    }
+
+    impl PendingWatch for ScriptedWatch {
+        fn txid(&self) -> &str {
+            "abababababababababababababababababababababababababababababababab"
+        }
+        async fn sleep(&self, _: u64) {}
+        async fn look(&self) -> crate::broadcaster::WitnessLook {
+            let (word, text) = self
+                .bodies
+                .borrow_mut()
+                .pop_front()
+                .unwrap_or(("RECEIVED", ""));
+            crate::broadcaster::witness_look_of(
+                word.into(),
+                text.into(),
+                Some("2026-10-30T00:00:00Z"),
+            )
+        }
+        async fn evidence(&self, _: (String, String)) -> EvidenceVerdict {
+            panic!("the script refuses nothing");
+        }
+        async fn evict(&self, _: &str) -> EvictionOutcome {
+            panic!("the script refuses nothing");
+        }
+        async fn seen(&self, _: &str, at_ms: Option<i64>, _: f64) {
+            self.conn
+                .execute(
+                    crate::ops::NETWORK_SEEN_INSERT_SQL,
+                    rusqlite::params![self.txid(), crate::ops::SeenSource::Arcade.wire(), at_ms],
+                )
+                .unwrap();
+        }
+    }
+
+    /// The same transaction submitted again, its second broadcaster answering a true "already known" in free text:
+    /// the door admits it pending and the watch latches on Arcade's live typed word, never on a text beside a word
+    /// below SEEN.
+    #[test]
+    fn an_honest_second_submit_is_latched_by_the_watchs_typed_word() {
+        let latched = |bodies: &[(&'static str, &'static str)]| {
+            let port = ScriptedWatch {
+                conn: shipped_conn(),
+                bodies: std::cell::RefCell::new(bodies.iter().copied().collect()),
+            };
+            for (legs, silent) in [(1usize, false), (1, true), (2, false), (2, true)] {
+                let door = crate::change_flush::run(crate::broadcaster::second_submit_answer(
+                    legs,
+                    port.txid(),
+                    silent,
+                    (422, "txn-already-known (code 257)"),
+                ));
+                assert_eq!(
+                    door,
+                    Ok(crate::broadcaster::ArcOutcome::AcceptedPending(
+                        port.txid().into()
+                    )),
+                    "{legs} leg(s), tracker silent {silent}"
+                );
+            }
+            crate::change_flush::run(pending_watch_job_with(&port, 0.0));
+            port.conn
+                .query_row(
+                    "SELECT seenSource FROM network_seen WHERE txid = ?1",
+                    [port.txid()],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok()
+        };
+        let known = "txn-already-known (code 257)";
+        assert_eq!(
+            latched(&[("RECEIVED", known), ("SEEN_ON_NETWORK", "")]).as_deref(),
+            Some("arcade")
+        );
+        assert_eq!(
+            latched(&[("RECEIVED", known), ("ACCEPTED_BY_NETWORK", known)]),
+            None
+        );
+    }
+
     /// The production watch loop, eviction SQL and delivery loop under a clock that kills the job at 30 s.
     /// One chunk lands, the next POST hangs: all nine remaining outpoints must be counted and parked first.
     #[test]
