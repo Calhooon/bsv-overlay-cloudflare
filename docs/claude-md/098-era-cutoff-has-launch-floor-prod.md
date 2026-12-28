@@ -1,0 +1,6 @@
+## The era cutoff has a launch floor on the prod stack (bsv-low #1159, lane LAUNCH-FLOOR-APP, 2026-11-09)
+
+After the launch the era cutoff (`WRITTEN_OFF_BEFORE_MS`, `WRITTEN_OFF_BEFORE_HEIGHT`) may never move forward: on a render without `LOW_BETA_MARKER` (prod) the one reader of each limb (`routes::written_off_before_ms_env`, `routes::written_off_before_height`, over `logic::era_cutoff_ms` and `logic::era_cutoff_height`) serves the lower of the configured value and `logic::launch_floor` (1,794,257,400,000 ms, 2026-11-09T20:50:00Z; height 974,809), applied after the future-cutoff belt; beta has no floor and an unset var stays unset.
+Every consumer reads that effective pair: the money views' era filter, `/epoch`, `/health`, the BoardView actor's `board_era` stamp and the owed actor's era (`actor_epoch`), so a forward bump changes no answer and re-keys no actor. The clamp can only lower a cutoff, which serves more history, never fewer rows.
+A clamp warns and counts once per isolate per limb (`applayer_era_cutoff_clamped_total`, seeded by the overlay) and `/health` says `cutoffClamped: true` beside the pair (absent otherwise; `/epoch`'s shape unchanged). Pins `-p low-app-layer --lib launch_floor_1159`, `--test launch_floor_1159`, `--test hops_view_sqlite launch_floor_1159`.
+

@@ -1,0 +1,104 @@
+This folder holds the reference sections that used to be in `CLAUDE.md`, one file a section, in their old order.
+The files are the old sections unchanged, byte for byte; `00-head.md` is what stood above the first section.
+Add a new file and its line here; do not add to `CLAUDE.md`.
+
+- The head of the old file: `00-head.md`
+- Architecture: `001-architecture.md`
+- The topic and lookup-service name rule is the reference's (lane NAMES, 2026-11-28): `002-topic-lookup-service-name-rule-reference.md`
+- Two workspaces (bsv-low #553, 2026-10-06): `003-two-workspaces.md`
+- Dependencies: `004-dependencies.md`
+- bsv-rs 0.8.11 (PORT-0811, 2026-11-16): `005-bsv-rs-0-8-11.md`
+- HTTP route set: `006-http-route-set.md`
+- The header-selected submit modes require the operator credential (lane SUBMIT-MODE-OPERATOR, 2026-11-17): `007-header-selected-submit-modes-require-operator.md`
+- Submit verification (reference parity): `008-submit-verification.md`
+- The script door reads the stream (D8, bsv-low #585 door 1; the doors lens fold of 2026-10-09): `009-script-door-reads-stream.md`
+- The proof limb: a body's merkle paths are bounded from the frame (lane INTAKE-BOUND, 2026-11-18; its folds, INTAKE-BOUND-FOLD and INTAKE-BOUND-FOLD-2): `010-proof-limb-body-merkle-paths-are.md`
+- The census reads the stream (bsv-low #366; #585 door 2; the doors lens fold of 2026-10-09): `011-census-reads-stream.md`
+- GASP anchor check (bsv-low #551): `012-gasp-anchor-check.md`
+- The pre-flight probe's stored word (bsv-low #636, #637, #652; lane B-DOOR-3 and its lens fold): `013-pre-flight-probe-stored-word.md`
+- The reorg word is chaintracks' typed chain-event feed (bsv-low #620, the words map's L4; #777, #778): `014-reorg-word-chaintracks-typed-chain-event.md`
+- Terminal admission and confirmed conflicts (bsv-low #602): `015-terminal-admission-confirmed-conflicts.md`
+- An eviction on Arcade's word that names the competitor re-points the hop (bsv-low #1016, lane FIX-1016, 2026-10-31): `016-eviction-arcade-word-names-competitor-re.md`
+- The eviction serves its refusal's class beside its chain word (bsv-low #1019, lane FIX-1019-EVICTION-CLASS, 2026-11-01): `017-eviction-serves-refusal-class-beside-chain.md`
+- The conflict pass holds a void pot (bsv-low #825, B-FLEET-4, 2026-10-23): `018-conflict-pass-holds-void-pot.md`
+- The app layer's verified tip and pass freshness (bsv-low #877, TIP-877-FOLD-2): `019-app-layer-verified-tip-pass-freshness.md`
+- The chain clock's second opinion (bsv-low #1165, lane TIP-SECOND-OPINION, 2026-11-11): `020-chain-clock-second-opinion.md`
+- The engine's chain tracker reads the verified header tip (bsv-low #896, lane ENGINE-TIP-896, 2026-10-25): `021-engine-chain-tracker-reads-verified-header.md`
+- The app layer's scheduled pass is bounded and measured (bsv-low #781, #778, B-FLEET-4, 2026-10-23): `022-app-layer-scheduled-pass-bounded-measured.md`
+- A non-final word is "not now"; a rank below SEEN promotes nothing (bsv-low #836, #845): `023-non-final-word-not-now-rank.md`
+- The owed judgement's three money gaps (bsv-low #770, #861, #649; lane MONEY-OWED, 2026-10-24): `024-owed-judgement-three-money-gaps.md`
+- The retire pass ends a ghost pot (bsv-low #831 half 2, FIX-831-B, 2026-10-22): `025-retire-pass-ends-ghost-pot.md`
+- A late JOIN records its hops (bsv-low #837 with #793, FIX-837, 2026-10-22): `026-late-join-records-hops.md`
+- A found spend gets its verdict latched (bsv-low #986, READ-986 items 2(b), 3 and 5; lane FIX-986, 2026-10-30): `027-found-spend-gets-verdict-latched.md`
+- The actor classifies an unlatched spend from its own facts (bsv-low #997, READ-986 item 2(a), lane FIX-997, 2026-10-30): `028-actor-classifies-unlatched-spend-own-facts.md`
+- The janitor's couriers are paced (bsv-low #834, FIX-834, 2026-10-22): `029-janitor-couriers-are-paced.md`
+- BananaBlocks is the second capable rung where WoC stood alone (bsv-low #868, lane COURIER-RUNG, 2026-10-24): `030-bananablocks-second-capable-rung-where-woc.md`
+- A faulted submit leaves one head (bsv-low #559, lens fold and three delta folds of 2026-10-07): `031-faulted-submit-leaves-head.md`
+- A held pot with no index row is recorded at its spend (bsv-low #936, lane FIX-936-POT-ROWS-LEFT, 2026-10-30): `032-held-pot-with-no-index-row.md`
+- The dead letters (bsv-low #576, its lens fold, delta fold and delta-2 fold of 2026-10-08): `033-dead-letters.md`
+- The queued BEEF in R2 (bsv-low #585, door 3, 2026-10-09): `034-queued-beef-r2.md`
+- The dry-run option (bsv-low #530 E1, zanaadu-v2 #314): `035-dry-run-option.md`
+- The managers' abort (bsv-low #558): `036-managers-abort.md`
+- The Worker's sync table names every registrable topic (lane SYNC-ENTRIES, 2026-11-27): `037-worker-sync-table-names-every-registrable.md`
+- Progress under the per-peer sync budget (bsv-low #552): `038-progress-under-per-peer-sync-budget.md`
+- Deferred graphs (bsv-low #555, measured as #582): `039-deferred-graphs.md`
+- The stored-rows reader (bsv-low #585, E585-land; the land fold-6): `040-stored-rows-reader.md`
+- The app layer's mirrored counters (bsv-low #625, #626, #628): `041-app-layer-mirrored-counters.md`
+- The hot passes' D1 reads (bsv-low #643, #644, #645, W1.6): `042-hot-passes-d1-reads.md`
+- The records door: a no-op stands only on a valid row; a sweep's game is its hop's (bsv-low #798, #663, MONEY-DOOR, 2026-10-24): `043-records-door-no-op-stands-only.md`
+- The secrets check: a pre-push door and a tree scan (lane SECRETS-CHECK, 2026-11-17): `044-secrets-check-pre-push-door-tree.md`
+- The two lines: every change is born on `beta`; two checks hold it (lane BETA-LINE, 2026-11-27): `045-two-lines-every-change-born-beta.md`
+- The dependency policy check (lane DENY-CHECK, 2026-12-09): `046-dependency-policy-check.md`
+- Storage ownership (bsv-low #474): `047-storage-ownership.md`
+- Testing: `048-testing.md`
+- Parity harness: `049-parity-harness.md`
+- End-to-end: `050-end-end.md`
+- Deployment: `051-deployment.md`
+- Derived lookup tables are the write's: `052-derived-lookup-tables-are-write.md`
+- The owed belt asks the chain explorers (bsv-low #893 section 5, lane D2-OWED-BELT, 2026-10-25): `053-owed-belt-asks-chain-explorers.md`
+- The owed backfill runs once behind a stamp, on the scheduled pass (bsv-low #893 section 6.1, lane D2-OWED-BACKFILL, 2026-10-25): `054-owed-backfill-runs-once-behind-stamp.md`
+- The money lens's folds (D2-OWED-FOLD, 2026-10-25): `055-money-lens-folds.md`
+- The delta lens's folds (D2-OWED-FOLD-2, 2026-10-25): `056-delta-lens-folds.md`
+- The second delta lens's folds (D2-OWED-FOLD-4, 2026-10-26): `057-second-delta-lens-folds.md`
+- The third delta lens's folds (D2-OWED-FOLD-5, 2026-10-26): `058-third-delta-lens-folds.md`
+- The fourth delta lens's folds (D2-OWED-FOLD-6, 2026-10-26): `059-fourth-delta-lens-folds.md`
+- The evictions made before the writer get their evidence (D2-OWED-FOLD-8, 2026-10-26): `060-evictions-made-before-writer-get-their.md`
+- A released hop's verified marker binds its seat (bsv-low #893's first live finding, lane D2-OWED-HOME-MARKER, 2026-10-26): `061-released-hop-verified-marker-binds-seat.md`
+- The owed events ride a queue; the judge runs only from its consumer (bsv-low #911, lane D2-ACTOR-A, 2026-10-27): `062-owed-events-ride-queue-judge-runs.md`
+- The owed actor per identity (bsv-low #912, lane D2-ACTOR-B, 2026-10-27): `063-owed-actor-per-identity.md`
+- Every owed frame's publisher calls the actor directly; one visible sample an event (bsv-low #952, lane D2-ACTOR-D, 2026-10-28): `064-every-owed-frame-publisher-calls-actor.md`
+- The consumer delivers a batch's identities at once; Phase C's concurrency (bsv-low #952 under #912, lane FIX-952-PHASE-C, 2026-10-29): `065-consumer-delivers-batch-identities-once-phase.md`
+- The sixth delta lens's folds (D2-ACTOR-B-FOLD-11, bsv-low #954, #955, #957; 2026-10-29): `066-sixth-delta-lens-folds.md`
+- The seventh delta lens's folds (D2-ACTOR-B-FOLD-12, bsv-low #956, #954; 2026-10-29): `067-seventh-delta-lens-folds.md`
+- The reconcile judges D1 fresh; D1 re-judged after a judge-version move (D2-ACTOR-B-FOLD-13, bsv-low #958; 2026-10-29): `068-reconcile-judges-d1-fresh-d1-re.md`
+- The warm apply is one D1 read; the apply's stages served (D2-ACTOR-B-FOLD-14, bsv-low #954 item 9; 2026-10-29): `069-warm-apply-d1-read-apply-stages.md`
+- The reconcile compares fresh with fresh; the alarm's phases bounded by calls (D2-ACTOR-B-FOLD-15, bsv-low #958; 2026-10-29): `070-reconcile-compares-fresh-with-fresh-alarm.md`
+- A start mark never holds a judge disagreement; the drain in the alarm's bound (D2-ACTOR-B-FOLD-16, bsv-low #958; 2026-10-29): `071-start-mark-never-holds-judge-disagreement.md`
+- The mined class is sampled at the actor's apply of the MINED word (FIX-974, bsv-low #974; L53's S3; 2026-10-29): `072-mined-class-sampled-actor-apply-mined.md`
+- The actor's judge stage in Phase C is the derivation; the unapplied figure is the actor's (FIX-983, FIX-982; bsv-low #983, #982 under #912; Wave E row E3, 2026-10-30): `073-actor-judge-stage-phase-c-derivation.md`
+- A courier-bytes payout waits on its sweep's block at the hop (FIX-988, bsv-low #988; L54's S3, 2026-10-30): `074-courier-bytes-payout-waits-sweep-block.md`
+- Every first-party push to a seat goes through ONE gate (bsv-low #989, lane FIX-989, L54's S2, 2026-10-30): `075-every-first-party-push-seat-goes.md`
+- The gate serves the sender bucket first come, first served (bsv-low #1002, lane FIX-1002, L55's S3, 2026-10-30): `076-gate-serves-sender-bucket-first-come.md`
+- The push gate's hold ends on a new kind or after two windows (bsv-low #1017, lane FIX-1017-PUSH-HOLD, L56's S3, 2026-10-31): `077-push-gate-hold-ends-new-kind.md`
+- The operator's compare judges D1 fresh; the fleet compare is a standing surface (FIX-986-COMPARE-2, bsv-low #986; READ-986 items 1 and 4, 2026-10-30): `078-operator-compare-judges-d1-fresh-fleet.md`
+- The fleet compare re-reads a difference after the actor's visibility window (FIX-1046, bsv-low #1046; L58's fold, record 1777, 2026-11-01): `079-fleet-compare-re-reads-difference-after.md`
+- A partial compare: one ceiling, a keyset lap, laps read zero (FIX-1056 and its folds, bsv-low #1056, PR 270, 2026-11-02): `080-partial-compare-ceiling-keyset-lap-laps.md`
+- A re-judge keeps an unasked row's belt date (FIX-1018, bsv-low #1018; L56's S4, 2026-10-31): `081-re-judge-keeps-unasked-row-belt.md`
+- The frame and the direct call carry the writer's row (D2-ACTOR-F, bsv-low #959, 2026-10-31): `082-frame-direct-call-carry-writer-row.md`
+- A reorg keeps the belt's find of a spend in the record (bsv-low #1027, lane FIX-1027-BELT-FIND-RECORD, 2026-10-31): `083-reorg-keeps-belt-find-spend-record.md`
+- Every writer of the actor's families marks and frames (bsv-low #1010, lane FIX-1010-MARKS, 2026-10-31): `084-every-writer-actor-families-marks-frames.md`
+- The direct pass reads its marks in one batch; warmth lasts a day; the bars name the read path (FIX-959, bsv-low #959, the (b) rows; 2026-10-31): `085-direct-pass-reads-marks-batch-warmth.md`
+- The consumer batch ingests its frames at once and reads its plans in one batch (FIX-954, bsv-low #954; 2026-11-02): `086-consumer-batch-ingests-frames-once-reads.md`
+- A word the reorg clear left standing keeps its confirmation; the TTL sweep marks the memos a judge reads (FIX-1042, bsv-low #1042; 2026-11-01): `087-word-reorg-clear-left-standing-keeps.md`
+- The public /spent-any read writes nothing a judgement reads (FIX-1043, bsv-low #1043; 2026-11-02): `088-public-spent-any-read-writes-nothing.md`
+- The tombstone keeps the deepest reach inside the grace; one truth for the clear and its complement; the sweep notes what a judge reads (FIX-1044, bsv-low #1044; 2026-11-02): `089-tombstone-keeps-deepest-reach-inside-grace.md`
+- The direct apply's read cost: the closure carried, the held-BEEF skip, the statements ring; CHAINTRACKS asked live as main does (bsv-low #1031 with #959 (b) and #954, lane D2-ACTOR-G-CUT, 2026-11-01): `090-direct-apply-read-cost-closure-carried.md`
+- A swept hop's landing wait; the belt re-asks a young miss on its next tick (bsv-low #1049, lanes FIX-1049 and FIX-1049-FOLD-1, 2026-11-02): `091-swept-hop-landing-wait-belt-re.md`
+- PR 264's LOWs on the landing wait and the young re-ask, every one pinned or bounded (bsv-low #1057, lane FIX-1057, 2026-11-02): `092-pr-264-lows-landing-wait-young.md`
+- A pot spend that pays a seat's home is owed to its marker's identity (bsv-low #1137, lane OWED-1137, 2026-11-06): `093-pot-spend-pays-seat-home-owed.md`
+- A write of a pot's row tells every seat the judge can bind to it (bsv-low #1282, lane SEAT-MARK-1282, 2026-12-25): `094-write-pot-row-tells-every-seat.md`
+- A filed sweep's verified proof in `pot_beefs` is the index's proof of the hop's spend (bsv-low #1173, lane OWED-1173-FIX, 2026-11-11): `095-filed-sweep-verified-proof-pot-beefs.md`
+- A spender's bytes the index names are never swept by age; the store has a ceiling (bsv-low #1184, lanes OWED-1184-FIX, OWED-1184-FOLD and OWED-1184-FOLD-2, 2026-11-12): `096-spender-bytes-index-names-are-never.md`
+- The index backfills the marker rows of the hops it holds (bsv-low #1146, lane MARKER-BACKFILL, 2026-11-09): `097-index-backfills-marker-rows-hops-holds.md`
+- The era cutoff has a launch floor on the prod stack (bsv-low #1159, lane LAUNCH-FLOOR-APP, 2026-11-09): `098-era-cutoff-has-launch-floor-prod.md`
+- The mainnet fan-out holds an advertisement to the SHIP admission rule (lane FANOUT-0811 and its two folds, 2026-11-16): `099-mainnet-fan-out-holds-advertisement-ship.md`
