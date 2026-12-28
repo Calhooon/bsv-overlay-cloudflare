@@ -3090,6 +3090,9 @@ impl ChainProofFetcher {
     /// in turn — bounded by [`ANCESTRY_MAX_TXS`] / [`ANCESTRY_MAX_DEPTH`],
     /// assembled and VALIDATED by [`assemble_ancestry_beef`]. Err names the
     /// first thing the couriers could not serve; nothing partial is returned.
+    /// An ancestry holding a transaction of the unlisted form
+    /// (`overlay_engine::unlisted_form`) with no verified path is an Err too:
+    /// the route answers it as any ancestry it cannot serve.
     pub(crate) async fn assemble_unmined_beef(&self, txid: &str) -> Result<Vec<u8>, String> {
         let subject = txid.to_ascii_lowercase();
         let mut entries: Vec<AncestryEntry> = Vec::new();
@@ -3115,6 +3118,8 @@ impl ChainProofFetcher {
                 .fetch_raw_hex(&id)
                 .await
                 .map_err(|e| format!("{id}: raw unavailable via the couriers ({e:?})"))?;
+            let of_the_form = hex::decode(&raw_hex)
+                .is_ok_and(|raw| overlay_engine::unlisted_form::is_unlisted_form(&raw));
             // An ancestor of exactly 64 bytes is never closed by a proof (the
             // size of a merkle inner node, CVE-2017-12842; bsv-rs 0.8.15,
             // GHSA-jjhc-7hvh-c3hm): its path is not asked for, it is carried
@@ -3130,6 +3135,11 @@ impl ChainProofFetcher {
                     .map_err(|e| format!("{id}: proof read fault ({e})"))?
             };
             let closes_branch = bump.is_some();
+            if of_the_form && !closes_branch {
+                return Err(format!(
+                    "{id}: a transaction of this form is served only with its merkle path (GHSA-hv77-8rpq-h6j9)"
+                ));
+            }
             entries.push((id.clone(), raw_hex.clone(), bump));
             if !closes_branch {
                 for src in raw_input_txids(&raw_hex)? {
@@ -12169,6 +12179,91 @@ pub(crate) mod tests {
         // an unknown subject is refused
         assert!(assemble_ancestry_beef(&"00".repeat(32), &entries).is_err());
         assert!(raw_input_txids("zz").is_err());
+    }
+
+    /// `/beef-any`'s unmined branch (`assemble_unmined_beef`): an ancestry holding a transaction of the unlisted form
+    /// with no verified path is not served, as the subject or as an ancestor; an ordinary one, and one whose ancestor
+    /// of the form carries its verified path, is served as `assemble_ancestry_beef` writes it.
+    #[tokio::test]
+    async fn form_w2_an_unmined_ancestry_of_the_unlisted_form_is_not_served() {
+        let tx_of = |source: &str, lock: &[u8]| {
+            let mut tx = Transaction::new();
+            let mut input = bsv_rs::transaction::TransactionInput::new(source.to_string(), 0);
+            input.unlocking_script =
+                Some(bsv_rs::script::UnlockingScript::from_binary(&[0x51]).unwrap());
+            tx.inputs.push(input);
+            tx.outputs.push(bsv_rs::transaction::TransactionOutput::new(
+                1,
+                bsv_rs::script::LockingScript::from_binary(lock).unwrap(),
+            ));
+            tx
+        };
+        let form = &overlay_engine::unlisted_form::UNLISTED_FORM_PREFIX;
+        // (the grandparent's lock, the parent's, the subject's), and whether the parent is proven too
+        for (locks, parent_proven, served) in [
+            ([&[0x51][..], &[0x51], &[0x51]], false, true),
+            ([&[0x51], &[0x51], form], false, false),
+            ([&[0x51], form, &[0x51]], false, false),
+            ([&[0x51], form, &[0x51]], true, true),
+            ([form, &[0x51], &[0x51]], false, true),
+        ] {
+            let grandparent = tx_of(&"11".repeat(32), locks[0]);
+            let parent = tx_of(&grandparent.id(), locks[1]);
+            let subject = tx_of(&parent.id(), locks[2]);
+            let fetcher = ChainProofFetcher::new(None)
+                .with_sources(ProofSources::parse("bitails,woc,bananablocks"));
+            let bump = |tx: &Transaction| single_tx_bump(&tx.id(), 900_000).to_hex();
+            let mut entries: Vec<AncestryEntry> = vec![(subject.id(), subject.to_hex(), None)];
+            entries.push((
+                parent.id(),
+                parent.to_hex(),
+                parent_proven.then(|| bump(&parent)),
+            ));
+            if !parent_proven {
+                entries.push((
+                    grandparent.id(),
+                    grandparent.to_hex(),
+                    Some(bump(&grandparent)),
+                ));
+            }
+            TEST_HTTP_RESPONSES.with(|r| {
+                let mut r = r.borrow_mut();
+                r.clear();
+                for (id, raw, _) in &entries {
+                    r.insert(
+                        format!("{DEFAULT_WOC_BASE}/tx/{id}/hex"),
+                        (200, raw.clone()),
+                    );
+                }
+            });
+            // The couriers' verified answers, as the ladder remembers them.
+            for (id, _, bump) in &entries[1..] {
+                fetcher.proof_memo.borrow_mut().insert(
+                    id.clone(),
+                    ProofMemo {
+                        outcome: Ok(bump.clone()),
+                        exhaustive: true,
+                    },
+                );
+            }
+            let answer = fetcher.assemble_unmined_beef(&subject.id()).await;
+            if served {
+                let expected = assemble_ancestry_beef(&subject.id(), &entries).unwrap();
+                assert_eq!(answer, Ok(expected), "{locks:?}");
+            } else {
+                let e = answer.expect_err("not served");
+                assert!(e.contains("served only with its merkle path"), "{e}");
+            }
+        }
+        // The route answers an Err of the assembly as an ancestry it cannot serve: a 404.
+        let src = include_str!("routes.rs");
+        let arm = &src[src
+            .find("fetcher.assemble_unmined_beef(&txid).await")
+            .unwrap()..];
+        let arm = &arm[arm.find("Err(e) =>").unwrap()..];
+        assert!(
+            arm[..arm.find("404,").unwrap()].contains("ancestry not resolvable via the couriers")
+        );
     }
 
     // ── bsv-low #986 (READ-986 item 2(b), FIX-986): every pass latches the VERDICT GROUP from the held bytes ──
