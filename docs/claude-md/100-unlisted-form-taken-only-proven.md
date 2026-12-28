@@ -16,22 +16,25 @@
 | the tracker did not answer | "not now" | 503, retryable | `AnchorUnavailable`: held, asked again |
 | not proven, from our own stored row | | | `AnchorUnavailable`, naming the transaction and the stored output |
 
-At the Worker the "not now" is `engine_error_status` 503 with the retryable body (`engine_error_answer`). It does not carry the code `walk-could-not-run`: `ef_deferred::settle_answer` reads that code as the final answer of a deferred job. `queue::replay_error_class` is `NotNow`; the submit reason is `walk_could_not_run`.
+At the Worker every door answers from one function, `routes::engine_error_answer`: the refusal is 400 with `code` `ERR_UNLISTED_FORM`, the "not now" 503 with the retryable body; the gated door adds what the request did to the message. The "not now" does not carry the code `walk-could-not-run`: `ef_deferred::settle_answer` reads that code as the final answer of a deferred job. `queue::replay_error_class` is `NotNow`; the submit reason is `walk_could_not_run`.
 
 An engine with no chain tracker refuses even one that carries a path.
 
-**The three Worker sites** (they take bytes the engine has not read yet, or never reads).
-- THE GATED SUBMIT (`routes::submit_parts`): `form_first` asks the engine's question of the submitted body before the arm's one read of it (`ef::GatedRead::of`), and of the completed body before that is read again, whatever the script policy, after the frame's limbs. So before the conversion to Extended Format, the deferral, the door's "not yet" and the broadcast. Refusal: 400 with `code` `ERR_UNLISTED_FORM` (reason `invalid_proof`; a deferred job settles on it). The chain tracker did not answer: 503 retryable, no code (reason `walk_could_not_run`; the job runs again). A courier's raw source merged into the body carries no path, so one of the form is refused until the sender presents its path.
+**The Worker asks at sites of its own.**
+- THE GATED SUBMIT (`routes::submit_parts`): `form_first` asks the engine's question of the submitted body before the arm's one read of it (`ef::GatedRead::of`), and `completed_first` asks it of the completed body before that is read again, whatever the script policy, after the frame's limbs. So before the conversion to Extended Format, the deferral, the door's "not yet" and the broadcast. Refusal: 400 with `code` `ERR_UNLISTED_FORM` (reason `invalid_proof`; a deferred job settles on it). The chain tracker did not answer: 503 retryable, no code (reason `walk_could_not_run`; the job runs again). A courier's raw source merged into the body carries no path, so one of the form is refused until the sender presents its path, and the answer names it as "a source this body does not carry". This holds for a MINED one too: an honest body whose missing parent is a mined transaction of the form is a final 400, and the remedy is to present that parent with its merkle path.
 - THE MINED CLAIM of a subject of the form (`routes::mined_claim_body`): admitted alone with the one path whose root was accepted, where any other mined claim has its subject's path stripped (`ef::strip_subject_bump`, unchanged). The engine asks that root again before it writes.
-- `/beef-any`, unmined (`ChainProofFetcher::assemble_unmined_beef`): an ancestry holding one with no verified path is the route's 404. A SPENDER'S BYTES from a courier (`proof_fetcher::store_spender_raw`): stored only with a verified path; without one nothing is written and `spender_bytes` does not count it (the discovery pass still writes and counts its pointer; the confirmation pass writes no verdict and no facts for that row, and asks again on a later pass).
+- `/beef-any`, unmined (`ChainProofFetcher::assemble_unmined_beef`): an ancestry holding one with no verified path is the route's 404. A SPENDER'S BYTES from a courier (`proof_fetcher::store_spender_raw`): stored only with a verified path; without one nothing is written and `spender_bytes` does not count it. The discovery pass still writes and counts its pointer. The confirmation pass's bytes step (`store_one_spenders_bytes`), where it holds no path for a confirmed spender of the form, asks the proof ladder for it (every rung) in that spender's one place of the pass and on the pass's own budget, and stores the bytes with it; with none to be had the row is asked for again on a later pass.
+- THE REBROADCAST BACKSTOP (`proof_fetcher::rebroadcast_absent_admitted`): a stored row holding one it would post, or one whose entry carries no path, is not posted. It is counted failed and recorded as an attempt (`unlisted-form`), its txid in the log.
+
+**A measure that does not ask.** The readiness census (`submit_census`) converts an ungated body in memory before the engine is asked, so it may count a body of the form as ready. It is a count only: nothing of that conversion is stored or sent, and the engine's own question answers the submit.
 
 **The pins.**
 - `unlisted_form::tests::form_a_*`, `form_b_*`, `form_c_*`: the predicate, the scan against the parse, the stop at the first.
 - `crates/overlay-engine/tests/unlisted_form.rs`: `form_e1_a` to `form_e1_e`, the submit.
 - `crates/overlay-integration-tests/tests/gasp_topic_manager.rs`: `form_e1_f`, a carried predecessor; `form_e2_a` to `form_e2_e`, the anchor; `form_e2_f`, our own stored row; `form_e2_g`, the limb first.
-- `crates/overlay-cloudflare/src/routes.rs`: `form_w_the_not_now_is_retried_and_the_refusal_is_final`.
-- `crates/overlay-cloudflare/src/unlisted_form_tests.rs`: `form_w1_a` to `form_w1_e`, the gated submit and the mined claim.
-- `crates/overlay-cloudflare/src/proof_fetcher.rs`: `form_w2_*`, `/beef-any`; `form_w3_*`, a spender's bytes.
+- `crates/overlay-cloudflare/src/routes.rs`: `form_w_the_not_now_is_retried_and_the_refusal_is_final`, which runs `engine_error_answer`.
+- `crates/overlay-cloudflare/src/unlisted_form_tests.rs`: `form_w1_a` to `form_w1_g`, the gated submit, its completed body and the mined claim.
+- `crates/overlay-cloudflare/src/proof_fetcher.rs`: `form_w2_*`, `/beef-any`; `form_w3_*`, a spender's bytes; `form_w4_*`, the rebroadcast backstop.
 
 ```bash
 cargo test -p bsv-overlay-engine --features memory-storage form_
