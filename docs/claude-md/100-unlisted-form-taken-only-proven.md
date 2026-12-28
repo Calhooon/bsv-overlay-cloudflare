@@ -26,6 +26,8 @@ An engine with no chain tracker refuses even one that carries a path.
 - `/beef-any`, unmined (`ChainProofFetcher::assemble_unmined_beef`): an ancestry holding one with no verified path is the route's 404. A SPENDER'S BYTES from a courier (`proof_fetcher::store_spender_raw`): stored only with a verified path; without one nothing is written and `spender_bytes` does not count it. The discovery pass still writes and counts its pointer. The confirmation pass's bytes step (`store_one_spenders_bytes`), where it holds no path for a confirmed spender of the form, asks the proof ladder for it (every rung) in that spender's one place of the pass and on the pass's own budget, and stores the bytes with it; with none to be had the row is asked for again on a later pass.
 - THE REBROADCAST BACKSTOP (`proof_fetcher::rebroadcast_absent_admitted`): a stored row holding one it would post, or one whose entry carries no path, is not posted. It is counted failed and recorded as an attempt (`unlisted-form`), its txid in the log.
 
+**The discovery crate asks at two sites**, each handed one raw transaction and no merkle path, so by the predicate alone (`is_unlisted_form`). `pot::p2pkh_input_signed` answers `false` for every input of a spending transaction of the form, before the interpreter is built. `potrefund::parse_potrefund_marker` answers `None` for a marker whose embedded refund is of the form: the topic manager does not admit it, the lookup service writes no row, the `potrefund` filing answers `not_a_marker` and the handfile batch `handfile_payload_not_a_marker`. A row already stored is read as before.
+
 **A measure that does not ask.** The readiness census (`submit_census`) converts an ungated body in memory before the engine is asked, so it may count a body of the form as ready. It is a count only: nothing of that conversion is stored or sent, and the engine's own question answers the submit.
 
 **The pins.**
@@ -35,9 +37,12 @@ An engine with no chain tracker refuses even one that carries a path.
 - `crates/overlay-cloudflare/src/routes.rs`: `form_w_the_not_now_is_retried_and_the_refusal_is_final`, which runs `engine_error_answer`.
 - `crates/overlay-cloudflare/src/unlisted_form_tests.rs`: `form_w1_a` to `form_w1_l`, the gated submit, its completed body with the paths the ladder finds, and the mined claim.
 - `crates/overlay-cloudflare/src/proof_fetcher.rs`: `form_w1_the_ladder_*`, no path told from no answer; `form_w2_*`, `/beef-any`; `form_w3_*`, a spender's bytes; `form_w4_*`, the rebroadcast backstop.
+- `crates/overlay-discovery`: `form_e3_*` (`pot/covenant.rs`) and `form_e4_*` (`potrefund/mod.rs`); `crates/low-app-layer`: `form_e4_*`, the filing (`record_post.rs`) and the batch (`handfile.rs`).
 
 ```bash
 cargo test -p bsv-overlay-engine --features memory-storage form_
 cargo test -p overlay-integration-tests --test gasp_topic_manager form_
+cargo test -p bsv-overlay-discovery --lib form_
 cargo test --manifest-path workers/Cargo.toml -p bsv-overlay-cloudflare --lib form_w
+cargo test --manifest-path workers/Cargo.toml -p low-app-layer --lib form_e4
 ```
