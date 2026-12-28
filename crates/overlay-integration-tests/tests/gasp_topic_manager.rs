@@ -12955,6 +12955,140 @@ async fn e657_c_a_spend_notify_fault_keeps_the_coin_and_the_replay_reapplies_who
 // carried predecessor at the door, and the anchor check.
 // ============================================================================
 
+// Four nodes over `OP_1` coins, every unproven spend valid: 0 a proven funding
+// of two coins; 1 of the form (its marker output 0, a coin at 1) spending 0.0;
+// 2 spending 1.1; 3 an honest spend of 0.1.
+fn form_nodes(form_proof: impl Fn(&str) -> Option<String>) -> Vec<GASPNode> {
+    let coin = |sats| TransactionOutput::new(sats, LockingScript::from_hex("51").unwrap());
+    let marker = TransactionOutput::new(
+        0,
+        LockingScript::from_binary(&bsv_overlay_engine::unlisted_form::UNLISTED_FORM_PREFIX)
+            .unwrap(),
+    );
+    let tx = |input: TransactionInput, outputs: Vec<TransactionOutput>| {
+        let mut tx = Transaction::new();
+        tx.inputs.push(input);
+        tx.outputs = outputs;
+        tx
+    };
+    let funding = tx(coinbase_input(), vec![coin(1000), coin(1000)]);
+    let form = tx(spending(funding.id(), 0), vec![marker, coin(900)]);
+    let child = tx(spending(form.id(), 1), vec![coin(800)]);
+    let beside = tx(spending(funding.id(), 1), vec![coin(900)]);
+    vec![
+        node_of(&funding, 0, Some(honest_proof(&funding.id(), 100))),
+        node_of(&form, 0, form_proof(&form.id())),
+        node_of(&child, 0, None),
+        node_of(&beside, 0, None),
+    ]
+}
+
+// One sync of `listed` (the honest node 3 always last), with the script switch
+// as given: the counts, the cursor, and which nodes the store holds.
+async fn form_sync(
+    nodes: &[GASPNode],
+    listed: usize,
+    scripts: bool,
+    tracker: &KnownRoots,
+    store: &Rc<MemoryStorage>,
+) -> (u64, u64, Vec<bool>) {
+    let mut engine = Engine::with_chain_tracker(
+        HashMap::from([(
+            TOPIC.to_string(),
+            Box::new(AdmitsOutputZero(Rc::new(
+                RefCell::new(HeadState::default()),
+            ))) as Box<dyn TopicManager>,
+        )]),
+        HashMap::new(),
+        Box::new(store.clone()),
+        None,
+        None,
+        Some(Box::new(tracker.clone())),
+        EngineConfig {
+            sync_configuration: HashMap::from([(
+                TOPIC.to_string(),
+                SyncTarget::Peers(vec!["mock://head-chain".to_string()]),
+            )]),
+            ..Default::default()
+        },
+    );
+    engine.set_script_verification(scripts);
+    engine.set_gasp_remote_factory(Box::new(RecordingRemote::new(nodes, &[listed, 3])));
+    let result = engine.start_gasp_sync().await.unwrap();
+    let mut held = Vec::new();
+    for node in nodes {
+        held.push(
+            !store
+                .find_outputs_for_transaction(&node_txid(node), false)
+                .await
+                .unwrap()
+                .is_empty(),
+        );
+    }
+    (
+        result.topics_synced[TOPIC].discarded_graphs,
+        store
+            .get_last_interaction("mock://head-chain", TOPIC)
+            .await
+            .unwrap(),
+        held,
+    )
+}
+
+// A peer serves a graph rooted in an unproven transaction of the form, and one
+// whose unproven root spends it, each before an honest graph. The graph is
+// dropped and counted, the cursor moves past it, the honest graph is admitted;
+// the script switch on and off, with no path and with an invented one. With
+// the check at the finalize submits alone the graph would "not land" and the
+// cursor would stay below it.
+#[tokio::test]
+async fn form_e2_a_the_anchor_drops_such_a_graph_and_the_cursor_moves_on() {
+    let (_logs, _guard) = capture_logs();
+    let invented = |txid: &str| Some(fabricated_proof(txid, 150));
+    for scripts in [true, false] {
+        for listed in [1, 2] {
+            for path in [false, true] {
+                let nodes = form_nodes(|txid| path.then(|| invented(txid)).flatten());
+                // Node 1's invented root is not one the tracker holds.
+                let tracker = KnownRoots::of(&nodes[..1]);
+                let store = Rc::new(MemoryStorage::new());
+                let (discarded, cursor, held) =
+                    form_sync(&nodes, listed, scripts, &tracker, &store).await;
+                // The funding is held by the honest graph, which carries it.
+                assert_eq!(
+                    (discarded, cursor, held),
+                    (1, 2, vec![true, false, false, true]),
+                    "scripts {scripts} listed {listed} path {path}"
+                );
+            }
+        }
+    }
+}
+
+// The same graphs, the form proven by a root the tracker holds: admitted. And
+// a tracker that does not answer: nothing refused, the cursor held, the next
+// sync admits them.
+#[tokio::test]
+async fn form_e2_b_a_proven_one_is_admitted_and_a_silent_tracker_is_asked_again() {
+    let (_logs, _guard) = capture_logs();
+    for scripts in [true, false] {
+        for listed in [1usize, 2] {
+            let nodes = form_nodes(|txid| Some(honest_proof(txid, 150)));
+            let tracker = KnownRoots::of(&nodes);
+            let store = Rc::new(MemoryStorage::new());
+            *tracker.down.lock().unwrap() = true;
+            let (discarded, cursor, held) =
+                form_sync(&nodes, listed, scripts, &tracker, &store).await;
+            assert_eq!((discarded, cursor, held), (0, 0, vec![false; 4]));
+            *tracker.down.lock().unwrap() = false;
+            let (discarded, cursor, held) =
+                form_sync(&nodes, listed, scripts, &tracker, &store).await;
+            assert_eq!((discarded, cursor), (0, 2), "scripts {scripts}");
+            assert!(held[listed] && held[3], "scripts {scripts}: {held:?}");
+        }
+    }
+}
+
 // A head chain whose head 1 is of the form, carried unproven under head 2: the
 // door would land head 1 first (`e1d_fold_m1_a`). Neither lands: the held
 // genesis stays the one unspent head, nothing else is recorded.
