@@ -1596,6 +1596,20 @@ pub(crate) mod tests {
         );
     }
 
+    /// The batch signs whatever refund it carries: the two batches differ in the refund's first output's script alone.
+    #[test]
+    fn form_e4_a_batch_whose_refund_is_of_the_form_holds_a_payload_that_is_not_a_marker() {
+        use crate::record_post::tests::{junk_refund_raw, unlisted_form_refund_raw};
+        let mut hand = Hand::new(11);
+        hand.refund_raw = junk_refund_raw(&hand.pot_txid, hand.pot_vout);
+        verify_handfile(&hand.body(), &hand.poster()).expect("an ordinary refund is a batch");
+        hand.refund_raw = unlisted_form_refund_raw(&hand.pot_txid, hand.pot_vout);
+        assert_eq!(
+            verify_handfile(&hand.body(), &hand.poster()).unwrap_err(),
+            RecordRefusal::HandfilePayloadNotAMarker
+        );
+    }
+
     #[test]
     fn fastc_e_the_digest_binds_the_hop_txid_and_the_order_and_is_the_batch_key() {
         let hand = Hand::new(13);

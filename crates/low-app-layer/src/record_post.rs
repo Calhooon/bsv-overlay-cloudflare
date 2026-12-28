@@ -2742,6 +2742,15 @@ pub(crate) mod tests {
     /// A one-input tx spending `pot:vout` — the OLD test's junk shape (input 0
     /// names the pot and nothing else is true of it).
     pub(crate) fn junk_refund_raw(pot_txid: &[u8; 32], vout: u32) -> Vec<u8> {
+        refund_raw_paying(pot_txid, vout, "51")
+    }
+    /// [`junk_refund_raw`] with its first output's script of the unlisted form.
+    pub(crate) fn unlisted_form_refund_raw(pot_txid: &[u8; 32], vout: u32) -> Vec<u8> {
+        let raw = refund_raw_paying(pot_txid, vout, "006a046366747851");
+        assert!(overlay_engine::unlisted_form::is_unlisted_form(&raw));
+        raw
+    }
+    fn refund_raw_paying(pot_txid: &[u8; 32], vout: u32, first_output_hex: &str) -> Vec<u8> {
         let mut tx = bsv_rs::transaction::Transaction::new();
         tx.add_input(bsv_rs::transaction::TransactionInput {
             source_txid: Some(hex::encode(pot_txid)),
@@ -2753,7 +2762,7 @@ pub(crate) mod tests {
         .unwrap();
         tx.add_output(bsv_rs::transaction::TransactionOutput {
             satoshis: Some(1_000),
-            locking_script: bsv_rs::script::LockingScript::from_hex("51").unwrap(),
+            locking_script: bsv_rs::script::LockingScript::from_hex(first_output_hex).unwrap(),
             change: false,
         })
         .unwrap();
@@ -3441,6 +3450,28 @@ pub(crate) mod tests {
         assert_eq!(
             verify_record_post(RecordKind::Potparty, &s, &id_lc).unwrap_err(),
             RecordRefusal::NotAMarker
+        );
+    }
+
+    /// Signed by the filer and spending the pot, each differs from the other in the first output's script alone.
+    #[test]
+    fn form_e4_a_potrefund_filing_of_a_refund_of_the_form_is_not_a_marker() {
+        let w = wallet(3);
+        let id_lc = hex::encode(identity(&w));
+        let gid = [0x44u8; 32];
+        let filed = |raw: &[u8]| {
+            verify_record_post(
+                RecordKind::Potrefund,
+                &potrefund_script(&w, &gid, raw),
+                &id_lc,
+            )
+        };
+        filed(&junk_refund_raw(&POT_TXID, 0)).expect("an ordinary refund files");
+        let refusal = filed(&unlisted_form_refund_raw(&POT_TXID, 0)).unwrap_err();
+        assert_eq!(refusal, RecordRefusal::NotAMarker);
+        assert_eq!(
+            refusal.as_str(),
+            "the script is not a marker of this kind"
         );
     }
 

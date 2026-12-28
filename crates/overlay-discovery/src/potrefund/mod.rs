@@ -19,6 +19,10 @@
 //! back verbatim. A client that cares about authenticity parses and
 //! verifies the refund tx itself; the overlay only preserves the bytes.
 //!
+//! One test is made of the embedded transaction: one of the unlisted form
+//! (`overlay_engine::unlisted_form::is_unlisted_form`) is not a marker's
+//! refund, since a marker carries no merkle path beside it.
+//!
 //! # Marker wire format (`LOW/potrefund/v1`)
 //!
 //! `OP_FALSE OP_RETURN` (0x00 0x6a) followed by EXACTLY SEVEN minimal data
@@ -41,7 +45,7 @@
 //! exact fixed-field lengths + a non-empty, capped `refundRawHex` + a
 //! DER-ranged `sig`) and extracts the fields. Wrong tag / wrong lengths /
 //! missing or extra pushes / a truncated push / an empty or oversized
-//! refund → `None` (not a potrefund marker).
+//! refund / a refund of the unlisted form → `None` (not a potrefund marker).
 //!
 //! # Lookup (`ls_potrefund`)
 //!
@@ -64,6 +68,8 @@
 //!   "potVout": 0, "refundRawHex": "<hex>", "sigHex": "<hex>",
 //!   "txid": "<hex>", "outputIndex": 0, "createdAt": 1234567890}]
 //! ```
+
+use overlay_engine::unlisted_form::is_unlisted_form;
 
 pub mod lookup_service;
 pub mod storage;
@@ -111,7 +117,8 @@ pub struct PotrefundMarker {
     /// The pot output index within `pot_txid` (u32, little-endian on wire).
     pub pot_vout: u32,
     /// The pre-signed refund transaction bytes (non-empty, <= 100_000) —
-    /// carried back verbatim; the overlay NEVER parses or validates it.
+    /// carried back verbatim, never of the unlisted form; the overlay
+    /// validates nothing else of it.
     pub refund_raw: Vec<u8>,
     /// The seat's DER ECDSA signature push (68..=74 bytes) — carried back
     /// verbatim; the overlay NEVER verifies it.
@@ -186,8 +193,8 @@ fn read_pushes(bytes: &[u8]) -> Vec<&[u8]> {
 /// tag == [`POTREFUND_TAG`], identity 33 bytes, gameId 32 bytes, potTxid 32
 /// bytes, potVout 4 bytes, refundRawHex non-empty and <= 100_000 bytes, sig
 /// 68..=74 bytes. Everything else — a bare `OP_RETURN`, a different tag, a
-/// wrong length, extra/missing pushes, an empty or oversized refund — is
-/// `None`.
+/// wrong length, extra/missing pushes, an empty or oversized refund, a
+/// refund of the unlisted form ([`is_unlisted_form`]) — is `None`.
 pub fn parse_potrefund_marker(script: &[u8]) -> Option<PotrefundMarker> {
     // OP_FALSE OP_RETURN (0x00 0x6a) — the exact prefix the app's builder
     // emits (the #191 contract pins the two-byte prefix, like #188's).
@@ -225,6 +232,10 @@ pub fn parse_potrefund_marker(script: &[u8]) -> Option<PotrefundMarker> {
         return None;
     }
     if !(POTREFUND_SIG_MIN_LEN..=POTREFUND_SIG_MAX_LEN).contains(&sig_b.len()) {
+        return None;
+    }
+    // A marker carries no merkle path for the refund it embeds.
+    if is_unlisted_form(refund_b) {
         return None;
     }
 
@@ -432,6 +443,55 @@ pub(crate) mod tests {
             &golden_sig(),
         );
         assert!(parse_potrefund_marker(&script).is_none());
+    }
+
+    /// A one-input refund whose first output's script is `first_output`.
+    fn refund_paying(first_output: &[u8]) -> Vec<u8> {
+        let mut raw = vec![0x01, 0, 0, 0, 0x01]; // version, one input
+        raw.extend_from_slice(&golden_pot_txid());
+        raw.extend_from_slice(&[0, 0, 0, 0, 0x01, 0x51, 0xfe, 0xff, 0xff, 0xff]); // vout, OP_1, sequence
+        raw.push(0x01); // one output
+        raw.extend_from_slice(&1_000u64.to_le_bytes());
+        raw.push(first_output.len() as u8);
+        raw.extend_from_slice(first_output);
+        raw.extend_from_slice(&900_000u32.to_le_bytes());
+        raw
+    }
+
+    #[test]
+    fn form_e4_a_marker_embedding_a_refund_of_the_form_is_not_a_marker() {
+        use overlay_engine::unlisted_form::UNLISTED_FORM_PREFIX;
+        let marker = |refund: &[u8]| {
+            marker_script(
+                &golden_identity(),
+                &golden_game_id(),
+                &golden_pot_txid(),
+                7,
+                refund,
+                &golden_sig(),
+            )
+        };
+        let of_the_form = refund_paying(&[&UNLISTED_FORM_PREFIX[..], &[0x01, 0x02]].concat());
+        assert!(is_unlisted_form(&of_the_form), "the fixture");
+        let script = marker(&of_the_form);
+        assert_eq!(parse_potrefund_marker(&script), None);
+        assert!(!is_potrefund_marker_script(&script));
+        // The same marker with an ordinary refund, and with one a byte off the form: every field as before.
+        let mut near = UNLISTED_FORM_PREFIX;
+        near[6] ^= 1;
+        for refund in [refund_paying(&[0x51]), refund_paying(&near)] {
+            assert_eq!(
+                parse_potrefund_marker(&marker(&refund)),
+                Some(PotrefundMarker {
+                    identity: golden_identity(),
+                    game_id: golden_game_id(),
+                    pot_txid: golden_pot_txid(),
+                    pot_vout: 7,
+                    refund_raw: refund,
+                    sig: golden_sig(),
+                })
+            );
+        }
     }
 
     #[test]

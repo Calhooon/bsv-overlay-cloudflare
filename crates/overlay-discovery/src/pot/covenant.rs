@@ -29,6 +29,7 @@
 //! functions through the app-layer's re-export).
 
 use overlay_engine::engine::DoorBudget;
+use overlay_engine::unlisted_form::is_unlisted_form;
 
 use super::pot_covenant_param_region;
 
@@ -322,8 +323,12 @@ pub const P2PKH_UNLOCK_MAX_BYTES: usize = 512;
 /// sighash of the bytes given, so a `true` is the lock's KEY signing THIS transaction: unforgeable by whoever
 /// carried the bytes, and independent of whether the transaction is mined, admitted or refused elsewhere. Anything
 /// that is not a canonical P2PKH lock, an oversized or absent unlocking script, one that is not push-only (at every
-/// transaction version), or a script that does not verify is `false`. One signature check: the cost is bounded by
-/// construction.
+/// transaction version), or a script that does not verify is `false`. So is every input of a `tx` of the unlisted
+/// form ([`is_unlisted_form`] over the bytes `tx` serializes to): this function is handed no merkle path, so it does
+/// not judge one. One signature check: the cost is bounded by construction.
+///
+/// `tx` is the transaction as parsed. The key library keeps a transaction's bytes beside its fields; a caller that
+/// changes a field first calls `Transaction::invalidate_caches`.
 pub fn p2pkh_input_signed(
     tx: &bsv_rs::transaction::Transaction,
     vin: usize,
@@ -366,6 +371,9 @@ fn p2pkh_spend_params(
         .as_ref()
         .map(bsv_rs::UnlockingScript::to_binary)?;
     let unlock = p2pkh_unlock(&unlocking_bytes)?;
+    if is_unlisted_form(&tx.to_binary()) {
+        return None;
+    }
     let source_txid = input.get_source_txid_bytes().ok()?;
     let lock = Script::from_binary(lock).ok()?;
     let other_inputs: Vec<TxInput> = tx
@@ -635,20 +643,30 @@ mod tests {
         signer: &bsv_rs::primitives::PrivateKey,
         version: u32,
     ) -> bsv_rs::transaction::Transaction {
+        p2pkh_spend_paying(key, signer, version, &p2pkh_lock(&[0x11; 20])).await
+    }
+
+    /// [`p2pkh_spend`] with `first_output` as its first (and only) output's script, signed over it.
+    async fn p2pkh_spend_paying(
+        key: &bsv_rs::primitives::PrivateKey,
+        signer: &bsv_rs::primitives::PrivateKey,
+        version: u32,
+        first_output: &[u8],
+    ) -> bsv_rs::transaction::Transaction {
         use bsv_rs::script::{templates::P2PKH, LockingScript, SignOutputs};
         use bsv_rs::transaction::{Transaction, TransactionOutput};
-        let lock = |pkh: &[u8; 20]| LockingScript::from_binary(&p2pkh_lock(pkh)).unwrap();
+        let lock = |script: &[u8]| LockingScript::from_binary(script).unwrap();
         let mut coin = Transaction::new();
         coin.outputs.push(TransactionOutput::new(
             20_000,
-            lock(&key.public_key().hash160()),
+            lock(&p2pkh_lock(&key.public_key().hash160())),
         ));
         let mut tx = Transaction::new();
         tx.version = version;
         tx.add_input_from_tx(coin, 0, P2PKH::unlock(signer, SignOutputs::All, false))
             .unwrap();
         tx.outputs
-            .push(TransactionOutput::new(19_000, lock(&[0x11; 20])));
+            .push(TransactionOutput::new(19_000, lock(first_output)));
         tx.sign().await.unwrap();
         tx
     }
@@ -663,6 +681,39 @@ mod tests {
         assert!(!p2pkh_input_signed(&signed, 0, &lock, 20_001));
         let forged = p2pkh_spend(&key, &other, 1).await;
         assert!(!p2pkh_input_signed(&forged, 0, &lock, 20_000));
+    }
+
+    /// The signature verifies in both transactions (the parameters differ in the outputs it signs, nothing else): the
+    /// form alone makes the first `false`.
+    #[tokio::test]
+    async fn form_e3_a_signed_input_of_a_transaction_of_the_form_is_not_judged() {
+        use bsv_rs::transaction::Transaction;
+        use overlay_engine::unlisted_form::UNLISTED_FORM_PREFIX;
+        let key = bsv_rs::primitives::PrivateKey::random();
+        let lock = p2pkh_lock(&key.public_key().hash160());
+        let mut near = UNLISTED_FORM_PREFIX;
+        near[6] ^= 1;
+        for (name, first_output, signed) in [
+            (
+                "of the form",
+                [&UNLISTED_FORM_PREFIX[..], &[0x01, 0x02]].concat(),
+                false,
+            ),
+            (
+                "one byte off the form",
+                [&near[..], &[0x01, 0x02]].concat(),
+                true,
+            ),
+            ("ordinary", p2pkh_lock(&[0x11; 20]), true),
+        ] {
+            let raw = p2pkh_spend_paying(&key, &key, 1, &first_output)
+                .await
+                .to_binary();
+            assert_eq!(is_unlisted_form(&raw), !signed, "{name}: the fixture");
+            // as both callers hand it: parsed from its bytes
+            let tx = Transaction::from_binary(&raw).unwrap();
+            assert_eq!(p2pkh_input_signed(&tx, 0, &lock, 20_000), signed, "{name}");
+        }
     }
 
     /// Read from the parameters: an unlocking script is push-only and at most [`P2PKH_UNLOCK_MAX_BYTES`], so no
