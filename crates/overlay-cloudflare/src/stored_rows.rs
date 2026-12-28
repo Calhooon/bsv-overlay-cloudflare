@@ -106,6 +106,46 @@
 //! (`LEN64-LATCHED .. kind=len64_latched`), each counted in the `SUMMARY`
 //! (`false_claim=`, `len64_latched=`).
 //!
+//! THE UNLISTED FORM (GHSA-hv77-8rpq-h6j9): every row holding a transaction
+//! the engine takes only with its merkle path (`overlay_engine::unlisted_form`:
+//! its own `scan` over a body, reachable entries or not, and its own
+//! `is_unlisted_form` over a raw transaction; the reader has no test of its
+//! own). One line an entry, `FORM kind=<class> table=.. key=.. txid=<the
+//! entry's> position=<subject|ancestor|stray|node|raw|unread>`, read from the
+//! bytes every table above is already read into: the stored BEEFs, the parked
+//! letters (inline and keyed), the deferred jobs (chunks and objects), the
+//! deferred graphs' nodes, the raw-transaction columns and a handfile batch's
+//! refund. The classes, each counted in the `SUMMARY`:
+//! - `form-unproven` (`form_unproven=`): the row's bytes hold NO merkle path
+//!   for that entry. THE RUN FAILS on any. The operator cleans the row, by
+//!   its table: a `transactions` row's outpoints are evicted
+//!   (`/admin/evictOutpoint`); a parked letter is discarded by its key
+//!   (`/internal/discard-dead-letters`); a deferred job or graph settles or is
+//!   swept, and the check is run again. `pot_beefs` and
+//!   `transactions_evicted` rows have no route that takes out one row, and
+//!   the filed ones (`hopsweep_records`, `potrefund_records`,
+//!   `handfile_batches`) are never deleted: such a row is handled by hand,
+//!   by the key printed. A raw column carries no path at all, so an entry
+//!   there is always this class, mined or not (`position=raw`).
+//! - `form-with-path` (`form_with_path=`): the bytes hold a path for it. The
+//!   export holds no headers, so the path is NOT judged here: the line ends
+//!   `height=<claimed> root=<computed>` and the operator asks the header
+//!   service for that height's merkle root. Equal: the chain has it, the row
+//!   stays. Not equal: it is cleaned as an unproven one. Never the run's
+//!   failure by itself.
+//! - `form-unjudged` (`form_unjudged=`), `owed_spender_bytes` alone: the row
+//!   keeps no script (`bytesJson`: an output's address, its satoshis and
+//!   whether it is a pot's lock), so the form cannot be read from it. A row
+//!   whose first output is a P2PKH or a pot's lock is not of the form; every
+//!   other is named, and the operator reads that txid's first output from an
+//!   explorer. Never the run's failure.
+//!
+//! What this leg does not see: bytes the reads above refuse to hand out (a
+//! letter past the proof limb, a torn job, an object not saved beside the
+//! export: each already fails the run), an object of the bucket that no
+//! letter and no job of the export names, and the `outputs` rows (their
+//! transaction is the `transactions` row).
+//!
 //! Inputs, named by `STORED_ROWS_INPUT` (comma-separated paths):
 //! - `*.sql`: `wrangler d1 export <db> --remote --output <file>.sql`, loaded
 //!   whole (schema and rows);
@@ -124,11 +164,14 @@
 //! test --manifest-path workers/Cargo.toml -p bsv-overlay-cloudflare --lib
 //! stored_rows::read_the_export -- --ignored --nocapture`.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
+use bsv_rs::transaction::{Beef, MerklePath};
 use overlay_engine::beef_limits;
 use overlay_engine::stream_sizing;
+use overlay_engine::unlisted_form;
 use rusqlite::types::Value;
 use rusqlite::Connection;
 
@@ -181,6 +224,17 @@ pub(crate) struct Summary {
     /// (`LEN64-LATCHED .. kind=len64_latched`): the 64-byte rule takes no
     /// path as that row's proof. The run FAILS on any.
     pub len64_latched: u64,
+    /// Entries of the unlisted form with no merkle path for them in the row's
+    /// bytes (`FORM kind=form-unproven`). The run FAILS on any.
+    pub form_unproven: u64,
+    /// Entries of the unlisted form that carry a path (`FORM
+    /// kind=form-with-path`, its height and computed root printed): the
+    /// operator checks the root. Never the run's failure.
+    pub form_with_path: u64,
+    /// `owed_spender_bytes` rows whose columns cannot say whether the first
+    /// output is of the form (`FORM kind=form-unjudged`). Never the run's
+    /// failure.
+    pub form_unjudged: u64,
     pub census: std::collections::BTreeMap<&'static str, u64>,
     /// Every line printed, in order.
     pub lines: Vec<String>,
@@ -250,6 +304,106 @@ impl Summary {
         }
     }
 
+    /// One transaction of the unlisted form, by its class: `path` is the
+    /// merkle path the row's bytes hold for it.
+    fn form(
+        &mut self,
+        table: &str,
+        key: &str,
+        txid: &str,
+        position: &str,
+        path: Option<&MerklePath>,
+    ) {
+        let at = format!("table={table} key={key} txid={txid} position={position}");
+        // A path that computes no root for the entry proves nothing of it.
+        let proven = path.and_then(|p| Some((p.block_height, p.compute_root(Some(txid)).ok()?)));
+        if let Some((height, root)) = proven {
+            self.form_with_path += 1;
+            self.line(format!(
+                "FORM kind=form-with-path {at} height={height} root={root}"
+            ));
+        } else {
+            self.form_unproven += 1;
+            self.line(format!("FORM kind=form-unproven {at}"));
+        }
+    }
+
+    /// Every entry of a body that is of the unlisted form (the engine's scan).
+    /// Only a body that holds one is parsed, for the entries' paths (the first
+    /// BUMP whose level 0 carries the txid, as the engine's root check picks)
+    /// and their places under `subject` (none: the engine's subject rule). A
+    /// body that does not parse is the door's refusal; its entries are named
+    /// `position=unread`, with no path read.
+    fn note_forms(&mut self, table: &str, key: &str, bytes: &[u8], subject: Option<&str>) {
+        let found = unlisted_form::scan(bytes).found;
+        if found.is_empty() {
+            return;
+        }
+        let mut beef = beef_limits::parse_beef(bytes, &beef_limits::STORED_BEEF_LIMITS).ok();
+        let places = beef.as_mut().map(|beef| {
+            let subject = subject
+                .map(str::to_ascii_lowercase)
+                .or_else(|| overlay_engine::subject::subject_txid_of(beef))
+                .unwrap_or_default();
+            let reached = reached_from(beef, &subject);
+            (subject, reached)
+        });
+        for raw in found {
+            let txid = txid_of_raw(raw);
+            let position = match &places {
+                None => "unread",
+                Some((subject, _)) if *subject == txid => "subject",
+                Some((_, reached)) if reached.contains(&txid) => "ancestor",
+                Some(_) => "stray",
+            };
+            let path = beef
+                .iter()
+                .flat_map(|b| &b.bumps)
+                .find(|bump| carries(bump, &txid));
+            self.form(table, key, &txid, position, path);
+        }
+    }
+
+    /// A raw transaction kept with no BEEF around it, and the path kept beside
+    /// it (a deferred graph's node; a raw column keeps none).
+    fn note_form_raw(
+        &mut self,
+        table: &str,
+        key: &str,
+        raw: &[u8],
+        position: &str,
+        proof_hex: Option<&str>,
+    ) {
+        if !unlisted_form::is_unlisted_form(raw) {
+            return;
+        }
+        let txid = txid_of_raw(raw);
+        // Read whatever its length: a proof past the Worker's limb is still a
+        // path the operator can check.
+        let path = proof_hex
+            .and_then(|hex| beef_limits::stored_proof_from_hex(hex).ok())
+            .filter(|path| carries(path, &txid));
+        self.form(table, key, &txid, position, path.as_ref());
+    }
+
+    /// An `owed_spender_bytes` row: it keeps no script, so it is cleared only
+    /// where its first output is a P2PKH or a pot's lock.
+    fn note_form_spender(&mut self, key: &str, bytes_json: Option<&str>) {
+        let first = bytes_json
+            .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
+            .and_then(|facts| {
+                let outputs = facts["outputs"].as_array()?;
+                outputs.iter().find(|o| o["vout"] == 0).cloned()
+            });
+        if first.is_some_and(|o| o["pkh"].is_string() || o["pot"] == true) {
+            return;
+        }
+        self.form_unjudged += 1;
+        self.line(format!(
+            "FORM kind=form-unjudged table=owed_spender_bytes key={key} txid={key} detail=the row keeps no script and its first output is no P2PKH and no pot's lock"
+        ));
+    }
+
     fn differs(&mut self, table: &str, key: &str, kind: &str, detail: &str) {
         self.differs += 1;
         self.line(format!(
@@ -289,6 +443,7 @@ impl Summary {
             return;
         };
         self.bytes += raw.len() as u64;
+        self.note_form_raw(table, key, &raw, "raw", None);
         let tx = match bsv_rs::transaction::Transaction::from_binary(&raw) {
             Ok(tx) => tx,
             Err(e) => {
@@ -318,7 +473,7 @@ impl Summary {
             let _ = write!(census, " {verdict}:{n}");
         }
         format!(
-            "SUMMARY rows={} beefs={} raw_txs={} bytes={} refusals={} unread={} differs={} over_memory={} over_proof={} over_proof_posted_jobs={} over_proof_unmarked_letters={} false_claim={} len64_latched={} largest_body={} ({}) largest_estimate={} ({}) deferred_records={} deferred_nodes={} census=[{}]",
+            "SUMMARY rows={} beefs={} raw_txs={} bytes={} refusals={} unread={} differs={} over_memory={} over_proof={} over_proof_posted_jobs={} over_proof_unmarked_letters={} false_claim={} len64_latched={} form_unproven={} form_with_path={} form_unjudged={} largest_body={} ({}) largest_estimate={} ({}) deferred_records={} deferred_nodes={} census=[{}]",
             self.rows,
             self.beefs,
             self.raw_txs,
@@ -332,6 +487,9 @@ impl Summary {
             self.over_proof_unmarked_letters,
             self.false_claims,
             self.len64_latched,
+            self.form_unproven,
+            self.form_with_path,
+            self.form_unjudged,
             self.largest_body.0,
             self.largest_body.1,
             self.largest_estimate.0,
@@ -345,8 +503,9 @@ impl Summary {
     /// THE RUN'S VERDICT: clean only with no refusal, no unread row, neither
     /// class a deploy of the proof limb would strand (a deferred job past it
     /// whose earlier run posted its subject, an unmarked letter past it;
-    /// INTAKE-BOUND-FOLD-2, L1), no stored body holding a false proof claim
-    /// and no latched row of exactly 64 bytes.
+    /// INTAKE-BOUND-FOLD-2, L1), no stored body holding a false proof claim,
+    /// no latched row of exactly 64 bytes and no transaction of the unlisted
+    /// form without a merkle path.
     pub(crate) fn verdict(&self) -> Result<(), String> {
         if self.refusals == 0
             && self.unread == 0
@@ -354,19 +513,21 @@ impl Summary {
             && self.over_proof_unmarked_letters == 0
             && self.false_claims == 0
             && self.len64_latched == 0
+            && self.form_unproven == 0
         {
             Ok(())
         } else {
             Err(format!(
                 "{} refused and {} unread rows, {} deferred jobs past the proof limb whose earlier run posted their \
                  subject, {} unmarked letters past the proof limb, {} bodies holding a false proof claim, {} latched \
-                 rows of exactly 64 bytes: {}",
+                 rows of exactly 64 bytes, {} transactions of the unlisted form with no merkle path: {}",
                 self.refusals,
                 self.unread,
                 self.over_proof_posted_jobs,
                 self.over_proof_unmarked_letters,
                 self.false_claims,
                 self.len64_latched,
+                self.form_unproven,
                 self.summary_line()
             ))
         }
@@ -415,6 +576,8 @@ impl Summary {
         if let Err(stop) = crate::WORKER_WALK_BUDGET.proof_limb(bytes) {
             self.over_proof_noted(table, key, note, &stop.to_string());
         }
+        // Before the door's refusal: a body it refuses is still a row at rest.
+        self.note_forms(table, key, bytes, txid);
         if let Err(refusal) = beef_limits::read_beef(bytes) {
             self.refused(
                 table,
@@ -490,6 +653,45 @@ fn false_proof_claims(bytes: &[u8]) -> Vec<(String, u64)> {
     } else {
         Vec::new()
     }
+}
+
+/// The txid of a raw transaction's bytes.
+fn txid_of_raw(raw: &[u8]) -> String {
+    bsv_rs::transaction::beef_stream::display_hex(&bsv_rs::primitives::sha256d(raw))
+}
+
+/// Whether the path's level 0 carries `txid`.
+fn carries(path: &MerklePath, txid: &str) -> bool {
+    path.path
+        .first()
+        .into_iter()
+        .flatten()
+        .any(|leaf| leaf.hash.as_deref() == Some(txid))
+}
+
+/// Every txid reached from `subject` through the inputs of the body's entries,
+/// proven or not (a source the body does not hold is reached and goes no
+/// further).
+fn reached_from(beef: &Beef, subject: &str) -> HashSet<String> {
+    let sources: HashMap<String, Vec<String>> = beef
+        .txs
+        .iter()
+        .filter_map(|entry| {
+            let tx = entry.tx()?;
+            let named = tx.inputs.iter().filter_map(|i| i.source_txid.clone());
+            Some((entry.txid(), named.collect()))
+        })
+        .collect();
+    let mut reached = HashSet::new();
+    let mut next = vec![subject.to_string()];
+    while let Some(txid) = next.pop() {
+        for source in sources.get(&txid).into_iter().flatten() {
+            if reached.insert(source.clone()) {
+                next.push(source.clone());
+            }
+        }
+    }
+    reached
 }
 
 /// A deferred EF job's row by the Worker's own statement (`JOB_READ_SQL`),
@@ -1132,6 +1334,10 @@ pub(crate) fn read_export(inputs: &[PathBuf], r2_dir: Option<&Path>) -> Result<S
         for (i, walked) in record.nodes.iter().enumerate() {
             s.deferred_nodes += 1;
             let node_key = format!("{key}#node{i}");
+            if let Ok(raw) = hex::decode(&walked.node.raw_tx) {
+                let proof = walked.node.proof.as_deref();
+                s.note_form_raw(table, &node_key, &raw, "node", proof);
+            }
             if let Err(e) = bsv_rs::transaction::Transaction::from_hex(&walked.node.raw_tx) {
                 s.refused(table, &node_key, None, "rawTx", &e.to_string());
             }
@@ -1147,6 +1353,15 @@ pub(crate) fn read_export(inputs: &[PathBuf], r2_dir: Option<&Path>) -> Result<S
                 }
             }
         }
+    }
+
+    // The spenders the owed list keeps decoded: no bytes at rest, so nothing
+    // here but the unlisted form's question (the module doc).
+    for row in rows(&db, "SELECT txid, bytesJson FROM owed_spender_bytes", &[]).unwrap_or_default()
+    {
+        s.rows += 1;
+        let key = text(&row[0]).unwrap_or_default();
+        s.note_form_spender(&key, text(&row[1]).as_deref());
     }
 
     let line = s.summary_line();
@@ -2425,5 +2640,502 @@ mod self_test {
         );
         assert_eq!((s.refusals, s.unread), (5, 1), "{:?}", s.lines);
         assert!(s.verdict().is_err());
+    }
+
+    /// What a body or a raw transaction of the form pins holds.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Form {
+        Honest,
+        Subject,
+        Ancestor,
+        Stray,
+        WithPath,
+    }
+
+    const FORMS: [Form; 5] = [
+        Form::Honest,
+        Form::Subject,
+        Form::Ancestor,
+        Form::Stray,
+        Form::WithPath,
+    ];
+
+    /// A body of the form pins, as a store keeps it.
+    struct FormBody {
+        beef: Vec<u8>,
+        subject: String,
+        /// The entry the shape is about (the honest shape's own subject).
+        raw: Vec<u8>,
+        txid: String,
+        /// That entry's path and the end of its line, where the shape has one.
+        path: Option<bsv_rs::transaction::MerklePath>,
+        proven: String,
+    }
+
+    /// One body of `form` over a proven funding, its transactions told apart
+    /// by `tag`: the entry of the unlisted form is the subject, the subject's
+    /// parent, an entry nothing spends, or a parent proven at height 800,001.
+    fn form_body(form: Form, tag: u32) -> FormBody {
+        use bsv_rs::script::{LockingScript, Script, UnlockingScript};
+        use bsv_rs::transaction::{
+            Beef, MerklePath, MerklePathLeaf, Transaction, TransactionInput, TransactionOutput,
+        };
+        let tx_of = |source: &str, vout: u32, lock: &[u8], step: u32| {
+            let mut tx = Transaction::new();
+            let mut input = TransactionInput::new(source.to_string(), vout);
+            input.unlocking_script = Some(UnlockingScript::from_script(Script::new()));
+            tx.inputs.push(input);
+            for lock in [lock, &[0x61, 0x61, 0x61, 0x61, 0x51]] {
+                tx.outputs.push(TransactionOutput::new(
+                    1_000,
+                    LockingScript::from_binary(lock).unwrap(),
+                ));
+            }
+            tx.lock_time = tag * 10 + step;
+            tx
+        };
+        let path_of = |tx: &Transaction, height: u32| {
+            MerklePath::new(
+                height,
+                vec![vec![
+                    MerklePathLeaf::new(0, "ee".repeat(32)),
+                    MerklePathLeaf::new_txid(1, tx.id()),
+                ]],
+            )
+            .unwrap()
+        };
+        let plain = [0x51];
+        let mut listed = unlisted_form::UNLISTED_FORM_PREFIX.to_vec();
+        listed.extend([0x20; 8]);
+        let funding = tx_of(&"aa".repeat(32), 0, &plain, 0);
+        let entry_lock: &[u8] = if form == Form::Honest {
+            &plain
+        } else {
+            &listed
+        };
+        let entry = tx_of(&funding.id(), 0, entry_lock, 1);
+        let child = tx_of(&entry.id(), 0, &plain, 2);
+        let beside = tx_of(&funding.id(), 1, &plain, 3);
+
+        let mut beef = Beef::new();
+        let at = beef.merge_bump(path_of(&funding, 800_000));
+        beef.merge_raw_tx(funding.to_binary(), Some(at));
+        let path = (form == Form::WithPath).then(|| path_of(&entry, 800_001));
+        let at = path.clone().map(|p| beef.merge_bump(p));
+        beef.merge_raw_tx(entry.to_binary(), at);
+        let subject = match form {
+            Form::Honest | Form::Subject => &entry,
+            Form::Ancestor | Form::WithPath => &child,
+            Form::Stray => &beside,
+        };
+        if subject.id() != entry.id() {
+            beef.merge_raw_tx(subject.to_binary(), None);
+        }
+        let proven = path.as_ref().map_or(String::new(), |p| {
+            let root = p.compute_root(Some(&entry.id())).unwrap();
+            format!(" height=800001 root={root}")
+        });
+        FormBody {
+            beef: beef.to_binary(),
+            subject: subject.id(),
+            raw: entry.to_binary(),
+            txid: entry.id(),
+            path,
+            proven,
+        }
+    }
+
+    /// The line the reader owes a body's entry (none for the honest shape).
+    fn form_line(form: Form, body: &FormBody, table: &str, key: &str) -> Option<String> {
+        let (kind, position) = match form {
+            Form::Honest => return None,
+            Form::Subject => ("form-unproven", "subject"),
+            Form::Ancestor => ("form-unproven", "ancestor"),
+            Form::Stray => ("form-unproven", "stray"),
+            Form::WithPath => ("form-with-path", "ancestor"),
+        };
+        Some(format!(
+            "FORM kind={kind} table={table} key={key} txid={} position={position}{}",
+            body.txid, body.proven
+        ))
+    }
+
+    fn form_lines(s: &Summary) -> Vec<&String> {
+        s.lines.iter().filter(|l| l.starts_with("FORM ")).collect()
+    }
+
+    /// Runs the reader over `sql` and holds it to `expected`: exactly those
+    /// `FORM` lines, each class counted in the `SUMMARY`, nothing refused or
+    /// unread, and a verdict that fails on an unproven entry alone.
+    fn hold_forms(name: &str, sql: &str, r2: Option<&Path>, expected: &[String]) {
+        let s = read_sql(name, sql, r2);
+        assert_eq!((s.refusals, s.unread), (0, 0), "{name}: {:?}", s.lines);
+        assert_eq!(
+            form_lines(&s),
+            expected.iter().collect::<Vec<_>>(),
+            "{name}: {:?}",
+            s.lines
+        );
+        let of = |kind: &str| {
+            let kind = format!("FORM kind={kind} ");
+            expected.iter().filter(|l| l.starts_with(&kind)).count()
+        };
+        let unproven = of("form-unproven");
+        let counted = format!(
+            " form_unproven={unproven} form_with_path={} form_unjudged={} ",
+            of("form-with-path"),
+            of("form-unjudged")
+        );
+        assert!(s.summary_line().contains(&counted), "{}", s.summary_line());
+        match s.verdict() {
+            Ok(()) => assert_eq!(unproven, 0, "{name}: an unproven entry fails the run"),
+            Err(e) => {
+                assert!(unproven > 0, "{name}: {e}");
+                assert!(
+                    e.contains(&format!(
+                        ", {unproven} transactions of the unlisted form with no merkle path: "
+                    )),
+                    "{e}"
+                );
+            }
+        }
+    }
+
+    /// The stores that keep a whole body: `transactions`,
+    /// `transactions_evicted`, `pot_beefs`, a letter inline and by its R2 key,
+    /// a deferred job in chunks and as an R2 object. In each, the five shapes:
+    /// the honest one is not named; an entry of the unlisted form is named
+    /// `form-unproven` where it is the subject, an ancestor and an entry
+    /// nothing spends, and `form-with-path` with its height and root where the
+    /// body carries its path. Each store alone, so each fails the run by
+    /// itself; the honest and proven shapes alone leave the run clean.
+    #[test]
+    fn form_r_a_every_store_of_bodies_names_the_entry_and_its_class() {
+        use crate::ef_deferred::{
+            job_reference, CHUNKS_CREATE, JOBS_ADD_LEGS_FROM, JOBS_CREATE, R2_PREFIX,
+        };
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let dir = std::env::temp_dir().join(format!("form-r-a-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let schema = schema_sql()
+            + &format!(
+                "CREATE TABLE transactions_evicted (txid TEXT PRIMARY KEY, beef BLOB, has_proof INTEGER);\n\
+                 {JOBS_CREATE};\n{JOBS_ADD_LEGS_FROM};\n{CHUNKS_CREATE};\n"
+            );
+        // One row of a body in a store: its SQL, its table and its key.
+        let row = |store: &str, form: Form, body: &FormBody| -> (String, &'static str, String) {
+            let (beef, subject) = (&body.beef, &body.subject);
+            let stored = |table: &'static str| {
+                let sql = format!(
+                    "INSERT INTO \"{table}\" VALUES({},{},0);\n",
+                    sql_text(subject),
+                    sql_blob(beef)
+                );
+                (sql, table, subject.clone())
+            };
+            let letter = |message: serde_json::Value| {
+                let key = format!("{store}-{form:?}");
+                let sql = format!(
+                    "INSERT INTO \"mutation_dead_letters\" (txid, topics, message, status, first_seen_at) VALUES('{key}','tm_test',{},'parked',1);\n",
+                    sql_text(&message.to_string())
+                );
+                (sql, "mutation_dead_letters", format!("{key}[tm_test]"))
+            };
+            let mut message = serde_json::json!({"topics": ["tm_test"], "mode": "historical-tx",
+                "reason": queue::REPLAY_REASON_PHASE3_FAULT});
+            // The atomic name says which of a body's two tips is the subject.
+            let mut named = bsv_rs::transaction::ATOMIC_BEEF.to_le_bytes().to_vec();
+            named.extend(hex::decode(subject).unwrap().iter().rev());
+            named.extend(beef);
+            let job = |at_rest: &str| {
+                let topics = format!("[\"tm_{at_rest}\"]");
+                let reference = job_reference(&topics, beef, None);
+                let sql = format!(
+                    "INSERT INTO ef_deferred_jobs VALUES({},{},{},'broadcast-gated',0,{len},{len},'{at_rest}',1,1,1,'queued',0,NULL,NULL,1,1,0);\n",
+                    sql_text(&reference),
+                    sql_text(subject),
+                    sql_text(&topics),
+                    len = beef.len(),
+                );
+                (sql, "ef_deferred_jobs", reference)
+            };
+            match store {
+                "transactions" => stored("transactions"),
+                "transactions_evicted" => stored("transactions_evicted"),
+                "pot_beefs" => stored("pot_beefs"),
+                "letter-inline" => {
+                    message["beef_b64"] = STANDARD.encode(&named).into();
+                    letter(message)
+                }
+                "letter-r2" => {
+                    let sha256 = hex::encode(bsv_rs::primitives::hash::sha256(&named));
+                    let r = BeefRef {
+                        key: queue::r2_key(&sha256, &["tm_test".to_string()], "historical-tx"),
+                        sha256,
+                        bytes: named.len() as u64,
+                        txid: Some(subject.clone()),
+                    };
+                    std::fs::write(dir.join(r.key.replace('/', "_")), &named).unwrap();
+                    message["r2"] = serde_json::to_value(&r).unwrap();
+                    letter(message)
+                }
+                "job-chunks" => {
+                    let (sql, table, reference) = job("d1");
+                    let chunk = format!(
+                        "INSERT INTO ef_deferred_chunks VALUES({},0,{});\n",
+                        sql_text(&reference),
+                        sql_blob(beef)
+                    );
+                    (sql + &chunk, table, reference)
+                }
+                "job-r2" => {
+                    let (sql, table, reference) = job("r2");
+                    let object = format!("{R2_PREFIX}{reference}").replace('/', "_");
+                    std::fs::write(dir.join(object), beef).unwrap();
+                    (sql, table, reference)
+                }
+                other => panic!("{other}"),
+            }
+        };
+        let mut clean = schema.clone();
+        let mut proven = Vec::new();
+        for store in [
+            "transactions",
+            "transactions_evicted",
+            "pot_beefs",
+            "letter-inline",
+            "letter-r2",
+            "job-chunks",
+            "job-r2",
+        ] {
+            let (mut all, mut expected) = (schema.clone(), Vec::new());
+            for (tag, form) in (1..).zip(FORMS) {
+                let body = form_body(form, tag);
+                let (sql, table, key) = row(store, form, &body);
+                all.push_str(&sql);
+                let line = form_line(form, &body, table, &key);
+                expected.extend(line.clone());
+                if matches!(form, Form::Honest | Form::WithPath) {
+                    clean.push_str(&sql);
+                    proven.push((table, line));
+                }
+            }
+            // The jobs are read by reference: the lines in the rows' order.
+            let s = read_sql(store, &all, Some(&dir));
+            let place = |l: &String| s.lines.iter().position(|have| have == l);
+            expected.sort_by_key(place);
+            assert_eq!(expected.len(), 4);
+            hold_forms(store, &all, Some(&dir), &expected);
+        }
+        let s = read_sql("form-clean", &clean, Some(&dir));
+        let mut expected: Vec<String> = proven.into_iter().filter_map(|(_, l)| l).collect();
+        assert_eq!(expected.len(), 7);
+        expected.sort_by_key(|l| s.lines.iter().position(|have| have == l));
+        hold_forms("form-clean", &clean, Some(&dir), &expected);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The stores that keep a raw transaction. A deferred graph's node is
+    /// classed by the proof kept beside it (one that carries another
+    /// transaction is no path for it); `hopsweep_records.sweepRawHex`,
+    /// `potrefund_records.refundRawHex` and a handfile batch's refund keep
+    /// none, so an entry of the form there is unproven. The honest row of each
+    /// is not named.
+    #[test]
+    fn form_r_b_every_raw_transaction_at_rest_is_read_by_the_same_test() {
+        let honest = form_body(Form::Honest, 1);
+        let bare = form_body(Form::Subject, 2);
+        let with_path = form_body(Form::WithPath, 3);
+        let named = |table: &str, key: &str, body: &FormBody, position: &str| {
+            let kind = if body.path.is_some() {
+                "form-with-path"
+            } else {
+                "form-unproven"
+            };
+            format!(
+                "FORM kind={kind} table={table} key={key} txid={} position={position}{}",
+                body.txid, body.proven
+            )
+        };
+
+        let node = |raw: &[u8], proof: Option<String>| {
+            serde_json::json!({
+                "node": {"graphID": "aa.0", "rawTx": hex::encode(raw), "outputIndex": 0, "proof": proof},
+                "spentBy": null
+            })
+        };
+        let own = with_path.path.as_ref().unwrap().to_hex();
+        let graph = |nodes: Vec<serde_json::Value>| {
+            let record = serde_json::json!({
+                "peer": "https://peer.example", "topic": "tm_test", "outpoint": "aa.0", "score": 1,
+                "nodes": nodes, "pending": [], "calls": 3, "passes": 1, "reason": "bytes"
+            })
+            .to_string();
+            // Cut into parts, as a record past one row is.
+            schema_sql() + &record_sql(&record, record.len() / 3 + 1, sql_text)
+        };
+        let table = "gasp_deferred_graphs";
+        let key = |i: usize| format!("https://peer.example|tm_test|aa.0#node{i}");
+        let proven = node(&with_path.raw, Some(own.clone()));
+        hold_forms(
+            "form-graph",
+            &graph(vec![
+                node(&honest.raw, None),
+                node(&bare.raw, None),
+                proven.clone(),
+                node(&bare.raw, Some(own)),
+            ]),
+            None,
+            &[
+                named(table, &key(1), &bare, "node"),
+                named(table, &key(2), &with_path, "node"),
+                named(table, &key(3), &bare, "node"),
+            ],
+        );
+        hold_forms(
+            "form-graph-clean",
+            &graph(vec![node(&honest.raw, None), proven]),
+            None,
+            &[named(table, &key(1), &with_path, "node")],
+        );
+
+        let sweep = |key: &str, body: &FormBody| {
+            format!(
+                "INSERT INTO hopsweep_records VALUES({},{},'{key}',0);\n",
+                sql_text(&body.txid),
+                sql_text(&hex::encode(&body.raw))
+            )
+        };
+        let refund = |key: &str, body: &FormBody| {
+            format!(
+                "INSERT INTO potrefund_records VALUES('{key}',0,{});\n",
+                sql_text(&hex::encode(&body.raw))
+            )
+        };
+        let batch = |key: &str, body: &FormBody| {
+            let mut payload = overlay_discovery::potrefund::POTREFUND_TAG.to_vec();
+            payload.extend([0x02; 33 + 32 + 32 + 4]);
+            payload.extend(&body.raw);
+            let payloads = serde_json::json!(["00", "00", "00", hex::encode(payload)]);
+            format!(
+                "INSERT INTO handfile_batches VALUES('{key}','i','g','h',{},'30','30',1);\n",
+                sql_text(&payloads.to_string())
+            )
+        };
+        let schema = schema_sql()
+            + "CREATE TABLE hopsweep_records (sweepTxid TEXT, sweepRawHex TEXT, txid TEXT, outputIndex INTEGER);\n\
+               CREATE TABLE potrefund_records (txid TEXT, outputIndex INTEGER, refundRawHex TEXT);\n"
+            + crate::d1::HANDFILE_BATCHES_CREATE
+            + ";\n";
+        let raw_line = |table: &str, key: &str| named(table, key, &bare, "raw");
+        for (name, honest_row, bare_row, line) in [
+            (
+                "form-sweep",
+                sweep("clean", &honest),
+                sweep("held", &bare),
+                raw_line("hopsweep_records", "held:0"),
+            ),
+            (
+                "form-refund",
+                refund("clean", &honest),
+                refund("held", &bare),
+                raw_line("potrefund_records", "held:0"),
+            ),
+            (
+                "form-batch",
+                batch("handfile:clean", &honest),
+                batch("handfile:held", &bare),
+                raw_line("handfile_batches", "handfile:held#refund"),
+            ),
+        ] {
+            let clean = schema.clone() + &honest_row;
+            hold_forms(name, &clean, None, &[]);
+            hold_forms(name, &(clean + &bare_row), None, &[line]);
+        }
+    }
+
+    /// `owed_spender_bytes` keeps no script: a row whose first output is a
+    /// P2PKH or a pot's lock is cleared; one whose first output is neither,
+    /// whatever its later outputs are, and one that does not read are named
+    /// `form-unjudged` and never fail the run.
+    #[test]
+    fn form_r_c_a_spender_row_that_cannot_say_is_named_unjudged() {
+        let mut sql = schema_sql()
+            + "CREATE TABLE owed_spender_bytes (txid TEXT PRIMARY KEY, bytesJson TEXT NOT NULL, createdAtMs INTEGER NOT NULL);\n";
+        let p2pkh =
+            |vout: u32| serde_json::json!({"vout": vout, "pkh": "11", "sats": 1, "pot": false});
+        let other = serde_json::json!({"vout": 0, "sats": 0, "pot": false});
+        let pot = serde_json::json!({"vout": 0, "sats": 2, "pot": true});
+        for (key, json) in [
+            (
+                "a-p2pkh",
+                serde_json::json!({"inputs": [], "outputs": [p2pkh(0)]}).to_string(),
+            ),
+            (
+                "b-pot",
+                serde_json::json!({"inputs": [], "outputs": [pot]}).to_string(),
+            ),
+            (
+                "c-other",
+                serde_json::json!({"inputs": [], "outputs": [other, p2pkh(1)]}).to_string(),
+            ),
+            ("d-torn", "{".to_string()),
+        ] {
+            sql.push_str(&format!(
+                "INSERT INTO owed_spender_bytes VALUES('{key}',{},1);\n",
+                sql_text(&json)
+            ));
+        }
+        let line = |key: &str| {
+            format!("FORM kind=form-unjudged table=owed_spender_bytes key={key} txid={key} detail=the row keeps no script and its first output is no P2PKH and no pot's lock")
+        };
+        hold_forms(
+            "form-spender",
+            &sql,
+            None,
+            &[line("c-other"), line("d-torn")],
+        );
+    }
+
+    /// A stored body the door refuses is still searched: its entry is named
+    /// `position=unread` beside the refusal.
+    #[test]
+    fn form_r_d_a_body_the_door_refuses_is_still_searched() {
+        let body = form_body(Form::Ancestor, 1);
+        let mut torn = body.beef.clone();
+        torn.push(0x00);
+        let sql = schema_sql()
+            + &format!(
+                "INSERT INTO pot_beefs VALUES({},{},0);\n",
+                sql_text(&body.subject),
+                sql_blob(&torn)
+            );
+        let s = read_sql("form-torn", &sql, None);
+        assert_eq!((s.refusals, s.form_unproven), (1, 1), "{:?}", s.lines);
+        assert_eq!(
+            form_lines(&s),
+            [&format!(
+                "FORM kind=form-unproven table=pot_beefs key={} txid={} position=unread",
+                body.subject, body.txid
+            )]
+        );
+    }
+
+    /// The reader's test of the form is the engine's: it calls the engine's
+    /// scan and predicate and spells neither the bytes nor a frame of its own.
+    #[test]
+    fn form_r_e_the_reader_has_no_test_of_the_form_of_its_own() {
+        let source = reader_source();
+        for call in ["unlisted_form::scan(", "unlisted_form::is_unlisted_form("] {
+            assert_eq!(source.matches(call).count(), 1, "{call}");
+        }
+        for own in [
+            "UNLISTED_FORM_PREFIX",
+            "006a04",
+            "0x6a, 0x04",
+            "each_raw_tx(",
+        ] {
+            assert!(!source.contains(own), "the reader spells its own {own}");
+        }
     }
 }
