@@ -453,11 +453,28 @@ pub fn arc_verdict(status: u16, body: &str) -> Result<ArcOutcome, String> {
     Err(format!("ARC HTTP {status}: {body}"))
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+thread_local! {
+    /// The transactions (hex) a native test's passes posted.
+    pub(crate) static TEST_POSTED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The native tests' ARC: keeps what it is posted and accepts it.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+async fn post_arc_raw(_: &str, _: Option<&str>, tx_hex: &str) -> Result<(u16, String), String> {
+    TEST_POSTED.with(|posted| posted.borrow_mut().push(tx_hex.to_string()));
+    Ok((
+        200,
+        r#"{"txid":"","txStatus":"SEEN_ON_NETWORK","extraInfo":""}"#.into(),
+    ))
+}
+
 /// One raw `{ "rawTx": <hex> }` POST to an ARC-compatible `/v1/tx`, returning
 /// `(http_status, body)`. `Err` is transport-only (fetch/DNS/connect failure);
 /// the HTTP verdict is the CALLER's to classify ([`arc_verdict`] for the
 /// primary gate, [`corroborator_verdict`] for the #214 corroboration leg).
 /// `api_key: None` posts keyless (GorillaPool).
+#[cfg(not(all(test, not(target_arch = "wasm32"))))]
 async fn post_arc_raw(
     base_url: &str,
     api_key: Option<&str>,
