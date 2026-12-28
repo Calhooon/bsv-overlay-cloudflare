@@ -303,13 +303,17 @@ pub(crate) fn gated_bytes_within_the_limb(beef: &[u8]) -> Result<(), String> {
 
 /// The dead letter class of a replay the engine answered with an error (the E592 lens fold): a walk past the budget
 /// is "not now" (the same bytes breach again until they arrive proven), parked under #576's `not_now` class (one per
-/// txid, 200 a day); any other error is a `fault`.
+/// txid, 200 a day), and so is a merkle path the chain tracker did not answer for (`overlay_engine::unlisted_form`:
+/// nothing was judged); any other error is a `fault`.
 #[must_use]
 pub fn replay_error_class(
     e: &overlay_engine::engine::EngineError,
 ) -> crate::dead_letters::LetterClass {
     match e {
         overlay_engine::engine::EngineError::WalkCouldNotRun(_) => {
+            crate::dead_letters::LetterClass::NotNow
+        }
+        e if overlay_engine::unlisted_form::is_unlisted_form_not_now(e) => {
             crate::dead_letters::LetterClass::NotNow
         }
         _ => crate::dead_letters::LetterClass::Fault,
