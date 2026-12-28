@@ -36,6 +36,9 @@ pub(crate) fn engine_error_status(e: &EngineError) -> u16 {
         EngineError::InvalidQuery(_) => 400,
         EngineError::StorageError(_) => 500,
         EngineError::BroadcastError(_) => 502,
+        // An unproven transaction of the unlisted form whose merkle path the chain tracker did not answer for:
+        // nothing was judged, not now (the body: [`engine_error_answer`]). The refusal is an `SpvError`'s 400.
+        e if overlay_engine::unlisted_form::is_unlisted_form_not_now(e) => 503,
         EngineError::SpvError(_) => 400,
         EngineError::BeefParseError(_) => 400,
         EngineError::Other(_) => 500,
@@ -600,6 +603,18 @@ fn json_error_retryable(message: &str, status: u16) -> worker::Result<Response> 
     )?;
     let _ = resp.headers_mut().set("Retry-After", "1");
     Ok(resp)
+}
+
+/// An engine error's answer: the engine's "not now" for a merkle path its chain tracker did not answer for
+/// (`overlay_engine::unlisted_form`) says it is retryable, with no `walk-could-not-run` code, since a later run of the
+/// same bytes may pass ([`crate::ef_deferred::settle_answer`] queues the job again); every other is a plain error.
+fn engine_error_answer(e: &EngineError, status: u16) -> worker::Result<Response> {
+    let message = e.to_string();
+    if overlay_engine::unlisted_form::is_unlisted_form_not_now(e) {
+        json_error_retryable(&message, status)
+    } else {
+        json_error(&message, status)
+    }
 }
 
 fn text_response(body: &str, content_type: &str) -> worker::Result<Response> {
@@ -2523,7 +2538,7 @@ async fn submit_parts(
             counters.reason(SubmitReason::engine(&e));
             let status = engine_error_status(&e);
             worker::console_log!("POST /submit -> {} (submit failed)", status);
-            return json_error(&e.to_string(), status);
+            return engine_error_answer(&e, status);
         }
     };
     let engine_submit_ms = js_sys::Date::now() - engine_started;
@@ -4574,7 +4589,7 @@ pub async fn admin_readmit(
         Err(e) => {
             let status = engine_error_status(&e);
             worker::console_log!("POST /admin/readmit -> {status} (resubmit: {e})");
-            json_error(&e.to_string(), status)
+            engine_error_answer(&e, status)
         }
     }
 }
@@ -6397,6 +6412,111 @@ mod tests {
         })
         .unwrap();
         assert!(json.contains("\"retryable\":true"), "{json}");
+    }
+
+    /// The engine's two answers for an unproven transaction of the unlisted form
+    /// (`overlay_engine::unlisted_form`), from the engine's own question. The
+    /// chain tracker silent: 503 retryable, a deferred job is queued again, the
+    /// queue's letter is `not_now`, the reason is `walk_could_not_run`. The
+    /// tracker refusing the root: a final 400, the job settled, a `fault`,
+    /// `invalid_proof`.
+    #[test]
+    fn form_w_the_not_now_is_retried_and_the_refusal_is_final() {
+        use crate::dead_letters::LetterClass;
+        use crate::ef_deferred::{settle_answer, Settle};
+        use bsv_rs::transaction::{
+            Beef, ChainTracker, ChainTrackerError, MerklePath, MerklePathLeaf, Transaction,
+            TransactionInput, TransactionOutput,
+        };
+        use overlay_engine::unlisted_form::{is_unlisted_form_not_now, UNLISTED_FORM_PREFIX};
+
+        struct Tracker {
+            silent: bool,
+        }
+        #[async_trait::async_trait]
+        impl ChainTracker for Tracker {
+            async fn is_valid_root_for_height(
+                &self,
+                _: &str,
+                _: u32,
+            ) -> Result<bool, ChainTrackerError> {
+                if self.silent {
+                    return Err(ChainTrackerError::NetworkError("no answer".into()));
+                }
+                Ok(false)
+            }
+            async fn current_height(&self) -> Result<u32, ChainTrackerError> {
+                Ok(900_000)
+            }
+        }
+        let mut tx = Transaction::new();
+        let mut input = TransactionInput::new("77".repeat(32), 0);
+        input.unlocking_script = Some(bsv_rs::script::UnlockingScript::from_binary(&[]).unwrap());
+        tx.inputs.push(input);
+        tx.outputs.push(TransactionOutput::new(
+            0,
+            bsv_rs::script::LockingScript::from_binary(&UNLISTED_FORM_PREFIX).unwrap(),
+        ));
+        let mut beef = Beef::new();
+        let leaves = vec![
+            MerklePathLeaf::new(0, "ee".repeat(32)),
+            MerklePathLeaf::new_txid(1, tx.id()),
+        ];
+        let at = beef.merge_bump(MerklePath::new(800_000, vec![leaves]).unwrap());
+        beef.merge_raw_tx(tx.to_binary(), Some(at));
+        let body = beef.to_binary();
+
+        for silent in [true, false] {
+            let engine = overlay_engine::builder::EngineBuilder::new(Box::new(
+                overlay_engine::storage::memory::MemoryStorage::new(),
+            ))
+            .with_chain_tracker(Box::new(Tracker { silent }))
+            .build();
+            let e = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(engine.unlisted_form(&body))
+                .into_submit()
+                .expect_err("not proven here");
+            assert_eq!(is_unlisted_form_not_now(&e), silent, "{e}");
+            let status = engine_error_status(&e);
+            assert_eq!(status, if silent { 503 } else { 400 }, "{e}");
+            // The body each arm answers (`engine_error_answer`).
+            let message = e.to_string();
+            let text = if silent {
+                serde_json::to_string(&RetryableErrorBody {
+                    status: "error",
+                    message: &message,
+                    retryable: true,
+                })
+            } else {
+                serde_json::to_string(&super::ErrorBody {
+                    status: "error",
+                    message: &message,
+                })
+            }
+            .unwrap();
+            let (settled, class, reason) = if silent {
+                (Settle::Again, LetterClass::NotNow, "walk_could_not_run")
+            } else {
+                (Settle::Done, LetterClass::Fault, "invalid_proof")
+            };
+            assert_eq!(settle_answer(status, &text), settled, "{e}");
+            assert_eq!(crate::queue::replay_error_class(&e), class, "{e}");
+            assert_eq!(crate::submit_counters::Reason::engine(&e).slug(), reason);
+        }
+
+        // `/submit` and `/admin/readmit` answer an engine error by the one
+        // function, which reads the engine's "not now" as retryable.
+        let src = include_str!("routes.rs");
+        let answer = concat!("engine_error_", "answer(&e, status)");
+        for line in ["POST /submit -> {} (submit failed)", "(resubmit: {e})"] {
+            let arm = &src[src.find(line).unwrap()..];
+            assert!(
+                arm[..arm.find('}').unwrap() + 120].contains(answer),
+                "{line}"
+            );
+        }
     }
 
     // ── #228: /arc-ingest body classification (push-primary) ─────────────────
