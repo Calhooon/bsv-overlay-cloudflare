@@ -88,6 +88,21 @@ pub fn result_challenge_bytes(
     Some(s.into_bytes())
 }
 
+/// The public key an identity's text names. The spellings read are the
+/// house's own rule: hex digits of either case and nothing else, holding a
+/// compressed point (33 bytes, `02` or `03`) or an uncompressed one (65
+/// bytes, `04`) that is on the curve. Rows are keyed by the text, so which
+/// spellings of a key are read must not move with the key library's reader.
+fn identity_key(text: &str) -> Option<bsv_rs::primitives::ec::PublicKey> {
+    let bytes = hex::decode(text).ok()?;
+    match (bytes.len(), bytes.first()) {
+        (33, Some(0x02 | 0x03)) | (65, Some(0x04)) => {
+            bsv_rs::primitives::ec::PublicKey::from_bytes(&bytes).ok()
+        }
+        _ => None,
+    }
+}
+
 /// Verify one DER signature under `signer_identity_hex` over `challenge`
 /// with the public 'anyone' verifier — the mirror of the client's
 /// `anyoneVerifier.verifySignature({counterparty: signer, forSelf: false})`.
@@ -107,7 +122,7 @@ pub fn anyone_sig_verifies(
     sig_hex: &str,
     protocol: bsv_rs::wallet::Protocol,
 ) -> bool {
-    let Ok(signer) = bsv_rs::primitives::ec::PublicKey::from_hex(signer_identity_hex) else {
+    let Some(signer) = identity_key(signer_identity_hex) else {
         return false;
     };
     let Ok(sig) = hex::decode(sig_hex) else {
@@ -247,5 +262,79 @@ mod tests {
         r.winner = r.winner.to_ascii_uppercase();
         r.settle_txid = r.settle_txid.to_ascii_uppercase();
         assert_eq!(claim_tier(&r), 2);
+    }
+
+    /// The spellings of one real key (the goldens' winner, `PrivateKey(1)`)
+    /// and of bad keys, each with whether it is read. FROZEN.
+    fn identity_spellings() -> Vec<(&'static str, String, bool)> {
+        const X: &str = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+        const Y: &str = "483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8";
+        // The other point with this X (its Y is odd).
+        const NEG_Y: &str = "b7c52588d95c3b9aa25b0403f1eef75702e84bb7597aabe663b82f6f04ef2777";
+        let key = format!("02{X}");
+        vec![
+            ("compressed, lower case", key.clone(), true),
+            ("compressed, upper case", key.to_uppercase(), true),
+            ("compressed, mixed case", key.replacen("be", "Be", 1), true),
+            ("compressed, the odd point", format!("03{X}"), true),
+            ("uncompressed 04", format!("04{X}{Y}"), true),
+            (
+                "uncompressed 04, upper case",
+                format!("04{X}{Y}").to_uppercase(),
+                true,
+            ),
+            (
+                "uncompressed 04, the odd point",
+                format!("04{X}{NEG_Y}"),
+                true,
+            ),
+            (
+                "uncompressed 04, Y off the curve",
+                format!("04{X}{X}"),
+                false,
+            ),
+            ("tag 05", format!("05{X}"), false),
+            ("hybrid 06, its parity", format!("06{X}{Y}"), false),
+            ("hybrid 07, its parity", format!("07{X}{NEG_Y}"), false),
+            ("hybrid 07, the wrong parity", format!("07{X}{Y}"), false),
+            ("odd length, the leading 0 dropped", key[1..].into(), false),
+            (
+                "odd length, the last digit dropped",
+                key[..65].into(),
+                false,
+            ),
+            ("64 digits, X alone", X.into(), false),
+            ("68 digits, a byte after", format!("{key}00"), false),
+            ("68 digits, a byte before", format!("00{key}"), false),
+            ("a space before", format!(" {key}"), false),
+            ("a newline after", format!("{key}\n"), false),
+            ("a space on each side", format!(" {key} "), false),
+            ("a 0x prefix", format!("0x{key}"), false),
+            ("a non-hex character", format!("{}g", &key[..65]), false),
+            ("X not on the curve", format!("02{:064x}", 5), false),
+            ("empty", String::new(), false),
+            ("one zero byte", "00".into(), false),
+        ]
+    }
+
+    #[test]
+    fn an_identitys_spellings_are_the_houses() {
+        for (name, text, read) in identity_spellings() {
+            assert_eq!(identity_key(&text).is_some(), read, "{name}: {text:?}");
+        }
+    }
+
+    /// Expected to go RED on a later line of the key library, whose reader
+    /// may take more spellings. What to do then: keep the house's answer
+    /// (the frozen table above does not move) and delete this test.
+    #[test]
+    fn an_identitys_spellings_are_the_key_librarys_today() {
+        for (name, text, _) in identity_spellings() {
+            assert_eq!(
+                bsv_rs::primitives::ec::PublicKey::from_hex(&text).ok(),
+                identity_key(&text),
+                "{name}: {text:?}"
+            );
+        }
     }
 }
