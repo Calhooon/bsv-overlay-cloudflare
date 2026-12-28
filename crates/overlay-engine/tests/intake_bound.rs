@@ -704,6 +704,47 @@ impl Xorshift {
     }
 }
 
+/// The frame reader hands out exactly the raw transactions `parse_beef` reads
+/// from `body`, in its order; so does it from `body` with each transaction's
+/// first output made to begin with the seven bytes of
+/// `unlisted_form::UNLISTED_FORM_PREFIX`, and the scan finds them all.
+fn scan_sees_what_the_parse_reads(body: &[u8]) {
+    use bsv_overlay_engine::unlisted_form::{scan, UNLISTED_FORM_PREFIX};
+    let parsed = beef_limits::parse_beef(body, &beef_limits::ENGINE_BEEF_LIMITS).unwrap();
+    let txs: Vec<&Transaction> = parsed.txs.iter().filter_map(|t| t.tx()).collect();
+    let raws: Vec<Vec<u8>> = txs.iter().map(|tx| tx.to_binary()).collect();
+    let mut seen: Vec<&[u8]> = Vec::new();
+    assert!(bsv_overlay_engine::stream_sizing::each_raw_tx(
+        body,
+        &mut |raw| seen.push(raw)
+    ));
+    assert_eq!(seen, raws, "{}", hex::encode(body));
+    let of_the_form = txs.iter().zip(&raws).filter(|(tx, _)| {
+        let first = &tx.outputs[0].locking_script;
+        first.to_binary().starts_with(&UNLISTED_FORM_PREFIX)
+    });
+    let of_the_form: Vec<&Vec<u8>> = of_the_form.map(|(_, raw)| raw).collect();
+    assert_eq!(scan(body).found, of_the_form);
+
+    let mut changed = Beef::with_version(parsed.version);
+    for tx in txs {
+        // Built anew: a parsed transaction writes back the bytes it was read from.
+        let mut of_the_form = Transaction::new();
+        of_the_form.version = tx.version;
+        of_the_form.inputs.clone_from(&tx.inputs);
+        of_the_form.outputs.clone_from(&tx.outputs);
+        of_the_form.lock_time = tx.lock_time;
+        of_the_form.outputs[0].locking_script =
+            LockingScript::from_binary(&UNLISTED_FORM_PREFIX).unwrap();
+        changed.merge_raw_tx(of_the_form.to_binary(), None);
+    }
+    let expected = changed.txs.len();
+    let changed = changed.to_binary();
+    let scanned = scan(&changed);
+    assert!(scanned.followed);
+    assert_eq!(scanned.found.len(), expected);
+}
+
 /// H1: THE FRAME READ NEVER COUNTS FEWER NODES THAN A READER THAT PAYS. Over
 /// generated and mutated merkle paths and BEEFs (V1, V2, atomic; a byte set,
 /// a bit flipped, a flag byte set to 0..=6, 0x80, 0xfd..=0xff, a byte
@@ -796,6 +837,9 @@ fn ibf_h1_the_frame_read_never_counts_fewer_nodes_than_the_sdk() {
                             stream_parsed += 1;
                         } else {
                             beefs_parsed += 1;
+                        }
+                        if reader == "parse_beef" {
+                            scan_sees_what_the_parse_reads(&b);
                         }
                         let frame = proof_limb(&b, u64::MAX).unwrap();
                         assert!(
