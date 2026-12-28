@@ -65,6 +65,10 @@ impl Reason {
             }
             EngineError::WalkCouldNotRun(_) => Self::WalkCouldNotRun,
             EngineError::BeefParseError(_) => Self::InvalidBeef,
+            // The chain tracker did not answer: no proof was judged.
+            e if overlay_engine::unlisted_form::is_unlisted_form_not_now(e) => {
+                Self::WalkCouldNotRun
+            }
             EngineError::SpvError(_) => Self::InvalidProof,
             EngineError::UnsupportedTopic(_) => Self::UnsupportedTopic,
             EngineError::StorageError(_) => Self::StorageFault,
