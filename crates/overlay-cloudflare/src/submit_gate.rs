@@ -158,15 +158,17 @@
 //! (Rule 14: the victims of this failure are precisely the population least
 //! able to report it).
 //!
-//! ## The already-known idempotency that makes migration free
+//! ## What a re-submit of an already-broadcast tx is answered
 //!
-//! Migrating an honest submit to `broadcast-gated` does **not** cost a second
-//! real broadcast: `broadcaster::already_known` treats "already"/"known"/
-//! "mined"/"seen"/node code 257 in any dress as `Accepted`, on both the primary
-//! (`arc_verdict`) and corroborating (`corroborator_verdict`) legs and on both
-//! 2xx-with-error-status and non-2xx bodies; and `MINED` (rank 9) outranks the
-//! `SEEN_ON_NETWORK` gate (rank 7), so a mined tx reads as `Reached`. A
-//! re-submit of an already-broadcast tx therefore passes the gate idempotently.
+//! By a typed status word: `MINED` (rank 9) outranks the `SEEN_ON_NETWORK`
+//! gate (rank 7), so a mined tx reads as `Reached` and passes the gate.
+//! Free text is no accept: where `broadcaster::already_known` reads "already"/
+//! "known"/"mined"/"seen"/node code 257, on the primary (`arc_verdict`) and
+//! corroborating (`corroborator_verdict`) legs, in a 2xx typed refusal's
+//! `extraInfo` or in a non-2xx body, the answer is a receipt
+//! (`AcceptedPending`). Where Arcade accepted the bytes, a corroborator's
+//! receipt admits the tx pending, `network_seen` unlatched; where Arcade
+//! refused them or was not asked, it is the retryable 502.
 //!
 //! **The prerequisite that is NOT free:** the gated path first converts the
 //! BEEF to Extended Format, and `ef::beef_to_ef_batch` hard-errors when the

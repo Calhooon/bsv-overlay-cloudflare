@@ -1294,6 +1294,7 @@ pub(crate) async fn submit_resumed(
         &counters,
     )
     .await;
+    let counters = counters.finish_run(out.as_ref().map_or(500, Response::status_code));
     if let Ok(db) = env.d1("OVERLAY_DB") {
         ctx.wait_until(counters.flush(db));
     }
@@ -1938,7 +1939,7 @@ async fn submit_parts(
                     let mut subject_by: Option<crate::ops::SeenSource> = None;
                     for (leg_txid, hex_body) in &dual_legs {
                         let (res, by) =
-                            crate::broadcaster::corroborate_tx_hex(dual_key.as_deref(), dual_host.as_deref(), hex_body).await;
+                            crate::broadcaster::corroborate_tx_hex(dual_key.as_deref(), dual_host.as_deref(), leg_txid, hex_body).await;
                         if *leg_txid == dual_txid {
                             subject_outcome = res;
                             subject_by = by;
@@ -1993,6 +1994,7 @@ async fn submit_parts(
         // for a count. The request defers from the cursor (202); in a run
         // the answer names the next run's cursor.
         if let Some(reached) = arcade.corroboration_paused_at() {
+            counters.ladder_ended(arcade.receipt_answered(), &arcade_outcome);
             counters.reason(SubmitReason::Queued);
             return crate::ef_deferred::pause(
                 env,
@@ -2045,6 +2047,7 @@ async fn submit_parts(
         } else {
             arcade_outcome
         };
+        counters.ladder_ended(arcade.receipt_answered(), &arcade_outcome);
         // #195: keep segments DISJOINT and attributable — the corroborate leg
         // runs inside the gated broadcast's wall-clock, so it is carved out of
         // `arcade-broadcast` and reported as its own `corroborate` segment
@@ -2180,10 +2183,13 @@ async fn submit_parts(
                 // `ADMIT_FAST` for EVERY gated subject (the fast answer: the
                 // door walked the scripts, Arcade validated and queued the
                 // bytes, nothing polled on the wire), otherwise (the witnessed
-                // mode) only for a proven-ancestry single leg whose tracker
-                // lagged and whose corroborator was inconclusive (the
-                // broadcaster never pends an unproven-ancestry subject there,
-                // #267), or, in either mode, a re-present the pre-flight
+                // mode) for a subject Arcade accepted and the corroborator
+                // answered with a receipt in free text, whatever its ancestry,
+                // or for a proven-ancestry single leg whose tracker lagged and
+                // whose corroborator was inconclusive (an unproven-ancestry
+                // subject on an inconclusive corroborator is not pended there,
+                // #267, but for a duplicate of a standing admission, #637),
+                // or, in either mode, a re-present the pre-flight
                 // probe found stored at SEEN (bsv-low #636: a stored word
                 // admits pending, never latched). Either way: ADMIT, do NOT latch `network_seen`
                 // (nothing witnessed it), and hand the witness to the PENDING
@@ -2201,7 +2207,11 @@ async fn submit_parts(
                 // a refusal).
                 worker::console_log!(
                     "broadcast-gated(arcade): {subject_txid} admitted PENDING ({pending}; {}) — SEEN unwitnessed; the pending watch owns the witness",
-                    crate::broadcaster::pending_admission_words(admit_fast, duplicate_echo)
+                    crate::broadcaster::pending_admission_words(
+                        admit_fast,
+                        duplicate_echo,
+                        arcade.receipt_answered()
+                    )
                 );
                 // loop 18 (the gate's HIGH-2): the network holds these bytes NOW — an open eviction is stale.
                 if let Some(ev) = door_open.take() {
@@ -2347,6 +2357,13 @@ async fn submit_parts(
                 );
                 if arcade.terminal_judgement().is_none() {
                     counters.reason(SubmitReason::broadcast(&transport));
+                    if let Some(line) = crate::broadcaster::receipt_answer_line(
+                        &subject_txid,
+                        &transport,
+                        efs.len(),
+                    ) {
+                        worker::console_log!("{line}");
+                    }
                 }
                 let resp = json_error(&format!("broadcast failed: {transport}"), 502)?;
                 return Ok(with_server_timing(resp, &gated_timing));

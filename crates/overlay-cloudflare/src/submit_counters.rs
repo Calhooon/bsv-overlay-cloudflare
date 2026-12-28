@@ -31,6 +31,7 @@ reasons! {
     TerminalCapped => "terminal_judged_capped",
     TerminalNotFinal => "terminal_judged_not_final",
     CorroboratorUnconfirmed => "corroborating_broadcaster_could_not_confirm",
+    CorroboratorReceipt => "corroborating_broadcaster_answered_in_free_text",
     StoredEchoUnderEviction => "stored_echo_under_eviction",
     BroadcastFault => "broadcast_fault",
     NetworkRejected => "network_rejected",
@@ -86,8 +87,11 @@ impl Reason {
     }
 
     pub(crate) fn broadcast(error: &str) -> Self {
-        // The broadcaster's fixed class, never a slug derived from its detail.
-        if error.contains("but the corroborating broadcaster could not confirm it") {
+        // The broadcaster's fixed class, never a slug derived from its detail. The receipt first: its words can stand
+        // inside another fold's inconclusive answer.
+        if crate::broadcaster::is_receipt_answer(error) {
+            Self::CorroboratorReceipt
+        } else if error.contains("but the corroborating broadcaster could not confirm it") {
             Self::CorroboratorUnconfirmed
         } else if error == crate::broadcaster::STORED_ECHO_UNDER_EVICTION {
             // the B-DOOR-3 lens's M1 (b): #612's POST echo and #636's probe under an OPEN eviction, the probe's 30
@@ -124,6 +128,9 @@ pub(crate) struct SubmitCounters {
     /// an admission (the W1-OBS lens's LOW-2).
     reason: Cell<Option<Reason>>,
     couriers: crate::courier_counters::Counters,
+    /// A second broadcaster answered for the subject with a receipt and the ladder did not end accepted
+    /// ([`Self::ladder_ended`]), whatever words its error carries.
+    receipt: Cell<bool>,
     deltas: RefCell<BTreeMap<String, u64>>,
 }
 
@@ -132,6 +139,7 @@ impl SubmitCounters {
         Self {
             reason: Cell::new(None),
             couriers: crate::courier_counters::Counters::new(crate::courier_counters::Reader::Door),
+            receipt: Cell::new(false),
             deltas: RefCell::default(),
         }
     }
@@ -158,6 +166,34 @@ impl SubmitCounters {
         }
     }
 
+    /// The gated ladder's outcome, and whether a second broadcaster's answer in it was a receipt. An accept, pending
+    /// or not, clears the note: a later fault of that request is not the receipt's.
+    pub(crate) fn ladder_ended(
+        &self,
+        receipt: bool,
+        outcome: &Result<crate::broadcaster::ArcOutcome, String>,
+    ) {
+        use crate::broadcaster::ArcOutcome;
+        let accepted = matches!(
+            outcome,
+            Ok(ArcOutcome::Accepted(_) | ArcOutcome::AcceptedPending(_))
+        );
+        self.receipt.set(receipt && !accepted);
+    }
+
+    fn count_receipt(&self, not_accepted: bool) {
+        if not_accepted && self.receipt.get() {
+            self.bump(crate::ops::COUNTER_SUBMIT_NOT_ACCEPTED_ON_RECEIPT, 1);
+        }
+    }
+
+    /// A deferred job's run ended with this status. No answer is counted (the caller had its 202); a receipt behind
+    /// a run that did not settle accepted is. 200 is the run's accept; its 202 is a paused walk.
+    pub(crate) fn finish_run(self, status: u16) -> Self {
+        self.count_receipt(status != 200);
+        self
+    }
+
     /// Consuming the request prevents a second answer from being counted.
     pub(crate) fn finish_answer(self, status: u16) -> Self {
         // A deferred job can fail before it is queued; only a 202 is queued.
@@ -167,6 +203,7 @@ impl SubmitCounters {
         for name in counter_names(status, self.reason.get().unwrap_or(Reason::Unclassified)) {
             self.bump(name, 1);
         }
+        self.count_receipt(status != 200);
         self
     }
 
@@ -201,6 +238,7 @@ mod tests {
             (400, Reason::ScriptRefused),
             (503, Reason::WalkCouldNotRun),
             (502, Reason::CorroboratorUnconfirmed),
+            (502, Reason::CorroboratorReceipt),
             (202, Reason::Queued),
             (401, Reason::OperatorAuthRequired),
             (422, Reason::NetworkRejected),
@@ -228,6 +266,14 @@ mod tests {
         assert_eq!(count("submit_answer_200_total"), 3);
         assert_eq!(count("submit_answer_reason_admit_queued_total"), 1);
         assert_eq!(count("submit_answer_422_total"), 2);
+        assert_eq!(
+            count("submit_answer_reason_corroborating_broadcaster_could_not_confirm_total"),
+            1
+        );
+        assert_eq!(
+            count("submit_answer_reason_corroborating_broadcaster_answered_in_free_text_total"),
+            1
+        );
         assert_eq!(count("submit_answer_reason_queued_total"), 1);
         assert_eq!(count("submit_answer_reason_queue_fault_total"), 1);
         assert_eq!(count("submit_existing_total"), cases.len() as u64);
