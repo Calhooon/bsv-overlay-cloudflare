@@ -3699,14 +3699,17 @@ impl Engine {
     /// The roots of `reached` (display txids, in order; a repeat or a second
     /// transaction of one BUMP asks nothing more), each BUMP's root computed
     /// and asked of the tracker once. None reached: the body is not parsed.
-    async fn check_reached_roots(
+    /// Each is drawn from `reached` as its turn comes, and none after the
+    /// first that fails.
+    async fn check_reached_roots<S: std::borrow::Borrow<String>>(
         chain_tracker: Option<&dyn bsv_rs::transaction::ChainTracker>,
         beef_bytes: &[u8],
-        reached: &[String],
+        reached: impl IntoIterator<Item = S>,
     ) -> Result<(), EngineError> {
         let spv =
             |msg: String| EngineError::SpvError(format!("Unable to verify SPV information: {msg}"));
-        if reached.is_empty() {
+        let mut reached = reached.into_iter().peekable();
+        if reached.peek().is_none() {
             return Ok(());
         }
         let beef = beef_limits::parse_beef(beef_bytes, &beef_limits::ENGINE_BEEF_LIMITS)
@@ -3729,6 +3732,7 @@ impl Engine {
         // reads as "hold").
         let mut tip: Option<u32> = None;
         for txid in reached {
+            let txid: &String = txid.borrow();
             let Some(&at) = proven_in.get(txid.as_str()) else {
                 return Err(spv(format!("transaction {txid} is not in the BEEF")));
             };
@@ -7340,7 +7344,7 @@ async fn verify_spv_trusting(
 pub(crate) async fn check_roots(
     chain_tracker: &dyn bsv_rs::transaction::ChainTracker,
     beef_bytes: &[u8],
-    reached: &[String],
+    reached: impl IntoIterator<Item = String>,
 ) -> Result<(), EngineError> {
     Engine::check_reached_roots(Some(chain_tracker), beef_bytes, reached).await
 }
@@ -15477,7 +15481,7 @@ mod tests {
             let body = &src[src.find(name).unwrap_or_else(|| panic!("{name}"))..];
             &body[..body.find(end).unwrap()]
         };
-        let each = of("    async fn check_reached_roots(", "\n    }\n");
+        let each = of("    async fn check_reached_roots<", "\n    }\n");
         let each = &each[each.find("for txid in reached {").unwrap()..];
         for scan in [
             "find_bump(",

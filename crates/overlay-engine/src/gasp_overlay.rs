@@ -1303,6 +1303,10 @@ impl GASPStorage for OverlayGASPStorage<'_> {
     ///   verified too. If the stored BEEF is itself incomplete the verifier
     ///   refuses, and the graph is discarded as in the reference. Only the
     ///   CHECKED copy is merged; the finalized bytes are untouched.
+    ///   A stored body that holds an unproven transaction of the unlisted form
+    ///   (`unlisted_form.rs`) is `GASPError::AnchorUnavailable`, never a
+    ///   refusal: the graph is the peer's, the row is ours, and the graph is
+    ///   asked for again until the row holds none.
     /// - *Every node is an input of its parent* (`read_anchor_input`).
     /// - *A conflicting spend refuses the graph.* Two transactions of one
     ///   graph that spend the same outpoint cannot both be admitted by the
@@ -1359,7 +1363,8 @@ impl GASPStorage for OverlayGASPStorage<'_> {
     /// merkle paths are not checked, here or in the reference; they are bound
     /// to the verified root by txid instead. The one exception is a node of
     /// the unlisted form (`unlisted_form.rs`): wherever it stands in the
-    /// graph, the tracker is asked for the root of its own path. Step 2 is
+    /// graph, the tracker is asked for the root of its own path (and once
+    /// more over the merged body when a stored source holds one). Step 2 is
     /// one manager call per transaction and one storage read per input that
     /// is not already a coin of the set, which is what the finalize submits
     /// cost again.
@@ -1433,6 +1438,9 @@ impl GASPStorage for OverlayGASPStorage<'_> {
                 "graph {graph_id}: the root BEEF could not be read within the budget (over_proof: {stop})"
             )));
         }
+        // The outputs of our own whose stored body holds a transaction of the
+        // unlisted form (asked below).
+        let mut stored_forms: Vec<String> = Vec::new();
         if !anchor.absent_sources.is_empty() {
             let mut merged = beef_limits::parse_beef(&root_beef, &beef_limits::PEER_BEEF_LIMITS)
                 .map_err(|e| refused(format!("root BEEF does not parse: {e}")))?;
@@ -1443,34 +1451,55 @@ impl GASPStorage for OverlayGASPStorage<'_> {
                     .await
                     .map_err(|e| unavailable(format!("reading {txid}.{output_index}: {e}")))?;
                 if let Some(stored) = held.and_then(|output| output.beef) {
-                    if let Ok(stored) =
+                    if let Ok(parsed) =
                         beef_limits::parse_beef(&stored, &beef_limits::STORED_BEEF_LIMITS)
                     {
-                        merged.merge_beef(&stored);
+                        if !crate::unlisted_form::scan(&stored).found.is_empty() {
+                            stored_forms.push(format!("{txid}.{output_index}"));
+                        }
+                        merged.merge_beef(&parsed);
                     }
                 }
             }
             root_beef = merged.to_binary();
         }
-        // An unproven transaction of the unlisted form (`unlisted_form.rs`):
-        // the graph is refused and the cursor moves on; a tracker that does
-        // not answer is asked again. The finalize submits ask it too, but a
-        // refusal there is a graph that did not land, which holds the cursor
-        // below it. Asked over the root's body as merged (the sources the
-        // storage holds are in no node), then of every node of the form with
-        // its own proof: an ancestor behind a proven node is not in that body.
-        let form = |answer: crate::unlisted_form::FormAnswer| match answer.into_submit() {
-            Err(e) if crate::unlisted_form::is_unlisted_form_not_now(&e) => {
-                Err(unavailable(e.to_string()))
-            }
-            answer => answer.map_err(|e| refused(e.to_string())),
-        };
-        form(crate::unlisted_form::ask(self.chain_tracker, &root_beef, self.walk_budget).await)?;
+        // An unproven transaction of the unlisted form (`unlisted_form.rs`).
+        // First the graph's OWN: every node of the form is asked with its own
+        // proof (an ancestor behind a proven node is not in the root's body).
+        // One that is not proven refuses the graph and the cursor moves on; a
+        // tracker that does not answer is asked again. The finalize submits
+        // ask it too, but a refusal there is a graph that did not land, which
+        // holds the cursor below it.
         for key in &anchor.order {
             if anchor.assembly.is_unlisted_form(key) {
                 let body = anchor.assembly.beef_of(key);
-                form(crate::unlisted_form::ask(self.chain_tracker, &body, self.walk_budget).await)?;
+                crate::unlisted_form::ask(self.chain_tracker, &body, self.walk_budget)
+                    .await
+                    .into_submit()
+                    .map_err(|e| {
+                        if crate::unlisted_form::is_unlisted_form_not_now(&e) {
+                            unavailable(e.to_string())
+                        } else {
+                            refused(e.to_string())
+                        }
+                    })?;
             }
+        }
+        // Then OUR STORE'S: the graph's own have all passed, so one that fails
+        // in the merged body came with a stored source. That says nothing of
+        // the peer's graph: it is held and asked again until the stored row
+        // holds none. A merged body past the proof limb is not asked: the
+        // check below holds it.
+        if !stored_forms.is_empty() && self.walk_budget.proof_limb(&root_beef).is_ok() {
+            crate::unlisted_form::ask(self.chain_tracker, &root_beef, self.walk_budget)
+                .await
+                .into_submit()
+                .map_err(|e| {
+                    unavailable(format!(
+                        "a source merged from this engine's own storage (the stored BEEF of {}): {e}",
+                        stored_forms.join(", ")
+                    ))
+                })?;
         }
         let tracker = self.chain_tracker.map(FaultNotingTracker::new);
         let verdict = crate::engine::verify_spv_like_the_reference(
