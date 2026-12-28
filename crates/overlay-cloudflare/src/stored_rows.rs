@@ -22,8 +22,9 @@
 //!   `transaction_from_beef`): read back as the Worker reads them, `hex(beef)
 //!   AS beef` decoded by `d1::beef_of_hex_column`. A BEEF stored as hex TEXT
 //!   is then its ASCII bytes, which the door refuses, as at the Worker.
-//!   (`transactions_evicted` has no Rust reader: it is restored by SQL into
-//!   `transactions`, where this read applies.)
+//!   (An eviction moves a row into its table's `_evicted` twin, and a
+//!   readmission restores it by SQL: `transactions_evicted` is read here as
+//!   the table it returns to.)
 //! - `mutation_dead_letters.message`: the Worker reads a parked letter's
 //!   bytes only when the operator's lever re-drives it, so the reader builds
 //!   the lever's message (`dead_letters::redrive_message`) and reads it
@@ -56,7 +57,8 @@
 //! - PORT-0811: the D1 columns holding a raw transaction a Worker parses back
 //!   (`hopsweep_records.sweepRawHex`, the owed judge's filed sweep and its
 //!   `sweep_output_sats`; `potrefund_records.refundRawHex`, the records
-//!   door's chain no-op and the owed judge's refunds), each through
+//!   door's chain no-op and the owed judge's refunds, and the same column of
+//!   its twin `potrefund_records_evicted`, under its own name), each through
 //!   `Transaction::from_binary` and `sighash::parse_transaction`, the readers
 //!   bsv-rs 0.8.5 and 0.8.11 made refuse a byte after the transaction
 //!   (GHSA-j8hr-pjhm-6h27, GHSA-67vc-6c8g-7x48): such a row is
@@ -71,7 +73,11 @@
 //!   kind=ef_job`), then the BEEF as every stored BEEF above (by the job's
 //!   subject txid) and the gated arm's conversion (`ef::beef_to_ef_batch`,
 //!   `REFUSED .. kind=ef_batch`). An R2 job whose object is not in the
-//!   directory is `UNREAD`.
+//!   directory is `UNREAD`. A job SETTLED (`done`, `failed`) of which no byte
+//!   is left is neither: the Worker deletes a job's bytes when it settles and
+//!   keeps its row for some days. It is a `SETTLED` line, counted apart
+//!   (`settled_jobs=`), never the run's failure. A settled job with some of
+//!   its bytes left is read as any other.
 //! - PORT-0811 fold: `handfile_batches.payloadsHex`, read back by both
 //!   Workers through `HandfileBatch::of_stored` (`REFUSED .. kind=payloads`
 //!   when it does not read: the Worker then serves the row without its batch)
@@ -117,34 +123,78 @@
 //! deferred graphs' nodes, the raw-transaction columns and a handfile batch's
 //! refund. The classes, each counted in the `SUMMARY`:
 //! - `form-unproven` (`form_unproven=`): the row's bytes hold NO merkle path
-//!   for that entry. THE RUN FAILS on any. The operator cleans the row, by
-//!   its table: a `transactions` row's outpoints are evicted
-//!   (`/admin/evictOutpoint`); a parked letter is discarded by its key
-//!   (`/internal/discard-dead-letters`); a deferred job or graph settles or is
-//!   swept, and the check is run again. `pot_beefs` and
-//!   `transactions_evicted` rows have no route that takes out one row, and
-//!   the filed ones (`hopsweep_records`, `potrefund_records`,
-//!   `handfile_batches`) are never deleted: such a row is handled by hand,
-//!   by the key printed. A raw column carries no path at all, so an entry
-//!   there is always this class, mined or not (`position=raw`).
+//!   for that entry. THE RUN FAILS on any. What the operator does is below, by
+//!   table and by the line's `position=`.
 //! - `form-with-path` (`form_with_path=`): the bytes hold a path for it. The
 //!   export holds no headers, so the path is NOT judged here: the line ends
 //!   `height=<claimed> root=<computed>` and the operator asks the header
 //!   service for that height's merkle root. Equal: the chain has it, the row
-//!   stays. Not equal: it is cleaned as an unproven one. Never the run's
-//!   failure by itself.
+//!   stays. Not equal: it is treated as an unproven one. Never the run's
+//!   failure by itself, but the `VERDICT` line counts it.
 //! - `form-unjudged` (`form_unjudged=`), `owed_spender_bytes` alone: the row
 //!   keeps no script (`bytesJson`: an output's address, its satoshis and
 //!   whether it is a pot's lock), so the form cannot be read from it. A row
 //!   whose first output is a P2PKH or a pot's lock is not of the form; every
 //!   other is named, and the operator reads that txid's first output from an
-//!   explorer. Never the run's failure.
+//!   explorer. Never the run's failure, but the `VERDICT` line counts it.
+//!
+//! WHAT THE OPERATOR DOES with a `form-unproven` line. First ask whether its
+//! `txid` is mined; then, by the line's `table=`:
+//! - `transactions`, by the line's `position=`:
+//!   - `subject` (the entry is the row's own transaction): if it is mined,
+//!     nothing is evicted, the proof completion writes its path into the row.
+//!     If not, evict each of the row's outpoints (`/admin/evictOutpoint`).
+//!     THAT DELETES FOR GOOD: the `outputs` row, then the `transactions` row
+//!     with its last output. There is no twin and no undo, and a plain
+//!     re-submit of the same transaction is deduplicated, so it does not
+//!     bring the row back.
+//!   - `ancestor` or `stray` (the entry is another transaction in the row's
+//!     body): DO NOT EVICT, the row's own transaction may be honest. What needs
+//!     replacing is the row's stored body. Nothing does that by itself: the
+//!     proof completion adds a path to a `transactions` body and takes no
+//!     transaction out of it. It is a repair by hand: once the row's own
+//!     transaction is mined, the body to write is that transaction with its
+//!     own path and nothing under it; before that, a body whose entry of the
+//!     form carries its path.
+//!   - `unread`: the door refuses the body (its `REFUSED` line is beside it),
+//!     so the place is not known: find it by hand, and evict nothing before.
+//! - `pot_beefs`: no route takes out one row. While the row is not latched
+//!   (`proof_verified` 0) and holds no path of its own, the proof completion
+//!   replaces the body, once the row's own transaction is mined, with that
+//!   transaction and its path alone: an `ancestor` or `stray` entry goes with
+//!   it and a `subject` gains its path. Any other row is a repair by hand.
+//! - `transactions_evicted`: no step while the row is there; no route takes out
+//!   one row. A readmission moves it back into `transactions` as it is: run
+//!   the check again after one, and follow the `transactions` step.
+//! - `hopsweep_records`, `potrefund_records`, `potrefund_records_evicted`,
+//!   `handfile_batches` (`position=raw`): A FILED ROW IS LEFT. These rows are
+//!   never deleted. Give the line's key to the app layer's holder, who adds
+//!   the read filters at the two routes that serve it. A raw column carries
+//!   no path, so a MINED transaction of the form there is this class too and
+//!   still fails the run: check it by its txid; a mined one needs nothing.
+//! - `mutation_dead_letters`: discard the letter by its key
+//!   (`/internal/discard-dead-letters`).
+//! - `ef_deferred_jobs`, `gasp_deferred_graphs`: let the job or the graph settle
+//!   or be swept, and run the check again.
 //!
 //! What this leg does not see: bytes the reads above refuse to hand out (a
 //! letter past the proof limb, a torn job, an object not saved beside the
 //! export: each already fails the run), an object of the bucket that no
-//! letter and no job of the export names, and the `outputs` rows (their
-//! transaction is the `transactions` row).
+//! letter and no job of the export names, and the `outputs` and
+//! `outputs_evicted` rows (a script; their transaction is the `transactions`
+//! or `transactions_evicted` row). Of the tables an eviction moves
+//! (`admit_fast::MOVED_TABLES`) the other twins keep ids, keys, signatures and
+//! cards, and no transaction.
+//!
+//! A PARTIAL INPUT IS SAID: a table or a column the reader reads and the input
+//! does not hold is one line (`ABSENT table=<name>`, with ` column=<name>` when
+//! the table is there without it), counted in the `SUMMARY` (`absent=`), never
+//! the run's failure. A clean verdict covers only what was read. A twin is
+//! made at its table's first eviction, so a database may have none.
+//!
+//! The last line is `VERDICT clean`, or `VERDICT clean, <n> paths and <m>
+//! spender rows to check by hand` when entries of the last two classes remain,
+//! or `VERDICT FAILED: ..`.
 //!
 //! Inputs, named by `STORED_ROWS_INPUT` (comma-separated paths):
 //! - `*.sql`: `wrangler d1 export <db> --remote --output <file>.sql`, loaded
@@ -178,6 +228,46 @@ use rusqlite::Connection;
 use crate::gasp_deferred::{self, DeferredHead, DeferredRead, DeferredRows};
 use crate::queue::{self, BeefRef, BlobFault, MissingVerdict, ReadStep, ReplayBytes};
 use crate::submit_census;
+
+/// Every table the reader reads, with the columns its reads name (those a
+/// migration run below adds are left out): what an input does not hold of them
+/// is an `ABSENT` line.
+const READ_TABLES: &[(&str, &[&str])] = &[
+    ("transactions", &["txid", "beef", "has_proof"]),
+    ("transactions_evicted", &["txid", "beef"]),
+    ("pot_beefs", &["txid", "beef", "proof_verified"]),
+    ("mutation_dead_letters", &["txid", "topics", "message"]),
+    (
+        "hopsweep_records",
+        &["txid", "outputIndex", "sweepTxid", "sweepRawHex"],
+    ),
+    (
+        "potrefund_records",
+        &["txid", "outputIndex", "refundRawHex"],
+    ),
+    (
+        "potrefund_records_evicted",
+        &["txid", "outputIndex", "refundRawHex"],
+    ),
+    ("ef_deferred_jobs", &["reference"]),
+    ("ef_deferred_chunks", &["reference", "idx", "bytes"]),
+    (
+        "handfile_batches",
+        &[
+            "batchKey",
+            "hopTxid",
+            "payloadsHex",
+            "identitySigHex",
+            "settleSigHex",
+        ],
+    ),
+    ("gasp_deferred_graphs", &["host", "topic", "outpoint"]),
+    (
+        "gasp_deferred_graph_chunks",
+        &["host", "topic", "outpoint", "gen", "seq", "part"],
+    ),
+    ("owed_spender_bytes", &["txid", "bytesJson"]),
+];
 
 /// What one read of an export found.
 #[derive(Debug, Default)]
@@ -235,6 +325,12 @@ pub(crate) struct Summary {
     /// output is of the form (`FORM kind=form-unjudged`). Never the run's
     /// failure.
     pub form_unjudged: u64,
+    /// Deferred EF jobs settled (`done`, `failed`) of which no byte is left:
+    /// the Worker deleted them (`SETTLED` lines). Never the run's failure.
+    pub settled_jobs: u64,
+    /// Tables and columns the reader reads and the input does not hold
+    /// (`ABSENT` lines). Never the run's failure.
+    pub absent: u64,
     pub census: std::collections::BTreeMap<&'static str, u64>,
     /// Every line printed, in order.
     pub lines: Vec<String>,
@@ -411,6 +507,15 @@ impl Summary {
         ));
     }
 
+    /// A settled deferred job of which the input holds no byte.
+    fn settled_job(&mut self, table: &str, job: &crate::ef_deferred::Job) {
+        self.settled_jobs += 1;
+        self.line(format!(
+            "SETTLED table={table} key={} state={} detail=the job is settled and no byte of it is left",
+            job.reference, job.state
+        ));
+    }
+
     /// PORT-0811: the link as the engine makes it (bsv-rs 0.8.11's default
     /// bound); `false` when it trips (`REFUSED .. kind=link_bound`) or fails.
     fn read_linked(&mut self, table: &str, key: &str, bytes: &[u8], txid: Option<&str>) -> bool {
@@ -473,7 +578,7 @@ impl Summary {
             let _ = write!(census, " {verdict}:{n}");
         }
         format!(
-            "SUMMARY rows={} beefs={} raw_txs={} bytes={} refusals={} unread={} differs={} over_memory={} over_proof={} over_proof_posted_jobs={} over_proof_unmarked_letters={} false_claim={} len64_latched={} form_unproven={} form_with_path={} form_unjudged={} largest_body={} ({}) largest_estimate={} ({}) deferred_records={} deferred_nodes={} census=[{}]",
+            "SUMMARY rows={} beefs={} raw_txs={} bytes={} refusals={} unread={} differs={} over_memory={} over_proof={} over_proof_posted_jobs={} over_proof_unmarked_letters={} false_claim={} len64_latched={} form_unproven={} form_with_path={} form_unjudged={} settled_jobs={} absent={} largest_body={} ({}) largest_estimate={} ({}) deferred_records={} deferred_nodes={} census=[{}]",
             self.rows,
             self.beefs,
             self.raw_txs,
@@ -490,6 +595,8 @@ impl Summary {
             self.form_unproven,
             self.form_with_path,
             self.form_unjudged,
+            self.settled_jobs,
+            self.absent,
             self.largest_body.0,
             self.largest_body.1,
             self.largest_estimate.0,
@@ -530,6 +637,19 @@ impl Summary {
                 self.form_unproven,
                 self.summary_line()
             ))
+        }
+    }
+
+    /// The run's last line: [`Self::verdict`], and beside a clean one what is
+    /// left for the operator to check by hand.
+    fn verdict_line(&self) -> String {
+        match self.verdict() {
+            Err(e) => format!("VERDICT FAILED: {e}"),
+            Ok(()) if self.form_with_path + self.form_unjudged > 0 => format!(
+                "VERDICT clean, {} paths and {} spender rows to check by hand",
+                self.form_with_path, self.form_unjudged
+            ),
+            Ok(()) => "VERDICT clean".to_string(),
         }
     }
 
@@ -756,11 +876,39 @@ fn rows(db: &Connection, sql: &str, params: &[&dyn rusqlite::ToSql]) -> Option<V
     Some(out)
 }
 
+/// What the input does not hold of [`READ_TABLES`]: a table, or a column of a
+/// table that is there. `empty` names the tables given with no rows.
+fn absent_of(db: &Connection, empty: &HashSet<String>) -> Vec<String> {
+    let mut absent = Vec::new();
+    for (table, columns) in READ_TABLES {
+        if empty.contains(*table) {
+            continue;
+        }
+        let held: Vec<String> = rows(db, "SELECT name FROM pragma_table_info(?1)", &[table])
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|row| text(&row[0]))
+            .collect();
+        if held.is_empty() {
+            absent.push(format!("ABSENT table={table}"));
+            continue;
+        }
+        for column in *columns {
+            if !held.iter().any(|h| h.eq_ignore_ascii_case(column)) {
+                absent.push(format!("ABSENT table={table} column={column}"));
+            }
+        }
+    }
+    absent
+}
+
 /// Load one JSON file of `wrangler d1 execute --json` as table `table`.
+/// `false` when it holds a result with no rows: its columns are not known, so
+/// no table is made.
 // `#[cfg(test)]` again on the item: the module is test-only (lib.rs), and
 // the ownership checker reads an item's own attribute.
 #[cfg(test)]
-fn load_json(db: &Connection, table: &str, json: &str) -> Result<(), String> {
+fn load_json(db: &Connection, table: &str, json: &str) -> Result<bool, String> {
     let parsed: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
     let results: Vec<&serde_json::Value> = match &parsed {
         serde_json::Value::Array(items) => items
@@ -781,7 +929,16 @@ fn load_json(db: &Connection, table: &str, json: &str) -> Result<(), String> {
         _ => Vec::new(),
     };
     let Some(first) = results.first().and_then(|r| r.as_object()) else {
-        return Ok(());
+        let answered = match &parsed {
+            serde_json::Value::Array(items) => items.iter().any(|i| i["results"].is_array()),
+            other => other["results"].is_array(),
+        };
+        // A file that answers nothing (an error's JSON) holds no table.
+        return if answered {
+            Ok(false)
+        } else {
+            Err("the file holds no `results`".to_string())
+        };
     };
     let columns: Vec<String> = first.keys().cloned().collect();
     let quoted: Vec<String> = columns.iter().map(|c| format!("\"{c}\"")).collect();
@@ -825,7 +982,7 @@ fn load_json(db: &Connection, table: &str, json: &str) -> Result<(), String> {
         db.execute(&insert, rusqlite::params_from_iter(values))
             .map_err(|e| e.to_string())?;
     }
-    Ok(())
+    Ok(true)
 }
 
 /// The reader's [`ReplayBytes`]: the bucket's objects saved in a directory.
@@ -949,6 +1106,7 @@ fn block_on<F: std::future::Future>(f: F) -> F::Output {
 #[cfg(test)]
 pub(crate) fn read_export(inputs: &[PathBuf], r2_dir: Option<&Path>) -> Result<Summary, String> {
     let db = Connection::open_in_memory().map_err(|e| e.to_string())?;
+    let mut empty = HashSet::new();
     for path in inputs {
         let body = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         if path.extension().is_some_and(|e| e == "json") {
@@ -957,13 +1115,17 @@ pub(crate) fn read_export(inputs: &[PathBuf], r2_dir: Option<&Path>) -> Result<S
                 .and_then(|n| n.to_str())
                 .unwrap_or_default();
             let table = name.split('.').next().unwrap_or_default();
-            load_json(&db, table, &body).map_err(|e| format!("{}: {e}", path.display()))?;
+            if !load_json(&db, table, &body).map_err(|e| format!("{}: {e}", path.display()))? {
+                empty.insert(table.to_string());
+            }
         } else {
             db.execute_batch(&body)
                 .map_err(|e| format!("{}: {e}", path.display()))?;
         }
     }
     let mut s = Summary::default();
+    // Before the migrations below make a table the input did not hold.
+    let absent = absent_of(&db, &empty);
 
     // The deferred tables' own migrations, as the Worker's first request
     // applies them (an export taken before migrations 180-182 lacks them),
@@ -1127,20 +1289,26 @@ pub(crate) fn read_export(inputs: &[PathBuf], r2_dir: Option<&Path>) -> Result<S
         let named = text(&row[2]);
         s.read_raw_tx("hopsweep_records", &key, text(&row[3]), named.as_deref());
     }
-    for row in rows(
-        &db,
-        "SELECT txid, outputIndex, refundRawHex FROM potrefund_records WHERE refundRawHex IS NOT NULL",
-        &[],
-    )
-    .unwrap_or_default()
-    {
-        s.rows += 1;
-        let key = format!(
-            "{}:{}",
-            text(&row[0]).unwrap_or_default(),
-            text(&row[1]).unwrap_or_default()
-        );
-        s.read_raw_tx("potrefund_records", &key, text(&row[2]), None);
+    // The filed refunds, and those an eviction moved to the twin.
+    for (table, sql) in [
+        (
+            "potrefund_records",
+            "SELECT txid, outputIndex, refundRawHex FROM potrefund_records WHERE refundRawHex IS NOT NULL",
+        ),
+        (
+            "potrefund_records_evicted",
+            "SELECT txid, outputIndex, refundRawHex FROM potrefund_records_evicted WHERE refundRawHex IS NOT NULL",
+        ),
+    ] {
+        for row in rows(&db, sql, &[]).unwrap_or_default() {
+            s.rows += 1;
+            let key = format!(
+                "{}:{}",
+                text(&row[0]).unwrap_or_default(),
+                text(&row[1]).unwrap_or_default()
+            );
+            s.read_raw_tx(table, &key, text(&row[2]), None);
+        }
     }
 
     // PORT-0811 fold: the deferred EF jobs' bytes at rest (`ef_deferred_jobs`,
@@ -1172,6 +1340,7 @@ pub(crate) fn read_export(inputs: &[PathBuf], r2_dir: Option<&Path>) -> Result<S
             );
             continue;
         };
+        let settled = matches!(job.state.as_str(), "done" | "failed");
         let at_rest = if job.at_rest == "r2" {
             let key = format!("{}{reference}", crate::ef_deferred::R2_PREFIX);
             match r2_dir.and_then(|dir| {
@@ -1180,6 +1349,10 @@ pub(crate) fn read_export(inputs: &[PathBuf], r2_dir: Option<&Path>) -> Result<S
                     .ok()
             }) {
                 Some(bytes) => Ok(bytes),
+                None if settled => {
+                    s.settled_job(table, &job);
+                    continue;
+                }
                 None => {
                     s.unread += 1;
                     s.line(format!(
@@ -1189,6 +1362,18 @@ pub(crate) fn read_export(inputs: &[PathBuf], r2_dir: Option<&Path>) -> Result<S
                 }
             }
         } else {
+            // A chunks table the input does not hold says nothing of the bytes.
+            let none_left = empty.contains("ef_deferred_chunks")
+                || rows(
+                    &db,
+                    "SELECT 1 FROM ef_deferred_chunks WHERE reference = ?1 LIMIT 1",
+                    &[&reference],
+                )
+                .is_some_and(|left| left.is_empty());
+            if settled && none_left {
+                s.settled_job(table, &job);
+                continue;
+            }
             let mut hexes = Vec::new();
             for idx in 0..job.chunks as i64 {
                 let hex_chunk = rows(&db, crate::ef_deferred::CHUNK_READ_SQL, &[&reference, &idx])
@@ -1364,12 +1549,13 @@ pub(crate) fn read_export(inputs: &[PathBuf], r2_dir: Option<&Path>) -> Result<S
         s.note_form_spender(&key, text(&row[1]).as_deref());
     }
 
+    for line in absent {
+        s.absent += 1;
+        s.line(line);
+    }
     let line = s.summary_line();
     s.line(line);
-    let verdict = match s.verdict() {
-        Ok(()) => "VERDICT clean".to_string(),
-        Err(e) => format!("VERDICT FAILED: {e}"),
-    };
+    let verdict = s.verdict_line();
     s.line(verdict);
     Ok(s)
 }
@@ -2799,6 +2985,18 @@ mod self_test {
                 );
             }
         }
+        // The last line tells what a clean run leaves to check by hand.
+        let last = s.lines.last().unwrap();
+        match (unproven, of("form-with-path"), of("form-unjudged")) {
+            (0, 0, 0) => assert_eq!(last, "VERDICT clean"),
+            (0, paths, spenders) => assert_eq!(
+                last,
+                &format!(
+                    "VERDICT clean, {paths} paths and {spenders} spender rows to check by hand"
+                )
+            ),
+            _ => assert!(last.starts_with("VERDICT FAILED: "), "{last}"),
+        }
     }
 
     /// The stores that keep a whole body: `transactions`,
@@ -2938,8 +3136,8 @@ mod self_test {
     /// The stores that keep a raw transaction. A deferred graph's node is
     /// classed by the proof kept beside it (one that carries another
     /// transaction is no path for it); `hopsweep_records.sweepRawHex`,
-    /// `potrefund_records.refundRawHex` and a handfile batch's refund keep
-    /// none, so an entry of the form there is unproven. The honest row of each
+    /// `potrefund_records.refundRawHex`, its evicted twin's (made by the
+    /// eviction's own statement) and a handfile batch's refund keep none, so an entry of the form there is unproven. The honest row of each
     /// is not named.
     #[test]
     fn form_r_b_every_raw_transaction_at_rest_is_read_by_the_same_test() {
@@ -3006,9 +3204,15 @@ mod self_test {
                 sql_text(&hex::encode(&body.raw))
             )
         };
-        let refund = |key: &str, body: &FormBody| {
+        let refund = |table: &str, key: &str, body: &FormBody| {
+            // A twin's two own columns lead it (`create_shadow_sql`).
+            let moved = if table.ends_with("_evicted") {
+                "1,'t',"
+            } else {
+                ""
+            };
             format!(
-                "INSERT INTO potrefund_records VALUES('{key}',0,{});\n",
+                "INSERT INTO {table} VALUES({moved}'{key}',0,{});\n",
                 sql_text(&hex::encode(&body.raw))
             )
         };
@@ -3025,6 +3229,18 @@ mod self_test {
         let schema = schema_sql()
             + "CREATE TABLE hopsweep_records (sweepTxid TEXT, sweepRawHex TEXT, txid TEXT, outputIndex INTEGER);\n\
                CREATE TABLE potrefund_records (txid TEXT, outputIndex INTEGER, refundRawHex TEXT);\n"
+            + &crate::admit_fast::create_shadow_sql(
+                "potrefund_records",
+                &["txid", "outputIndex", "refundRawHex"].map(|name| {
+                    crate::admit_fast::ColumnInfo {
+                        name: name.to_string(),
+                        ty: String::new(),
+                        notnull: 0,
+                        dflt_value: None,
+                    }
+                }),
+            )
+            + ";\n"
             + crate::d1::HANDFILE_BATCHES_CREATE
             + ";\n";
         let raw_line = |table: &str, key: &str| named(table, key, &bare, "raw");
@@ -3037,9 +3253,15 @@ mod self_test {
             ),
             (
                 "form-refund",
-                refund("clean", &honest),
-                refund("held", &bare),
+                refund("potrefund_records", "clean", &honest),
+                refund("potrefund_records", "held", &bare),
                 raw_line("potrefund_records", "held:0"),
+            ),
+            (
+                "form-refund-evicted",
+                refund("potrefund_records_evicted", "clean", &honest),
+                refund("potrefund_records_evicted", "held", &bare),
+                raw_line("potrefund_records_evicted", "held:0"),
             ),
             (
                 "form-batch",
@@ -3137,5 +3359,148 @@ mod self_test {
         ] {
             assert!(!source.contains(own), "the reader spells its own {own}");
         }
+    }
+
+    /// Every table an eviction moves (`admit_fast::MOVED_TABLES`), as the
+    /// shipped migrations leave it: one that keeps a transaction (a `beef`, a
+    /// raw transaction's hex) has its twin read; the only other bytes are an
+    /// output's script.
+    #[test]
+    fn form_r_f_every_evicted_twin_that_keeps_a_transaction_is_read() {
+        let db = Connection::open_in_memory().unwrap();
+        for sql in crate::d1::OVERLAY_MIGRATIONS {
+            let _ = db.execute_batch(sql);
+        }
+        let mut read = Vec::new();
+        for (table, _) in crate::admit_fast::MOVED_TABLES {
+            let columns = rows(
+                &db,
+                "SELECT name, type FROM pragma_table_info(?1)",
+                &[table],
+            );
+            let columns = columns.unwrap();
+            assert!(!columns.is_empty(), "{table} is in the migrations");
+            let twin = crate::admit_fast::shadow_table(table);
+            for column in &columns {
+                let (name, ty) = (text(&column[0]).unwrap(), text(&column[1]).unwrap());
+                let lower = name.to_ascii_lowercase();
+                if !(ty == "BLOB" || lower.contains("raw") || lower.contains("beef")) {
+                    continue;
+                }
+                if (*table, name.as_str()) == ("outputs", "outputScript") {
+                    continue;
+                }
+                assert!(
+                    READ_TABLES
+                        .iter()
+                        .any(|(t, cs)| *t == twin && cs.contains(&name.as_str())),
+                    "{twin}.{name} is not read"
+                );
+                assert!(reader_source().contains(&format!(" FROM {twin}")), "{twin}");
+                read.push(format!("{twin}.{name}"));
+            }
+        }
+        assert_eq!(
+            read,
+            [
+                "transactions_evicted.beef",
+                "potrefund_records_evicted.refundRawHex"
+            ]
+        );
+    }
+
+    /// A settled job of which no byte is left is counted apart and leaves the
+    /// run clean, in chunks and in R2. One not settled, one settled with a
+    /// chunk left, and one whose chunks table the input does not hold stay
+    /// refused or unread.
+    #[test]
+    fn form_r_g_a_settled_job_whose_bytes_are_gone_is_counted_apart() {
+        use crate::ef_deferred::{CHUNKS_CREATE, JOBS_ADD_LEGS_FROM, JOBS_CREATE};
+        let job = |key: &str, at_rest: &str, state: &str| {
+            format!("INSERT INTO ef_deferred_jobs VALUES('{key}','aa','[]','broadcast-gated',0,9,9,'{at_rest}',2,1,1,'{state}',1,200,NULL,1,1,0);\n")
+        };
+        let jobs = format!("{JOBS_CREATE};\n{JOBS_ADD_LEGS_FROM};\n");
+        let settled = job("a", "d1", "done") + &job("b", "d1", "failed") + &job("c", "r2", "done");
+        let whole = schema_sql() + &jobs + CHUNKS_CREATE + ";\n" + &settled;
+        let s = read_sql("form-settled", &whole, None);
+        assert_eq!(s.verdict(), Ok(()), "{:?}", s.lines);
+        assert_eq!((s.settled_jobs, s.refusals, s.unread), (3, 0, 0));
+        assert!(s.summary_line().contains(" settled_jobs=3 "));
+        assert!(s.lines.iter().any(|l| l.starts_with(
+            "SETTLED table=ef_deferred_jobs key=b state=failed detail=the job is settled"
+        )));
+
+        let open = whole
+            + &job("d", "d1", "queued")
+            + &job("e", "r2", "running")
+            + &job("f", "d1", "failed")
+            + "INSERT INTO ef_deferred_chunks VALUES('f',1,X'00');\n";
+        let s = read_sql("form-open", &open, None);
+        assert_eq!(
+            (s.settled_jobs, s.refusals, s.unread),
+            (3, 2, 1),
+            "{:?}",
+            s.lines
+        );
+        for named in [
+            "REFUSED table=ef_deferred_jobs key=d ",
+            "REFUSED table=ef_deferred_jobs key=f ",
+            "UNREAD table=ef_deferred_jobs key=e ",
+        ] {
+            assert!(s.lines.iter().any(|l| l.starts_with(named)), "{named}");
+        }
+
+        let s = read_sql("form-no-chunks", &(jobs + &job("a", "d1", "done")), None);
+        assert_eq!((s.settled_jobs, s.refusals), (0, 1), "{:?}", s.lines);
+    }
+
+    /// What the input does not hold is said, a line a table or a column,
+    /// counted, and never the run's failure; a table given with no rows is
+    /// held. A JSON file that answers nothing is refused.
+    #[test]
+    fn form_r_h_a_table_or_a_column_the_input_does_not_hold_is_said() {
+        let absent_lines = |s: &Summary| -> Vec<String> {
+            let of = |l: &&String| l.starts_with("ABSENT ");
+            s.lines.iter().filter(of).cloned().collect()
+        };
+        let dir = std::env::temp_dir().join(format!("form-r-h-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |table: &str, json: &str| {
+            let path = dir.join(format!("{table}.json"));
+            std::fs::write(&path, json).unwrap();
+            path
+        };
+        let all: Vec<PathBuf> = READ_TABLES
+            .iter()
+            .map(|(table, _)| file(table, r#"[{"results":[],"success":true}]"#))
+            .collect();
+        let s = read_export(&all, None).unwrap();
+        assert_eq!(absent_lines(&s), Vec::<String>::new());
+        assert!(s.summary_line().contains(" absent=0 "));
+
+        let s = read_export(&all[1..], None).unwrap();
+        assert_eq!(absent_lines(&s), ["ABSENT table=transactions"]);
+
+        let narrow = file(
+            "transactions",
+            r#"[{"results":[{"txid":"aa","beef":null}]}]"#,
+        );
+        let mut inputs = all[2..].to_vec();
+        inputs.push(narrow);
+        let s = read_export(&inputs, None).unwrap();
+        assert_eq!(
+            absent_lines(&s),
+            [
+                "ABSENT table=transactions column=has_proof",
+                "ABSENT table=transactions_evicted"
+            ]
+        );
+        assert!(s.summary_line().contains(" absent=2 "));
+        assert_eq!(s.verdict(), Ok(()));
+        assert_eq!(s.lines.last().unwrap(), "VERDICT clean");
+
+        let error = file("transactions", r#"{"error":"no such table"}"#);
+        assert!(read_export(&[error], None).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
