@@ -12948,3 +12948,54 @@ async fn e657_c_a_spend_notify_fault_keeps_the_coin_and_the_replay_reapplies_who
         }
     }
 }
+
+// ============================================================================
+// An unproven transaction whose first output's script begins with the seven
+// bytes of `unlisted_form::UNLISTED_FORM_PREFIX` (GHSA-hv77-8rpq-h6j9): the
+// carried predecessor at the door, and the anchor check.
+// ============================================================================
+
+// A head chain whose head 1 is of the form, carried unproven under head 2: the
+// door would land head 1 first (`e1d_fold_m1_a`). Neither lands: the held
+// genesis stays the one unspent head, nothing else is recorded.
+#[tokio::test]
+async fn form_e1_f_a_carried_predecessor_of_the_form_does_not_land_nor_its_successor() {
+    let (_logs, _guard) = capture_logs();
+    let mut nodes = chain(1);
+    for height in 1..3u32 {
+        let mut tx = Transaction::new();
+        tx.inputs.push(TransactionInput::new(
+            node_txid(&nodes[height as usize - 1]),
+            0,
+        ));
+        let lock = if height == 1 {
+            LockingScript::from_binary(&bsv_overlay_engine::unlisted_form::UNLISTED_FORM_PREFIX)
+        } else {
+            LockingScript::from_hex("51")
+        };
+        tx.outputs.push(TransactionOutput::new(1000, lock.unwrap()));
+        nodes.push(node_of(&tx, 0, None));
+    }
+    let store = Rc::new(MemoryStorage::new());
+    assert!(
+        submitted(&shape_door(&store, true), &proven_beef(&nodes[0]))
+            .await
+            .is_durable()
+    );
+    for subject in [2, 1] {
+        let answer = shape_door(&store, true)
+            .submit_with_report(
+                &unproven_beef(&nodes, subject, 0),
+                SubmitMode::HistoricalTxNoSpv,
+            )
+            .await;
+        let rows = rows(&store, &nodes).await;
+        assert_eq!(rows, ["0:spent=false"], "subject {subject}: nothing lands");
+        assert_eq!(applied_rows(&store, &nodes).await, [true, false, false]);
+        let e = answer.expect_err("refused");
+        assert!(
+            bsv_overlay_engine::unlisted_form::is_unlisted_form_refusal(&e),
+            "subject {subject}: {e}"
+        );
+    }
+}
