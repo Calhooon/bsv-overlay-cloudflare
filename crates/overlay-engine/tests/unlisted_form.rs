@@ -4,8 +4,7 @@
 //! chain tracker accepts it passes (GHSA-hv77-8rpq-h6j9, the check the key
 //! library applies since its 0.12.0).
 //!
-//! Every script here verifies and every sum balances, so without the check
-//! each refused body is admitted: that is what each pin is RED by.
+//! Each pin is red with the call removed.
 // bsv-stack-lean #134: test code
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -341,6 +340,10 @@ async fn form_e1_b_the_path_is_asked_of_the_tracker() {
                     let none = host(None, scripts);
                     let e = none.submit(&beef, mode, policy).await.expect_err(&at);
                     assert!(is_unlisted_form_refusal(&e), "{at}: {e}");
+                    // The sender's path is not at fault: it is not asked for.
+                    let words = e.to_string();
+                    assert!(words.contains("no chain tracker"), "{at}: {e}");
+                    assert!(!words.contains("present it again"), "{at}: {e}");
 
                     let accepted = host(Some(Roots::default()), scripts);
                     let answer = accepted.submit(&beef, mode, policy).await;
@@ -427,7 +430,7 @@ async fn form_e1_d_the_four_answers() {
     );
     assert!(matches!(
         ask(Roots::default(), mixed.beef).await.0,
-        FormAnswer::Unproven { why, .. } if why.contains(&second.id())
+        FormAnswer::Unproven { txid, why } if txid == second.id() && why.contains(&txid)
     ));
 
     // At offset 0 of a block one below the tip.
