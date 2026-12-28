@@ -686,16 +686,70 @@ pub(crate) async fn form_first<T>(
     }
 }
 
-/// THE COMPLETED BODY: `submitted` with the couriers' sources merged in (`fetched`, by txid), and its read, behind
-/// the same question ([`form_first`]).
+/// The most missing sources the gated arm asks the couriers for in one request, and so the most merkle paths
+/// [`form_source_paths`] asks the proof ladder for. A body that misses more is converted as submitted.
+pub(crate) const MAX_COMPLETED_SOURCES: usize = 4;
+
+/// What the proof ladder answered for the couriers' sources of the unlisted form ([`form_source_paths`]).
+#[derive(Debug, Default)]
+pub(crate) struct SourcePaths {
+    /// The verified merkle paths (hex), by txid.
+    pub(crate) found: Vec<(String, String)>,
+    /// The sources whose ask was not answered, by txid, with the words for it: no verdict on them.
+    pub(crate) silent: Vec<(String, String)>,
+}
+
+/// THE PATHS OF THE COURIERS' SOURCES. A courier serves a raw transaction without its merkle path, and one of the
+/// unlisted form is taken only with it, so `ladder` (a path whose root our header source accepts; `None`: none to
+/// be had; `Err`: not answered) is asked for each source of the form in `fetched`, at most
+/// [`MAX_COMPLETED_SOURCES`] of them. Not for one whose path the submitted body (`read`) carries.
+pub(crate) async fn form_source_paths(
+    read: &crate::ef::GatedRead,
+    fetched: &[(String, String)],
+    ladder: impl AsyncFn(String) -> Result<Option<String>, String>,
+) -> SourcePaths {
+    let of_the_form = |raw: &str| {
+        hex::decode(raw).is_ok_and(|raw| overlay_engine::unlisted_form::is_unlisted_form(&raw))
+    };
+    let mut paths = SourcePaths::default();
+    let asked = fetched
+        .iter()
+        .filter(|(txid, raw)| of_the_form(raw) && !read.carries_path_of(txid))
+        .take(MAX_COMPLETED_SOURCES);
+    for (txid, _) in asked {
+        match ladder(txid.clone()).await {
+            Ok(Some(path)) => paths.found.push((txid.clone(), path)),
+            Ok(None) => {}
+            Err(why) => paths.silent.push((txid.clone(), why)),
+        }
+    }
+    paths
+}
+
+/// THE COMPLETED BODY: `submitted` with the couriers' sources merged in (`fetched`, by txid), each with its verified
+/// path where `paths` has one, and its read, behind the same question ([`form_first`]). A refusal that names a
+/// source whose path was asked for and not answered is the "not now": nothing was judged.
 pub(crate) async fn completed_first(
     engine: &Engine,
     submitted: &[u8],
     fetched: &[(String, String)],
+    paths: &SourcePaths,
 ) -> Result<(Vec<u8>, Result<crate::ef::GatedRead, crate::ef::EfError>), FormStop> {
-    let merged = crate::ef::merge_raw_sources(submitted, fetched);
-    let read = form_first(engine, &merged, || crate::ef::GatedRead::of(&merged)).await?;
-    Ok((merged, read))
+    use overlay_engine::unlisted_form::{is_unlisted_form_refusal, FormAnswer};
+    let merged = crate::ef::merge_raw_sources(submitted, fetched, &paths.found);
+    match form_first(engine, &merged, || crate::ef::GatedRead::of(&merged)).await {
+        Ok(read) => Ok((merged, read)),
+        Err(mut stop) => {
+            let silent = paths.silent.iter().find(|(txid, _)| *txid == stop.txid);
+            if let Some((txid, why)) = silent.filter(|_| is_unlisted_form_refusal(&stop.error)) {
+                let (txid, why) = (txid.clone(), why.clone());
+                if let Err(not_now) = (FormAnswer::TrackerFault { txid, why }).into_submit() {
+                    stop.error = not_now;
+                }
+            }
+            Err(stop)
+        }
+    }
 }
 
 /// A body [`form_first`] stopped: the engine's error, and the transaction it names.
@@ -1760,7 +1814,6 @@ async fn submit_parts(
         // (content-addressed, hash-verified in `merge_raw_sources`, bounded)
         // before converting — a JOIN carrying a txid-only hop that is already
         // on the network is admitted instead of refused 400.
-        const MAX_COMPLETED_SOURCES: usize = 4;
         let invalid = |e: &crate::ef::EfError| {
             worker::console_log!("POST /submit(broadcast-gated) -> 400 (EF: {e})");
             counters.reason(SubmitReason::InvalidBeef);
@@ -1783,6 +1836,7 @@ async fn submit_parts(
         };
         let missing = read.missing_sources().to_vec();
         let mut raws: Vec<(String, String)> = Vec::new();
+        let mut paths = SourcePaths::default();
         if missing.len() > MAX_COMPLETED_SOURCES {
             worker::console_log!(
                 "broadcast-gated: {} missing source(s) exceed the completion bound ({MAX_COMPLETED_SOURCES}) — converting as submitted",
@@ -1802,11 +1856,15 @@ async fn submit_parts(
                     ),
                 }
             }
+            paths = form_source_paths(&read, &raws, async |txid| {
+                fetcher.fetch_verified_proof_or_silence(&txid).await
+            })
+            .await;
         }
         // Read again only where a courier's bytes were merged: the bytes that go on are the ones read.
         let completed = !raws.is_empty();
         let gated_beef: Vec<u8> = if completed {
-            match completed_first(engine, &tagged_beef.beef, &raws).await {
+            match completed_first(engine, &tagged_beef.beef, &raws, &paths).await {
                 Ok((merged, Ok(again))) => {
                     read = again;
                     merged

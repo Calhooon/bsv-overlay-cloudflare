@@ -56,6 +56,21 @@ impl ProofProbe {
         }
     }
 
+    /// PURE: this rung was asked and gave no word on whether a path exists: a paced skip, no response, a status other
+    /// than not-found, a body that does not read, or a path at a height our header source does not serve. A disabled
+    /// rung, a not-found, an "unmined" and a path our headers refuse are each a word.
+    pub(super) fn gave_no_word(&self) -> bool {
+        match self.parse_result {
+            "bump" => matches!(self.judge, "header-unavailable" | "header-fault"),
+            PACED_SKIP_RESULT => true,
+            "http-error" => {
+                let status = self.requests.last().and_then(|r| r.http_status);
+                !matches!(status, Some(404 | 410))
+            }
+            _ => self.fault,
+        }
+    }
+
     async fn get(&mut self, url: String, header: Option<(&str, &str)>) -> Option<String> {
         // Never return credentials or query values in diagnostics.
         let safe_url = worker::Url::parse(&url)
