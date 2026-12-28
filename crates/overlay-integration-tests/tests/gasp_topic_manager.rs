@@ -13235,6 +13235,121 @@ async fn form_e2_e_a_graph_resumed_from_its_record_meets_the_same_check() {
     }
 }
 
+// The stored BEEF of the honest funding (node 0, proven) with the form beside
+// it, an entry the funding does not reach, proven at 150 or not.
+fn funding_beside_the_form(nodes: &[GASPNode], proven: bool) -> Vec<u8> {
+    let mut beef = Beef::from_binary(&proven_beef(&nodes[0]).beef).unwrap();
+    let form = Transaction::from_hex(&nodes[1].raw_tx).unwrap();
+    let at = proven
+        .then(|| beef.merge_bump(MerklePath::from_hex(&honest_proof(&form.id(), 150)).unwrap()));
+    beef.merge_raw_tx(form.to_binary(), at);
+    beef.to_binary()
+}
+
+// A store that holds the coin 0.1 (node 3 spends it) with `beef` as its body,
+// and an engine whose peer lists node 3 alone.
+async fn form_at_rest(
+    nodes: &[GASPNode],
+    scripts: bool,
+    beef: Vec<u8>,
+) -> (Engine, Rc<MemoryStorage>) {
+    let store = Rc::new(MemoryStorage::new());
+    store
+        .insert_output(&Output {
+            txid: node_txid(&nodes[0]),
+            output_index: 1,
+            output_script: vec![0x51],
+            satoshis: 1000,
+            topic: TOPIC.to_string(),
+            spent: false,
+            outputs_consumed: vec![],
+            consumed_by: vec![],
+            beef: Some(beef),
+            block_height: Some(100),
+            score: Some(0.0),
+        })
+        .await
+        .unwrap();
+    let tracker = KnownRoots::of(&form_nodes(|txid| Some(honest_proof(txid, 150))));
+    let manager = Box::new(AdmitsOutputZero(Rc::default()));
+    let mut engine = form_engine(nodes, 3, scripts, tracker, &store, manager);
+    engine.set_gasp_remote_factory(Box::new(RecordingRemote::new(nodes, &[3])));
+    (engine, store)
+}
+
+// An honest graph that spends a coin WE hold, whose stored BEEF has an
+// unproven transaction of the form beside the coin's own: the graph is held
+// (not discarded, nothing admitted, the cursor below it) at every sync while
+// the row is so, the log naming the transaction and the row; once the stored
+// BEEF holds it no more, the next sync admits the graph.
+#[tokio::test]
+async fn form_e2_f_one_in_our_own_stored_row_holds_an_honest_graph_and_never_drops_it() {
+    let (logs, _guard) = capture_logs();
+    let nodes = form_nodes(|_| None);
+    for scripts in [true, false] {
+        logs.lock().unwrap().clear();
+        let at_rest = funding_beside_the_form(&nodes, false);
+        let (engine, store) = form_at_rest(&nodes, scripts, at_rest).await;
+        for sync in 0..2 {
+            assert_eq!(
+                form_tick(&engine, &nodes, &store).await,
+                (0, 0, vec![true, false, false, false]),
+                "scripts {scripts} sync {sync}: held, neither dropped nor admitted"
+            );
+        }
+        let (form, row) = (node_txid(&nodes[1]), format!("{}.1", node_txid(&nodes[0])));
+        assert!(
+            logs.lock()
+                .unwrap()
+                .iter()
+                .any(|line| line.contains(&form) && line.contains(&row)),
+            "scripts {scripts}: the log names the transaction and the row"
+        );
+
+        store
+            .update_transaction_beef(&node_txid(&nodes[0]), &proven_beef(&nodes[0]).beef)
+            .await
+            .unwrap();
+        let (discarded, cursor, held) = form_tick(&engine, &nodes, &store).await;
+        assert_eq!((discarded, cursor), (0, 1), "scripts {scripts}");
+        assert!(held[3], "scripts {scripts}: admitted");
+    }
+}
+
+// A stored source takes the merged body past the proof limb, a PROVEN one of
+// the form among what it holds: the limb answers, the graph is held as a body
+// past it is. Under the default limb the same graph is admitted.
+#[tokio::test]
+async fn form_e2_g_a_merged_body_past_the_proof_limb_is_the_limbs_to_hold() {
+    let (_logs, _guard) = capture_logs();
+    let nodes = form_nodes(|_| None);
+    for scripts in [true, false] {
+        for past in [true, false] {
+            let at_rest = funding_beside_the_form(&nodes, true);
+            let (mut engine, store) = form_at_rest(&nodes, scripts, at_rest).await;
+            if past {
+                engine.set_walk_budget(
+                    bsv_overlay_engine::engine::DoorBudget::DEFAULT.with_max_proof_nodes(1),
+                );
+            }
+            let topic = engine.start_gasp_sync().await.unwrap().topics_synced[TOPIC].clone();
+            let cursor = store
+                .get_last_interaction("mock://head-chain", TOPIC)
+                .await
+                .unwrap();
+            assert_eq!(
+                (
+                    topic.anchor_walk_held_graphs,
+                    topic.discarded_graphs,
+                    cursor
+                ),
+                if past { (1, 0, 0) } else { (0, 0, 1) },
+                "scripts {scripts} past {past}"
+            );
+        }
+    }
+}
+
 // A head chain whose head 1 is of the form, carried unproven under head 2: the
 // door would land head 1 first (`e1d_fold_m1_a`). Neither lands: the held
 // genesis stays the one unspent head, nothing else is recorded.
