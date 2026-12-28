@@ -12983,27 +12983,22 @@ fn form_nodes(form_proof: impl Fn(&str) -> Option<String>) -> Vec<GASPNode> {
     ]
 }
 
-// One sync of `listed` (the honest node 3 always last), with the script switch
-// as given: the counts, the cursor, and which nodes the store holds.
-async fn form_sync(
+// The engine that syncs `listed`, then the honest node 3, from one peer.
+fn form_engine(
     nodes: &[GASPNode],
     listed: usize,
     scripts: bool,
-    tracker: &KnownRoots,
+    tracker: impl ChainTracker + 'static,
     store: &Rc<MemoryStorage>,
-) -> (u64, u64, Vec<bool>) {
+    manager: Box<dyn TopicManager>,
+) -> Engine {
     let mut engine = Engine::with_chain_tracker(
-        HashMap::from([(
-            TOPIC.to_string(),
-            Box::new(AdmitsOutputZero(Rc::new(
-                RefCell::new(HeadState::default()),
-            ))) as Box<dyn TopicManager>,
-        )]),
+        HashMap::from([(TOPIC.to_string(), manager)]),
         HashMap::new(),
         Box::new(store.clone()),
         None,
         None,
-        Some(Box::new(tracker.clone())),
+        Some(Box::new(tracker)),
         EngineConfig {
             sync_configuration: HashMap::from([(
                 TOPIC.to_string(),
@@ -13014,6 +13009,29 @@ async fn form_sync(
     );
     engine.set_script_verification(scripts);
     engine.set_gasp_remote_factory(Box::new(RecordingRemote::new(nodes, &[listed, 3])));
+    engine
+}
+
+// One sync of `listed` (the honest node 3 always last), with the script switch
+// as given: the counts, the cursor, and which nodes the store holds.
+async fn form_sync(
+    nodes: &[GASPNode],
+    listed: usize,
+    scripts: bool,
+    tracker: &KnownRoots,
+    store: &Rc<MemoryStorage>,
+) -> (u64, u64, Vec<bool>) {
+    let manager = Box::new(AdmitsOutputZero(Rc::default()));
+    let engine = form_engine(nodes, listed, scripts, tracker.clone(), store, manager);
+    form_tick(&engine, nodes, store).await
+}
+
+// One sync of `engine`: the graphs discarded, the cursor, the nodes held.
+async fn form_tick(
+    engine: &Engine,
+    nodes: &[GASPNode],
+    store: &Rc<MemoryStorage>,
+) -> (u64, u64, Vec<bool>) {
     let result = engine.start_gasp_sync().await.unwrap();
     let mut held = Vec::new();
     for node in nodes {
@@ -13085,6 +13103,134 @@ async fn form_e2_b_a_proven_one_is_admitted_and_a_silent_tracker_is_asked_again(
                 form_sync(&nodes, listed, scripts, &tracker, &store).await;
             assert_eq!((discarded, cursor), (0, 2), "scripts {scripts}");
             assert!(held[listed] && held[3], "scripts {scripts}: {held:?}");
+        }
+    }
+}
+
+// `form_nodes` with node 2, which spends the form, PROVEN: the manager names
+// its input, so the walk fetches the form behind a proven root, and the root's
+// own BEEF does not hold it.
+fn form_behind_a_proven_root(form_proof: impl Fn(&str) -> Option<String>) -> Vec<GASPNode> {
+    let mut nodes = form_nodes(form_proof);
+    nodes[2].proof = Some(honest_proof(&node_txid(&nodes[2]), 160));
+    nodes
+}
+
+fn names_first() -> Box<dyn TopicManager> {
+    Box::new(AdmitsZeroNamesFirst(Rc::default()))
+}
+
+// The roots of the nodes but the form's own (node 1).
+fn roots_but_the_forms(nodes: &[GASPNode]) -> KnownRoots {
+    KnownRoots::of(&[nodes[0].clone(), nodes[2].clone()])
+}
+
+// The form BEHIND a proven root, with no path and with an invented one: the
+// anchor drops the graph whole, the cursor moves past it, the honest graph
+// after it is admitted in the same sync; the script switch on and off.
+#[tokio::test]
+async fn form_e2_c_one_behind_a_proven_root_drops_the_graph_and_the_cursor_moves_on() {
+    let (_logs, _guard) = capture_logs();
+    for scripts in [true, false] {
+        for path in [false, true] {
+            let nodes = form_behind_a_proven_root(|txid| path.then(|| fabricated_proof(txid, 150)));
+            let store = Rc::new(MemoryStorage::new());
+            let tracker = roots_but_the_forms(&nodes);
+            let engine = form_engine(&nodes, 2, scripts, tracker, &store, names_first());
+            assert_eq!(
+                form_tick(&engine, &nodes, &store).await,
+                (1, 2, vec![true, false, false, true]),
+                "scripts {scripts} path {path}"
+            );
+        }
+    }
+}
+
+// The same graph, the form's own root accepted: admitted. A tracker that does
+// not answer for the form's root ALONE (the proven root's is accepted):
+// nothing refused and nothing finalized, the cursor held; it answers, and the
+// next sync admits the graph.
+#[tokio::test]
+async fn form_e2_d_one_proven_behind_a_proven_root_is_admitted_and_a_silent_root_is_asked_again() {
+    #[derive(Clone)]
+    struct SilentAt(KnownRoots, u32, Arc<Mutex<bool>>);
+    #[async_trait]
+    impl ChainTracker for SilentAt {
+        async fn is_valid_root_for_height(
+            &self,
+            root: &str,
+            height: u32,
+        ) -> Result<bool, ChainTrackerError> {
+            if height == self.1 && *self.2.lock().unwrap() {
+                return Err(ChainTrackerError::NetworkError("no answer".into()));
+            }
+            self.0.is_valid_root_for_height(root, height).await
+        }
+        async fn current_height(&self) -> Result<u32, ChainTrackerError> {
+            self.0.current_height().await
+        }
+    }
+    let (_logs, _guard) = capture_logs();
+    for scripts in [true, false] {
+        let nodes = form_behind_a_proven_root(|txid| Some(honest_proof(txid, 150)));
+        let store = Rc::new(MemoryStorage::new());
+        let silent = Arc::new(Mutex::new(true));
+        let tracker = SilentAt(KnownRoots::of(&nodes), 150, silent.clone());
+        let engine = form_engine(&nodes, 2, scripts, tracker, &store, names_first());
+        let topic = engine.start_gasp_sync().await.unwrap().topics_synced[TOPIC].clone();
+        assert_eq!(
+            (topic.discarded_graphs, topic.finalized_graphs),
+            (0, 1),
+            "scripts {scripts}: the honest graph alone is finalized"
+        );
+        let cursor = store.get_last_interaction("mock://head-chain", TOPIC);
+        assert_eq!(cursor.await.unwrap(), 0, "scripts {scripts}: held");
+        assert_eq!(
+            applied_rows(&store, &nodes).await,
+            [true, false, false, true]
+        );
+        *silent.lock().unwrap() = false;
+        let (discarded, cursor, held) = form_tick(&engine, &nodes, &store).await;
+        assert_eq!((discarded, cursor), (0, 2), "scripts {scripts}");
+        assert!(held[2] && held[3], "scripts {scripts}: {held:?}");
+        assert_eq!(applied_rows(&store, &nodes).await, [true; 4]);
+    }
+}
+
+// A graph DEFERRED with the form among its nodes and resumed from its stored
+// record: its completion passes the same check (`GASPSync::complete_graph` is
+// the one caller of the anchor). Dropped, its record deleted, the cursor past
+// it; with the form's root accepted, admitted.
+#[tokio::test]
+async fn form_e2_e_a_graph_resumed_from_its_record_meets_the_same_check() {
+    let (_logs, _guard) = capture_logs();
+    for scripts in [true, false] {
+        for accepted in [false, true] {
+            let nodes = form_behind_a_proven_root(|txid| accepted.then(|| honest_proof(txid, 150)));
+            let store = Rc::new(MemoryStorage::new());
+            let tracker = KnownRoots::of(&nodes);
+            let mut engine = form_engine(&nodes, 2, scripts, tracker, &store, names_first());
+            // Two requests a pass: the root and the form, the funding pending.
+            engine.set_graph_budget(never(), 2, 60_000);
+            let topic = engine.start_gasp_sync().await.unwrap().topics_synced[TOPIC].clone();
+            assert_eq!((topic.deferred_graphs, topic.discarded_graphs), (1, 0));
+            let records = store.deferred_graphs();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].outpoint, outpoint_of(&nodes[2]));
+            assert_eq!(records[0].nodes.len(), 2, "the root and the form");
+
+            let topic = engine.start_gasp_sync().await.unwrap().topics_synced[TOPIC].clone();
+            let what = format!("scripts {scripts} accepted {accepted}");
+            assert_eq!(topic.resumed_graphs, 1, "{what}");
+            assert_eq!(topic.discarded_graphs, u64::from(!accepted), "{what}");
+            assert!(store.deferred_graphs().is_empty(), "{what}");
+            assert_eq!(
+                applied_rows(&store, &nodes).await,
+                [true, accepted, accepted, true],
+                "{what}"
+            );
+            let cursor = store.get_last_interaction("mock://head-chain", TOPIC);
+            assert_eq!(cursor.await.unwrap(), 2, "{what}");
         }
     }
 }
