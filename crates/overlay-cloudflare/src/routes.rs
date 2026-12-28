@@ -617,6 +617,95 @@ fn engine_error_answer(e: &EngineError, status: u16) -> worker::Result<Response>
     }
 }
 
+/// The `code` of the gated door's refusal of a body holding an unproven transaction of the unlisted form
+/// (`overlay_engine::unlisted_form`, GHSA-hv77-8rpq-h6j9). Final for these bytes: the way in is the same transaction
+/// with its merkle path.
+pub const UNLISTED_FORM_CODE: &str = "ERR_UNLISTED_FORM";
+
+/// THE GATED ARM'S READ OF A BODY, behind the engine's question (`Engine::unlisted_form`): `read` is called only for
+/// a body that holds no transaction of the unlisted form, or none whose merkle path the chain tracker did not
+/// accept. The conversion to Extended Format, the deferral and the broadcast are each made from what `read`
+/// answers, so none is reached by a body stopped here, whatever the door's script policy.
+pub(crate) async fn form_first<T>(
+    engine: &Engine,
+    body: &[u8],
+    read: impl FnOnce() -> T,
+) -> Result<T, EngineError> {
+    engine.unlisted_form(body).await.into_submit()?;
+    Ok(read())
+}
+
+/// The gated door's answer for a body [`form_first`] stopped.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct FormStop {
+    pub(crate) status: u16,
+    /// The refusal's [`UNLISTED_FORM_CODE`]; none on the "not now", whose body says `retryable`.
+    pub(crate) code: Option<&'static str>,
+    pub(crate) message: String,
+}
+
+impl FormStop {
+    /// PURE. The refusal: a coded 400. The chain tracker did not answer: 503, retryable. `earlier_run_posted`: a
+    /// deferred job's resumed run whose earlier run already posted its subject ([`gated_not_yet_body_of`]'s).
+    pub(crate) fn of(e: &EngineError, earlier_run_posted: bool) -> Self {
+        let did = if earlier_run_posted {
+            format!(
+                "this run broadcast, admitted and queued nothing; {PROOF_LIMB_EARLIER_RUN_WORDS}"
+            )
+        } else {
+            "this request broadcast, admitted and queued nothing".to_string()
+        };
+        let not_now = overlay_engine::unlisted_form::is_unlisted_form_not_now(e);
+        Self {
+            status: engine_error_status(e),
+            code: (!not_now).then_some(UNLISTED_FORM_CODE),
+            message: format!("broadcast-gated: {e}; {did}"),
+        }
+    }
+}
+
+/// [`FormStop`]'s response, logged.
+fn form_stop_answer(e: &EngineError, earlier_run_posted: bool) -> worker::Result<Response> {
+    let stop = FormStop::of(e, earlier_run_posted);
+    worker::console_log!(
+        "POST /submit(broadcast-gated) -> {} ({})",
+        stop.status,
+        stop.message
+    );
+    match stop.code {
+        Some(code) => json_error_coded(&stop.message, code, stop.status),
+        None => json_error_retryable(&stop.message, stop.status),
+    }
+}
+
+/// PURE. The body a mined claim (every transaction of it carries a merkle path) is admitted as, once a broadcaster
+/// answered for its subject: the subject's own path stripped (`ef::strip_subject_bump`), since nothing here checked
+/// it. A subject of the unlisted form is the exception: [`form_first`] let the body through only because the chain
+/// tracker accepted that path's root, and the engine takes the transaction only with it. It is admitted ALONE with
+/// that one path (the first of the body that carries its txid, the one the question asked), so no other path the
+/// body names for it, and nothing else of the body, is stored; the engine asks its root again before it writes.
+/// `subject_raw`: the subject's bytes, as the claim was broadcast.
+pub(crate) fn mined_claim_body(
+    submitted: &[u8],
+    subject_txid: &str,
+    subject_raw: Option<&[u8]>,
+) -> Option<Vec<u8>> {
+    let Some(raw) = subject_raw.filter(|raw| overlay_engine::unlisted_form::is_unlisted_form(raw))
+    else {
+        return crate::ef::strip_subject_bump(submitted, subject_txid);
+    };
+    let read = beef_limits::parse_beef(submitted, &beef_limits::EF_BEEF_LIMITS).ok()?;
+    let carries = |bump: &&bsv_rs::transaction::MerklePath| {
+        let mut leaves = bump.path.first().into_iter().flatten();
+        leaves.any(|leaf| leaf.hash.as_deref() == Some(subject_txid))
+    };
+    let path = read.bumps.iter().find(carries)?.clone();
+    let mut alone = bsv_rs::transaction::Beef::new();
+    let at = alone.merge_bump(path);
+    alone.merge_raw_tx(raw.to_vec(), Some(at));
+    alone.to_binary_atomic(subject_txid).ok()
+}
+
 fn text_response(body: &str, content_type: &str) -> worker::Result<Response> {
     let mut resp = Response::ok(body)?;
     let _ = resp.headers_mut().set("Content-Type", content_type);
@@ -1614,9 +1703,19 @@ async fn submit_parts(
             json_error(&format!("broadcast-gated: {e}"), 400)
         };
         // ONE read of the body for everything asked of it before the door: each question was a parse of its own.
-        let mut read = match crate::ef::GatedRead::of(&tagged_beef.beef) {
-            Ok(read) => read,
-            Err(e) => return invalid(&e),
+        // A body holding an unproven transaction of the unlisted form is stopped before it is read (`form_first`):
+        // the submitted body here, the completed one below.
+        let mut read = match form_first(engine, &tagged_beef.beef, || {
+            crate::ef::GatedRead::of(&tagged_beef.beef)
+        })
+        .await
+        {
+            Ok(Ok(read)) => read,
+            Ok(Err(e)) => return invalid(&e),
+            Err(e) => {
+                counters.reason(SubmitReason::engine(&e));
+                return form_stop_answer(&e, budget.resumed_mid_walk());
+            }
         };
         let missing = read.missing_sources().to_vec();
         let mut raws: Vec<(String, String)> = Vec::new();
@@ -1644,9 +1743,13 @@ async fn submit_parts(
         let completed = !raws.is_empty();
         let gated_beef: Vec<u8> = if completed {
             let merged = crate::ef::merge_raw_sources(&tagged_beef.beef, &raws);
-            read = match crate::ef::GatedRead::of(&merged) {
-                Ok(read) => read,
-                Err(e) => return invalid(&e),
+            read = match form_first(engine, &merged, || crate::ef::GatedRead::of(&merged)).await {
+                Ok(Ok(read)) => read,
+                Ok(Err(e)) => return invalid(&e),
+                Err(e) => {
+                    counters.reason(SubmitReason::engine(&e));
+                    return form_stop_answer(&e, budget.resumed_mid_walk());
+                }
             };
             merged
         } else {
@@ -2163,11 +2266,17 @@ async fn submit_parts(
                 // completion pass attaches a chaintracks-VERIFIED bump later;
                 // /tx-any never serves an attacker-chosen height). A BEEF
                 // that cannot be sanitized is REFUSED, never stored verbatim.
+                // A subject of the unlisted form keeps the one path whose root
+                // the chain tracker accepted (`mined_claim_body`).
                 if efs.is_empty() {
-                    match crate::ef::strip_subject_bump(&tagged_beef.beef, &subject_txid) {
+                    match mined_claim_body(
+                        &tagged_beef.beef,
+                        &subject_txid,
+                        mined_subject_raw.as_deref(),
+                    ) {
                         Some(stripped) => {
                             worker::console_log!(
-                                "broadcast-gated: stripped the unverified mined-claim bump from {subject_txid} before storage (#268 M1)"
+                                "broadcast-gated: the mined claim of {subject_txid} is stored with no unverified bump of its own (#268 M1)"
                             );
                             tagged_beef.beef = stripped;
                         }
@@ -7233,3 +7342,7 @@ mod vectors_810 {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "unlisted_form_tests.rs"]
+mod unlisted_form_tests;
