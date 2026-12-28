@@ -317,6 +317,8 @@ pub struct ChainProofFetcher {
     proof_fault_store: Option<Rc<worker::D1Database>>,
     proof_memo: RefCell<HashMap<String, ProofMemo>>,
     ancestor_memo: RefCell<HashMap<String, Result<FetchedAncestor, GASPError>>>,
+    /// The txids a rung of the proof ladder gave no word on this run (`ProofProbe::gave_no_word`).
+    proof_no_word: RefCell<std::collections::HashSet<String>>,
     arcade_url: String,
     bananablocks_base: String,
     woc_base: String,
@@ -419,6 +421,7 @@ impl ChainProofFetcher {
             courier_counters: None,
             proof_memo: RefCell::new(HashMap::new()),
             ancestor_memo: RefCell::new(HashMap::new()),
+            proof_no_word: RefCell::default(),
             rung_stats: RefCell::new(BTreeMap::new()),
             rung_consecutive_faults: RefCell::new(BTreeMap::new()),
             rung_rotation: Cell::new(0),
@@ -571,6 +574,21 @@ impl ChainProofFetcher {
         self.memoized_proof(txid, false, true).await
     }
 
+    /// [`Self::fetch_verified_proof_exhaustive`] for a caller whose answer on `Ok(None)` is FINAL: where no rung
+    /// had a path and one of them gave no word (not reached, 429 or 5xx, an unreadable answer, a height our header
+    /// source does not serve), that is an `Err`, to be asked again.
+    pub(crate) async fn fetch_verified_proof_or_silence(
+        &self,
+        txid: &str,
+    ) -> Result<Option<String>, String> {
+        let path = self.fetch_verified_proof_exhaustive(txid).await?;
+        let key = txid.to_ascii_lowercase();
+        if path.is_none() && self.proof_no_word.borrow().contains(&key) {
+            return Err("a provider of merkle paths did not answer for it".into());
+        }
+        Ok(path)
+    }
+
     /// The memo belongs to this courier instance, shared by every path in
     /// one run. Mark an attempt before awaiting so cancellation cannot cause
     /// another request. A partial negative cannot become an exhaustive verdict.
@@ -646,6 +664,9 @@ impl ChainProofFetcher {
             }
             self.diagnose_rung_into(&mut probe, txid).await;
             unmined_word |= probe.unmined;
+            if probe.gave_no_word() {
+                self.proof_no_word.borrow_mut().insert(txid.to_string());
+            }
             self.note_proof_probe(&probe).await;
             if let Some(RungStep::Abort(error)) = &probe.step {
                 return Err(error.clone());
@@ -1075,6 +1096,7 @@ impl AncestorFetcher for ChainProofFetcher {
     fn begin_sync(&self) {
         self.proof_memo.borrow_mut().clear();
         self.ancestor_memo.borrow_mut().clear();
+        self.proof_no_word.borrow_mut().clear();
         self.proof_fault_logged.borrow_mut().clear();
         self.budget.set(self.sync_budget.get());
     }
@@ -7199,6 +7221,71 @@ pub(crate) mod tests {
             serde_json::to_value(&probe).unwrap()["parseResult"],
             "http-error"
         );
+    }
+
+    /// `fetch_verified_proof_or_silence`: `Ok(None)` only where every rung gave a word (not-found, unmined, a path
+    /// our headers refuse); a rung that gave none (429, 5xx, a body that does not read, a height with no header)
+    /// makes it an `Err`. A rung with the path answers whatever another did. The plain read's answer is unmoved.
+    #[tokio::test]
+    async fn form_w1_the_ladder_tells_no_path_from_no_answer() {
+        let txid = "11".repeat(32);
+        let hex =
+            tsc_body_to_bump_hex(include_str!("../tests/fixtures/proof-woc.json"), 904734).unwrap();
+        let root = MerklePath::from_hex(&hex)
+            .unwrap()
+            .compute_root(Some(&txid))
+            .unwrap();
+        let ladder = |root: Option<&str>| {
+            let mut tracker = bsv_rs::transaction::MockChainTracker::new(1_000_000);
+            if let Some(root) = root {
+                tracker.add_root(904734, root.to_string());
+            }
+            ChainProofFetcher::new(Some(Rc::new(tracker)))
+                .with_sources(ProofSources::parse("arcade,bitails,woc"))
+        };
+        let arcade = format!("{DEFAULT_ARCADE_URL}/tx/{txid}");
+        let bitails = format!("{DEFAULT_BITAILS_BASE}/tx/{txid}");
+        let woc = format!("{DEFAULT_WOC_BASE}/tx/hash/{txid}");
+        let clear = || TEST_HTTP_RESPONSES.with(|r| r.borrow_mut().clear());
+        let answer = |url: &str, status: u16, body: &str| {
+            TEST_HTTP_RESPONSES.with(|r| r.borrow_mut().insert(url.into(), (status, body.into())))
+        };
+        // Every rung: not-found.
+        clear();
+        assert_eq!(
+            ladder(None).fetch_verified_proof_or_silence(&txid).await,
+            Ok(None)
+        );
+        for (url, status, body, silent) in [
+            (&arcade, 503, "", true),
+            (&arcade, 200, "not json", true),
+            (&arcade, 200, r#"{"txStatus":"SEEN_ON_NETWORK"}"#, false),
+            (&bitails, 500, "", true),
+            (&woc, 429, "", true),
+            (&woc, 200, r#"{"blockheight":0}"#, false),
+        ] {
+            clear();
+            answer(url, status, body);
+            let fetcher = ladder(None);
+            let told = fetcher.fetch_verified_proof_or_silence(&txid).await;
+            assert_eq!(told.is_err(), silent, "{url} {status} {body}: {told:?}");
+            assert_eq!(
+                fetcher.fetch_verified_proof_exhaustive(&txid).await,
+                Ok(None)
+            );
+        }
+        // WoC has the path: taken though Arcade gave no word; refused by our headers, a word.
+        proofs_fixture_responses(&txid);
+        answer(&arcade, 503, "");
+        let found = ladder(Some(&root))
+            .fetch_verified_proof_or_silence(&txid)
+            .await;
+        assert_eq!(found, Ok(Some(hex)));
+        proofs_fixture_responses(&txid);
+        let refused = ladder(Some(&"22".repeat(32)))
+            .fetch_verified_proof_or_silence(&txid)
+            .await;
+        assert_eq!(refused, Ok(None));
     }
 
     #[tokio::test]

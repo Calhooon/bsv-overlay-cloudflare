@@ -425,7 +425,7 @@ fn ib_w_the_queue_reads_the_limb_before_its_parse() {
 /// puts them at rest as a job: the check is made where it enqueues and where
 /// it puts a job at rest (`gated_bytes_within_the_limb`), and what it
 /// enqueues is the request's body (which the entry read) or that body with
-/// raw sources merged (`merge_raw_sources`: no merkle path added) or its
+/// raw sources merged (`merge_raw_sources`: given no path, none added) or its
 /// subject's bump stripped (fewer nodes).
 #[test]
 fn ibf_w_m1_the_gated_arm_never_marks_bytes_past_the_limb() {
@@ -492,7 +492,7 @@ fn ibf_w_m1_the_gated_arm_never_marks_bytes_past_the_limb() {
     };
     let wide = proven_beef(tx_paying(op_1(), 5), 40);
     let parent = tx_paying(op_1(), 6);
-    let merged = crate::ef::merge_raw_sources(&wide, &[(parent.id(), parent.to_hex())]);
+    let merged = crate::ef::merge_raw_sources(&wide, &[(parent.id(), parent.to_hex())], &[]);
     assert_ne!(merged, wide, "a source was merged");
     assert_eq!(nodes(&merged), nodes(&wide));
     let subject = overlay_engine::beef_limits::read_beef(&wide)

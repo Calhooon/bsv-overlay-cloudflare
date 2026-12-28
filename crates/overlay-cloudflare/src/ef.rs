@@ -129,6 +129,19 @@ impl GatedRead {
         &self.missing
     }
 
+    /// Whether a merkle path of the body read carries `txid` at its lowest
+    /// level, whether or not the body holds that transaction.
+    #[must_use]
+    pub fn carries_path_of(&self, txid: &str) -> bool {
+        let mut leaves = self
+            .beef
+            .bumps
+            .iter()
+            .flat_map(|b| b.path.first())
+            .flatten();
+        leaves.any(|leaf| leaf.hash.as_deref() == Some(txid))
+    }
+
     /// The sorted-last txid (the pre-loop-2 rule) where it is NOT the
     /// subject's, for the arm's log line; `None` where the two agree or the
     /// body names no subject.
@@ -369,12 +382,18 @@ fn missing_sources(subject: &Transaction, beef: &Beef, txids: &[String]) -> Vec<
         .collect()
 }
 
-/// PURE (F-D): merge courier-served raw transactions into the BEEF as
-/// proofless ancestors, each VERIFIED by hash against the txid it was fetched
-/// for (a courier byte that does not hash to its txid is dropped, never
-/// merged). Returns the re-serialized BEEF; a BEEF that does not parse, or a
-/// batch with nothing verified, comes back byte-identical.
-pub fn merge_raw_sources(beef_bytes: &[u8], raws: &[(String, String)]) -> Vec<u8> {
+/// PURE (F-D): merge courier-served raw transactions into the BEEF, each
+/// VERIFIED by hash against the txid it was fetched for (a courier byte that
+/// does not hash to its txid is dropped, never merged). `paths`: the merkle
+/// path (hex) of each of them that has one, by the same txid, its root already
+/// accepted by the caller's header source; every other is merged with none.
+/// Returns the re-serialized BEEF; a BEEF that does not parse, or a batch with
+/// nothing verified, comes back byte-identical.
+pub fn merge_raw_sources(
+    beef_bytes: &[u8],
+    raws: &[(String, String)],
+    paths: &[(String, String)],
+) -> Vec<u8> {
     let Ok(mut beef) = beef_limits::parse_beef(beef_bytes, &beef_limits::EF_BEEF_LIMITS) else {
         return beef_bytes.to_vec();
     };
@@ -389,7 +408,19 @@ pub fn merge_raw_sources(beef_bytes: &[u8], raws: &[(String, String)]) -> Vec<u8
         let Ok(raw) = hex::decode(raw_hex) else {
             continue;
         };
-        beef.merge_raw_tx(raw, None);
+        let path = paths
+            .iter()
+            .find(|(of, _)| of == txid)
+            .and_then(|(_, hex)| {
+                beef_limits::merkle_path_from_hex(hex, beef_limits::COURIER_PROOF_MAX_BYTES).ok()
+            });
+        // Its own BUMP, never combined with one of the body's: `merge_bump` also gives a path to every other entry
+        // it finds in it, and only this source's proof was asked for.
+        let at = path.map(|path| {
+            beef.bumps.push(path);
+            beef.bumps.len() - 1
+        });
+        beef.merge_raw_tx(raw, at);
         merged += 1;
     }
     if merged == 0 {
@@ -531,16 +562,16 @@ mod tests {
             .find(|(id, _)| missing.contains(id))
             .expect("the parent fixture covers one of the missing sources");
         // an impostor raw under the parent's txid is dropped: byte-identical, still missing
-        let untouched = merge_raw_sources(&bytes, &[(parent_txid.clone(), subject.to_hex())]);
+        let untouched = merge_raw_sources(&bytes, &[(parent_txid.clone(), subject.to_hex())], &[]);
         assert_eq!(untouched, bytes);
         assert!(missing_source_txids(&untouched).contains(&parent_txid));
         // the real raw completes that parent
-        let completed = merge_raw_sources(&bytes, &[(parent_txid.clone(), parent_raw_hex)]);
+        let completed = merge_raw_sources(&bytes, &[(parent_txid.clone(), parent_raw_hex)], &[]);
         assert!(completed.len() > bytes.len());
         assert!(!missing_source_txids(&completed).contains(&parent_txid));
         // a garbage BEEF lists nothing and merges nothing
         assert!(missing_source_txids(b"nope").is_empty());
-        assert_eq!(merge_raw_sources(b"nope", &[]), b"nope".to_vec());
+        assert_eq!(merge_raw_sources(b"nope", &[], &[]), b"nope".to_vec());
     }
 
     // Real mainnet transaction pair (subject + funding parent), committed raw
