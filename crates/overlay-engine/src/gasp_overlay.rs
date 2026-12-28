@@ -1434,6 +1434,21 @@ impl GASPStorage for OverlayGASPStorage<'_> {
             }
             root_beef = merged.to_binary();
         }
+        // An unproven transaction of the unlisted form (`unlisted_form.rs`),
+        // over the body as merged: the graph is refused and the cursor moves
+        // on; a tracker that does not answer is asked again. The finalize
+        // submits ask it too, but a refusal there is a graph that did not
+        // land, which holds the cursor below it.
+        match crate::unlisted_form::ask(self.chain_tracker, &root_beef, self.walk_budget)
+            .await
+            .into_submit()
+        {
+            Ok(()) => {}
+            Err(e) if crate::unlisted_form::is_unlisted_form_not_now(&e) => {
+                return Err(unavailable(e.to_string()))
+            }
+            Err(e) => return Err(refused(e.to_string())),
+        }
         let tracker = self.chain_tracker.map(FaultNotingTracker::new);
         let verdict = crate::engine::verify_spv_like_the_reference(
             tracker.as_ref().map(|t| t as &dyn ChainTracker),
