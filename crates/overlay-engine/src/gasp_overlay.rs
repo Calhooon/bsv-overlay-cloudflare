@@ -172,6 +172,8 @@ struct AnchorInput {
 struct ParsedTx {
     tx: Transaction,
     txid: String,
+    /// [`crate::unlisted_form::is_unlisted_form`] of its raw bytes.
+    unlisted_form: bool,
 }
 
 /// One node of a pending graph as its BEEFs need it.
@@ -271,7 +273,13 @@ impl GraphAssembly {
             std::collections::hash_map::Entry::Vacant(new) => {
                 let tx = Transaction::from_binary(&raw).map_err(unparsed)?;
                 let txid = tx.id();
-                new.insert(Rc::new(ParsedTx { tx, txid })).clone()
+                let unlisted_form = crate::unlisted_form::is_unlisted_form(&raw);
+                new.insert(Rc::new(ParsedTx {
+                    tx,
+                    txid,
+                    unlisted_form,
+                }))
+                .clone()
             }
         };
         self.parsed.insert(key.to_string(), parsed.clone());
@@ -396,6 +404,13 @@ impl GraphAssembly {
     /// The txid of a checked node.
     fn txid_of(&self, key: &str) -> Option<&str> {
         self.nodes.get(key).map(|node| node.parsed.txid.as_str())
+    }
+
+    /// Whether a checked node's transaction is of the unlisted form.
+    fn is_unlisted_form(&self, key: &str) -> bool {
+        self.nodes
+            .get(key)
+            .is_some_and(|node| node.parsed.unlisted_form)
     }
 
     /// The BEEF of a CHECKED node: its transaction and its unproven
@@ -1342,9 +1357,12 @@ impl GASPStorage for OverlayGASPStorage<'_> {
     /// path in it (a proven root: one question, no script). The ancestors a
     /// manager named BEHIND a proven node are not in that BEEF: their own
     /// merkle paths are not checked, here or in the reference; they are bound
-    /// to the verified root by txid instead. Step 2 is one manager call per
-    /// transaction and one storage read per input that is not already a coin
-    /// of the set, which is what the finalize submits cost again.
+    /// to the verified root by txid instead. The one exception is a node of
+    /// the unlisted form (`unlisted_form.rs`): wherever it stands in the
+    /// graph, the tracker is asked for the root of its own path. Step 2 is
+    /// one manager call per transaction and one storage read per input that
+    /// is not already a coin of the set, which is what the finalize submits
+    /// cost again.
     ///
     /// Since bsv-low #592 the walk runs under the engine's walk budget
     /// (`DoorBudget`, the door's limbs, estimated from the bytes before
@@ -1434,20 +1452,25 @@ impl GASPStorage for OverlayGASPStorage<'_> {
             }
             root_beef = merged.to_binary();
         }
-        // An unproven transaction of the unlisted form (`unlisted_form.rs`),
-        // over the body as merged: the graph is refused and the cursor moves
-        // on; a tracker that does not answer is asked again. The finalize
-        // submits ask it too, but a refusal there is a graph that did not
-        // land, which holds the cursor below it.
-        match crate::unlisted_form::ask(self.chain_tracker, &root_beef, self.walk_budget)
-            .await
-            .into_submit()
-        {
-            Ok(()) => {}
+        // An unproven transaction of the unlisted form (`unlisted_form.rs`):
+        // the graph is refused and the cursor moves on; a tracker that does
+        // not answer is asked again. The finalize submits ask it too, but a
+        // refusal there is a graph that did not land, which holds the cursor
+        // below it. Asked over the root's body as merged (the sources the
+        // storage holds are in no node), then of every node of the form with
+        // its own proof: an ancestor behind a proven node is not in that body.
+        let form = |answer: crate::unlisted_form::FormAnswer| match answer.into_submit() {
             Err(e) if crate::unlisted_form::is_unlisted_form_not_now(&e) => {
-                return Err(unavailable(e.to_string()))
+                Err(unavailable(e.to_string()))
             }
-            Err(e) => return Err(refused(e.to_string())),
+            answer => answer.map_err(|e| refused(e.to_string())),
+        };
+        form(crate::unlisted_form::ask(self.chain_tracker, &root_beef, self.walk_budget).await)?;
+        for key in &anchor.order {
+            if anchor.assembly.is_unlisted_form(key) {
+                let body = anchor.assembly.beef_of(key);
+                form(crate::unlisted_form::ask(self.chain_tracker, &body, self.walk_budget).await)?;
+            }
         }
         let tracker = self.chain_tracker.map(FaultNotingTracker::new);
         let verdict = crate::engine::verify_spv_like_the_reference(
