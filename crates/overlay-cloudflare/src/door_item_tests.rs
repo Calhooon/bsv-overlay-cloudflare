@@ -606,9 +606,14 @@ fn item_w_the_arm_reads_a_body_once() {
     assert!(at("intake_memory_answer(&action, &tagged_beef.beef)") < read);
     let arm = &parts[at("const MAX_COMPLETED_SOURCES: usize = 4;")
         ..at("crate::broadcaster::ArcadeBroadcaster::new(")];
-    assert_eq!(arm.matches("GatedRead::of(").count(), 2);
-    let merged = arm.find("GatedRead::of(&merged)").unwrap();
+    assert_eq!(arm.matches("GatedRead::of(").count(), 1);
+    let merged = arm.find("completed_first(").unwrap();
     assert!(arm.find("= if completed {").unwrap() < merged);
+    assert_eq!(arm.matches("completed_first(").count(), 1);
+    let again = &src[src.find("async fn completed_first(").unwrap()..];
+    let again = &again[..again.find("\n}\n").unwrap()];
+    assert_eq!(again.matches("GatedRead::of(&merged)").count(), 1);
+    assert_eq!(again.matches("GatedRead::of(").count(), 1);
     for parse in [
         "parse_beef(",
         "missing_source_txids(",
@@ -617,6 +622,7 @@ fn item_w_the_arm_reads_a_body_once() {
         "from_binary(",
     ] {
         assert!(!arm.contains(parse), "{parse}");
+        assert!(!again.contains(parse), "{parse}");
     }
     let spent = arm.find("read.ef_batch()").unwrap();
     assert!(spent < arm.find("engine.door_estimate(").unwrap());
