@@ -1682,6 +1682,16 @@ impl Engine {
         crate::script_door::walk(beef_bytes, subject_txid, self.walk_budget)
     }
 
+    /// Whether `beef_bytes` holds an unproven transaction of the form of
+    /// [`crate::unlisted_form`] (its first output's script begins with
+    /// [`crate::unlisted_form::UNLISTED_FORM_PREFIX`]): every raw transaction
+    /// of the body is read, and one that is found passes only by a merkle path
+    /// whose root this engine's chain tracker accepts. A caller
+    /// that acts on a body before it submits asks it first.
+    pub async fn unlisted_form(&self, beef_bytes: &[u8]) -> crate::unlisted_form::FormAnswer {
+        crate::unlisted_form::ask(self.chain_tracker.as_deref(), beef_bytes, self.walk_budget).await
+    }
+
     /// The STATIC part of [`Engine::verify_scripts_only`], no script run: what
     /// the walk would be charged under every limb of the budget (its counts,
     /// `work_bytes`, `memory_bytes`, `item_work`; nothing executed), or the
@@ -7314,6 +7324,17 @@ async fn verify_spv_trusting(
             .await
             .map(|()| None)
     }
+}
+
+/// [`Engine::check_reached_roots`] for the question of
+/// [`crate::unlisted_form`]: the submit's own root check, over a borrowed
+/// tracker.
+pub(crate) async fn check_roots(
+    chain_tracker: &dyn bsv_rs::transaction::ChainTracker,
+    beef_bytes: &[u8],
+    reached: &[String],
+) -> Result<(), EngineError> {
+    Engine::check_reached_roots(Some(chain_tracker), beef_bytes, reached).await
 }
 
 /// The words that open the coinbase-maturity refusal (an `SpvError`). One
