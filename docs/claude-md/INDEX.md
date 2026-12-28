@@ -102,3 +102,4 @@ Add a new file and its line here; do not add to `CLAUDE.md`.
 - The index backfills the marker rows of the hops it holds (bsv-low #1146, lane MARKER-BACKFILL, 2026-11-09): `097-index-backfills-marker-rows-hops-holds.md`
 - The era cutoff has a launch floor on the prod stack (bsv-low #1159, lane LAUNCH-FLOOR-APP, 2026-11-09): `098-era-cutoff-has-launch-floor-prod.md`
 - The mainnet fan-out holds an advertisement to the SHIP admission rule (lane FANOUT-0811 and its two folds, 2026-11-16): `099-mainnet-fan-out-holds-advertisement-ship.md`
+- A transaction of the unlisted form is taken only with its merkle path (2026-12-28): `100-unlisted-form-taken-only-proven.md`
