@@ -590,37 +590,80 @@ fn json_error_coded(message: &str, code: &str, status: u16) -> worker::Result<Re
     )
 }
 
-/// A retryable error (#211) — `{status,message,retryable:true}` + a
-/// `Retry-After` header so the client knows to fall back for this submit only.
-fn json_error_retryable(message: &str, status: u16) -> worker::Result<Response> {
-    let mut resp = json_response(
-        &RetryableErrorBody {
-            status: "error",
-            message,
-            retryable: true,
-        },
-        status,
-    )?;
-    let _ = resp.headers_mut().set("Retry-After", "1");
-    Ok(resp)
+/// An error answer before it is a response: its status and the body served, as this Worker serializes it.
+#[derive(Debug)]
+pub(crate) struct ErrorAnswer<'a> {
+    pub(crate) status: u16,
+    pub(crate) body: ErrorAnswerBody<'a>,
 }
 
-/// An engine error's answer: the engine's "not now" for a merkle path its chain tracker did not answer for
-/// (`overlay_engine::unlisted_form`) says it is retryable, with no `walk-could-not-run` code, since a later run of the
-/// same bytes may pass ([`crate::ef_deferred::settle_answer`] queues the job again); every other is a plain error.
-fn engine_error_answer(e: &EngineError, status: u16) -> worker::Result<Response> {
-    let message = e.to_string();
-    if overlay_engine::unlisted_form::is_unlisted_form_not_now(e) {
-        json_error_retryable(&message, status)
-    } else {
-        json_error(&message, status)
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub(crate) enum ErrorAnswerBody<'a> {
+    Plain(ErrorBody<'a>),
+    Coded(CodedErrorBody<'a>),
+    /// Answered with `Retry-After`.
+    Retryable(RetryableErrorBody<'a>),
+}
+
+impl ErrorAnswer<'_> {
+    fn response(&self) -> worker::Result<Response> {
+        let mut resp = json_response(&self.body, self.status)?;
+        if matches!(self.body, ErrorAnswerBody::Retryable(_)) {
+            let _ = resp.headers_mut().set("Retry-After", "1");
+        }
+        Ok(resp)
     }
 }
 
-/// The `code` of the gated door's refusal of a body holding an unproven transaction of the unlisted form
+/// A retryable error (#211) — `{status,message,retryable:true}` + a
+/// `Retry-After` header so the client knows to fall back for this submit only.
+fn json_error_retryable(message: &str, status: u16) -> worker::Result<Response> {
+    ErrorAnswer {
+        status,
+        body: ErrorAnswerBody::Retryable(RetryableErrorBody {
+            status: "error",
+            message,
+            retryable: true,
+        }),
+    }
+    .response()
+}
+
+/// The `code` of the refusal of a body holding an unproven transaction of the unlisted form
 /// (`overlay_engine::unlisted_form`, GHSA-hv77-8rpq-h6j9). Final for these bytes: the way in is the same transaction
 /// with its merkle path.
 pub const UNLISTED_FORM_CODE: &str = "ERR_UNLISTED_FORM";
+
+/// PURE. An engine error's answer, `message` its words at the door that answers. The one place a body of the
+/// unlisted form (`overlay_engine::unlisted_form`) is answered from, whichever door asked: the refusal is a 400 with
+/// [`UNLISTED_FORM_CODE`]; the "not now" of a chain tracker that did not answer is a 503 that says it is retryable,
+/// with no `walk-could-not-run` code, since a later run of the same bytes may pass
+/// ([`crate::ef_deferred::settle_answer`] queues the job again). Every other error is a plain one.
+pub(crate) fn engine_error_answer<'a>(e: &EngineError, message: &'a str) -> ErrorAnswer<'a> {
+    use overlay_engine::unlisted_form::{is_unlisted_form_not_now, is_unlisted_form_refusal};
+    let status = "error";
+    let body = if is_unlisted_form_not_now(e) {
+        ErrorAnswerBody::Retryable(RetryableErrorBody {
+            status,
+            message,
+            retryable: true,
+        })
+    } else if is_unlisted_form_refusal(e) {
+        ErrorAnswerBody::Coded(CodedErrorBody {
+            status,
+            code: UNLISTED_FORM_CODE,
+            description: message,
+            message,
+        })
+    } else {
+        ErrorAnswerBody::Plain(ErrorBody { status, message })
+    };
+    ErrorAnswer {
+        status: engine_error_status(e),
+        body,
+    }
+}
 
 /// THE GATED ARM'S READ OF A BODY, behind the engine's question (`Engine::unlisted_form`): `read` is called only for
 /// a body that holds no transaction of the unlisted form, or none whose merkle path the chain tracker did not
@@ -630,24 +673,49 @@ pub(crate) async fn form_first<T>(
     engine: &Engine,
     body: &[u8],
     read: impl FnOnce() -> T,
-) -> Result<T, EngineError> {
-    engine.unlisted_form(body).await.into_submit()?;
-    Ok(read())
+) -> Result<T, FormStop> {
+    use overlay_engine::unlisted_form::FormAnswer;
+    let answer = engine.unlisted_form(body).await;
+    let txid = match &answer {
+        FormAnswer::Unproven { txid, .. } | FormAnswer::TrackerFault { txid, .. } => txid.clone(),
+        _ => String::new(),
+    };
+    match answer.into_submit() {
+        Ok(()) => Ok(read()),
+        Err(error) => Err(FormStop { error, txid }),
+    }
 }
 
-/// The gated door's answer for a body [`form_first`] stopped.
-#[derive(Debug, PartialEq, Eq)]
+/// THE COMPLETED BODY: `submitted` with the couriers' sources merged in (`fetched`, by txid), and its read, behind
+/// the same question ([`form_first`]).
+pub(crate) async fn completed_first(
+    engine: &Engine,
+    submitted: &[u8],
+    fetched: &[(String, String)],
+) -> Result<(Vec<u8>, Result<crate::ef::GatedRead, crate::ef::EfError>), FormStop> {
+    let merged = crate::ef::merge_raw_sources(submitted, fetched);
+    let read = form_first(engine, &merged, || crate::ef::GatedRead::of(&merged)).await?;
+    Ok((merged, read))
+}
+
+/// A body [`form_first`] stopped: the engine's error, and the transaction it names.
+#[derive(Debug)]
 pub(crate) struct FormStop {
-    pub(crate) status: u16,
-    /// The refusal's [`UNLISTED_FORM_CODE`]; none on the "not now", whose body says `retryable`.
-    pub(crate) code: Option<&'static str>,
-    pub(crate) message: String,
+    pub(crate) error: EngineError,
+    pub(crate) txid: String,
 }
 
 impl FormStop {
-    /// PURE. The refusal: a coded 400. The chain tracker did not answer: 503, retryable. `earlier_run_posted`: a
-    /// deferred job's resumed run whose earlier run already posted its subject ([`gated_not_yet_body_of`]'s).
-    pub(crate) fn of(e: &EngineError, earlier_run_posted: bool) -> Self {
+    /// PURE. The gated door's words for it. `earlier_run_posted`: a deferred job's resumed run whose earlier run
+    /// already posted its subject ([`gated_not_yet_body_of`]'s). `fetched`: the sources the arm merged into the
+    /// body; where the transaction named is one of them, the words say the sender's body does not carry it.
+    pub(crate) fn message(&self, earlier_run_posted: bool, fetched: &[(String, String)]) -> String {
+        let Self { error, txid } = self;
+        let whose = if fetched.iter().any(|(id, _)| id.eq_ignore_ascii_case(txid)) {
+            format!("; {txid} is a source this body does not carry")
+        } else {
+            String::new()
+        };
         let did = if earlier_run_posted {
             format!(
                 "this run broadcast, admitted and queued nothing; {PROOF_LIMB_EARLIER_RUN_WORDS}"
@@ -655,27 +723,23 @@ impl FormStop {
         } else {
             "this request broadcast, admitted and queued nothing".to_string()
         };
-        let not_now = overlay_engine::unlisted_form::is_unlisted_form_not_now(e);
-        Self {
-            status: engine_error_status(e),
-            code: (!not_now).then_some(UNLISTED_FORM_CODE),
-            message: format!("broadcast-gated: {e}; {did}"),
-        }
+        format!("broadcast-gated: {error}{whose}; {did}")
     }
 }
 
 /// [`FormStop`]'s response, logged.
-fn form_stop_answer(e: &EngineError, earlier_run_posted: bool) -> worker::Result<Response> {
-    let stop = FormStop::of(e, earlier_run_posted);
+fn form_stop_answer(
+    stop: &FormStop,
+    earlier_run_posted: bool,
+    fetched: &[(String, String)],
+) -> worker::Result<Response> {
+    let message = stop.message(earlier_run_posted, fetched);
+    let answer = engine_error_answer(&stop.error, &message);
     worker::console_log!(
-        "POST /submit(broadcast-gated) -> {} ({})",
-        stop.status,
-        stop.message
+        "POST /submit(broadcast-gated) -> {} ({message})",
+        answer.status
     );
-    match stop.code {
-        Some(code) => json_error_coded(&stop.message, code, stop.status),
-        None => json_error_retryable(&stop.message, stop.status),
-    }
+    answer.response()
 }
 
 /// PURE. The body a mined claim (every transaction of it carries a merkle path) is admitted as, once a broadcaster
@@ -734,8 +798,8 @@ pub(crate) fn evicted_after_write_message(word: &str) -> String {
     format!("network rejected: evicted ({word})")
 }
 
-#[derive(Serialize)]
-struct ErrorBody<'a> {
+#[derive(Debug, Serialize)]
+pub(crate) struct ErrorBody<'a> {
     status: &'a str,
     message: &'a str,
 }
@@ -743,16 +807,16 @@ struct ErrorBody<'a> {
 /// Error body carrying a `retryable` hint (#211). A `429` cap rejection is
 /// transient: the client should fall back for THIS submit but keep using the
 /// overlay, rather than treating a flat `400` as "the overlay is broken".
-#[derive(Serialize)]
-struct CodedErrorBody<'a> {
+#[derive(Debug, Serialize)]
+pub(crate) struct CodedErrorBody<'a> {
     status: &'a str,
     code: &'a str,
     description: &'a str,
     message: &'a str,
 }
 
-#[derive(Serialize)]
-struct RetryableErrorBody<'a> {
+#[derive(Debug, Serialize)]
+pub(crate) struct RetryableErrorBody<'a> {
     status: &'a str,
     message: &'a str,
     retryable: bool,
@@ -1704,7 +1768,7 @@ async fn submit_parts(
         };
         // ONE read of the body for everything asked of it before the door: each question was a parse of its own.
         // A body holding an unproven transaction of the unlisted form is stopped before it is read (`form_first`):
-        // the submitted body here, the completed one below.
+        // the submitted body here, the completed one below (`completed_first`).
         let mut read = match form_first(engine, &tagged_beef.beef, || {
             crate::ef::GatedRead::of(&tagged_beef.beef)
         })
@@ -1712,9 +1776,9 @@ async fn submit_parts(
         {
             Ok(Ok(read)) => read,
             Ok(Err(e)) => return invalid(&e),
-            Err(e) => {
-                counters.reason(SubmitReason::engine(&e));
-                return form_stop_answer(&e, budget.resumed_mid_walk());
+            Err(stop) => {
+                counters.reason(SubmitReason::engine(&stop.error));
+                return form_stop_answer(&stop, budget.resumed_mid_walk(), &[]);
             }
         };
         let missing = read.missing_sources().to_vec();
@@ -1742,16 +1806,17 @@ async fn submit_parts(
         // Read again only where a courier's bytes were merged: the bytes that go on are the ones read.
         let completed = !raws.is_empty();
         let gated_beef: Vec<u8> = if completed {
-            let merged = crate::ef::merge_raw_sources(&tagged_beef.beef, &raws);
-            read = match form_first(engine, &merged, || crate::ef::GatedRead::of(&merged)).await {
-                Ok(Ok(read)) => read,
-                Ok(Err(e)) => return invalid(&e),
-                Err(e) => {
-                    counters.reason(SubmitReason::engine(&e));
-                    return form_stop_answer(&e, budget.resumed_mid_walk());
+            match completed_first(engine, &tagged_beef.beef, &raws).await {
+                Ok((merged, Ok(again))) => {
+                    read = again;
+                    merged
                 }
-            };
-            merged
+                Ok((_, Err(e))) => return invalid(&e),
+                Err(stop) => {
+                    counters.reason(SubmitReason::engine(&stop.error));
+                    return form_stop_answer(&stop, budget.resumed_mid_walk(), &raws);
+                }
+            }
         } else {
             tagged_beef.beef.clone()
         };
@@ -2647,7 +2712,7 @@ async fn submit_parts(
             counters.reason(SubmitReason::engine(&e));
             let status = engine_error_status(&e);
             worker::console_log!("POST /submit -> {} (submit failed)", status);
-            return engine_error_answer(&e, status);
+            return engine_error_answer(&e, &e.to_string()).response();
         }
     };
     let engine_submit_ms = js_sys::Date::now() - engine_started;
@@ -4698,7 +4763,7 @@ pub async fn admin_readmit(
         Err(e) => {
             let status = engine_error_status(&e);
             worker::console_log!("POST /admin/readmit -> {status} (resubmit: {e})");
-            engine_error_answer(&e, status)
+            engine_error_answer(&e, &e.to_string()).response()
         }
     }
 }
@@ -6588,23 +6653,22 @@ mod tests {
                 .into_submit()
                 .expect_err("not proven here");
             assert_eq!(is_unlisted_form_not_now(&e), silent, "{e}");
-            let status = engine_error_status(&e);
-            assert_eq!(status, if silent { 503 } else { 400 }, "{e}");
-            // The body each arm answers (`engine_error_answer`).
+            // The function each arm answers from, run: its status, and the body it serves.
             let message = e.to_string();
-            let text = if silent {
-                serde_json::to_string(&RetryableErrorBody {
-                    status: "error",
-                    message: &message,
-                    retryable: true,
-                })
+            let answer = engine_error_answer(&e, &message);
+            let status = answer.status;
+            let text = serde_json::to_string(&answer.body).unwrap();
+            let served: serde_json::Value = serde_json::from_str(&text).unwrap();
+            let expected = if silent {
+                serde_json::json!({"status": "error", "message": message, "retryable": true})
             } else {
-                serde_json::to_string(&super::ErrorBody {
-                    status: "error",
-                    message: &message,
+                serde_json::json!({
+                    "status": "error", "code": "ERR_UNLISTED_FORM",
+                    "description": message, "message": message,
                 })
-            }
-            .unwrap();
+            };
+            assert_eq!((status, served), (if silent { 503 } else { 400 }, expected));
+            assert!(!text.contains(WALK_NOT_NOW_CODE), "{text}");
             let (settled, class, reason) = if silent {
                 (Settle::Again, LetterClass::NotNow, "walk_could_not_run")
             } else {
@@ -6615,10 +6679,15 @@ mod tests {
             assert_eq!(crate::submit_counters::Reason::engine(&e).slug(), reason);
         }
 
+        // Any other engine error is a plain body, as before.
+        let other = EngineError::SpvError("no".into());
+        let text = serde_json::to_string(&engine_error_answer(&other, "no").body).unwrap();
+        assert_eq!(text, r#"{"status":"error","message":"no"}"#);
+
         // `/submit` and `/admin/readmit` answer an engine error by the one
-        // function, which reads the engine's "not now" as retryable.
+        // function; the gated door's stop is answered by it too.
         let src = include_str!("routes.rs");
-        let answer = concat!("engine_error_", "answer(&e, status)");
+        let answer = concat!("engine_error_", "answer(&e, &e.to_string()).response()");
         for line in ["POST /submit -> {} (submit failed)", "(resubmit: {e})"] {
             let arm = &src[src.find(line).unwrap()..];
             assert!(
@@ -6626,6 +6695,8 @@ mod tests {
                 "{line}"
             );
         }
+        let stop = &src[src.find("fn form_stop_answer(").unwrap()..];
+        assert!(stop[..stop.find("\n}\n").unwrap()].contains("engine_error_answer(&stop.error,"));
     }
 
     // ── #228: /arc-ingest body classification (push-primary) ─────────────────
