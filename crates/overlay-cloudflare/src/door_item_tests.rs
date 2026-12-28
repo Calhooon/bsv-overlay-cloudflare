@@ -604,7 +604,7 @@ fn item_w_the_arm_reads_a_body_once() {
     let read = at("crate::ef::GatedRead::of(&tagged_beef.beef)");
     assert!(at("intake_proof_answer(&action, &tagged_beef.beef)") < read);
     assert!(at("intake_memory_answer(&action, &tagged_beef.beef)") < read);
-    let arm = &parts[at("const MAX_COMPLETED_SOURCES: usize = 4;")
+    let arm = &parts[at("let invalid = |e: &crate::ef::EfError|")
         ..at("crate::broadcaster::ArcadeBroadcaster::new(")];
     assert_eq!(arm.matches("GatedRead::of(").count(), 1);
     let merged = arm.find("completed_first(").unwrap();
