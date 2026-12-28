@@ -1686,8 +1686,9 @@ impl Engine {
     /// [`crate::unlisted_form`] (its first output's script begins with
     /// [`crate::unlisted_form::UNLISTED_FORM_PREFIX`]): every raw transaction
     /// of the body is read, and one that is found passes only by a merkle path
-    /// whose root this engine's chain tracker accepts. A caller
-    /// that acts on a body before it submits asks it first.
+    /// whose root this engine's chain tracker accepts. [`Engine::submit`] asks
+    /// it in every mode; a caller that acts on a body before it submits asks
+    /// it first.
     pub async fn unlisted_form(&self, beef_bytes: &[u8]) -> crate::unlisted_form::FormAnswer {
         crate::unlisted_form::ask(self.chain_tracker.as_deref(), beef_bytes, self.walk_budget).await
     }
@@ -4130,6 +4131,13 @@ impl Engine {
                 WalkBreachPolicy::NetworkAccepted => proof_stop = Some(stop),
             }
         }
+
+        // AN UNPROVEN TRANSACTION OF THE UNLISTED FORM, anywhere in the body
+        // (`unlisted_form.rs`): refused before anything of it is parsed, in
+        // every mode and under both policies, the mode that walks nothing and
+        // the script switch off included. A tracker that does not answer is
+        // "not now".
+        self.unlisted_form(&tagged_beef.beef).await.into_submit()?;
 
         // Parse the SUBJECT from the BEEF — order-independent (`subject.rs`,
         // loop-2 hardening 2026-09-05): `from_beef(_, None)` takes the last
