@@ -28,6 +28,8 @@
 //! `low-app-layer/tests/classifier_real_txs.rs` (which exercise these very
 //! functions through the app-layer's re-export).
 
+use overlay_engine::engine::DoorBudget;
+
 use super::pot_covenant_param_region;
 
 // ── minimal raw-tx model ────────────────────────────────────────────────────
@@ -327,33 +329,34 @@ pub fn p2pkh_input_signed(
     lock: &[u8],
     sats: u64,
 ) -> bool {
+    p2pkh_spend_params(tx, vin, lock, sats)
+        .is_some_and(|params| matches!(bsv_rs::script::Spend::new(params).validate(), Ok(true)))
+}
+
+/// What [`p2pkh_input_signed`] runs the interpreter over, under the engine's interpreter memory limit
+/// ([`DoorBudget::DEFAULT`]); `None` where it answers `false` without running it.
+fn p2pkh_spend_params(
+    tx: &bsv_rs::transaction::Transaction,
+    vin: usize,
+    lock: &[u8],
+    sats: u64,
+) -> Option<bsv_rs::script::SpendParams> {
     use bsv_rs::primitives::bsv::sighash::{TxInput, TxOutput};
-    use bsv_rs::script::{LockingScript, Script, Spend, SpendParams, UnlockingScript};
+    use bsv_rs::script::{LockingScript, Script, SpendParams, UnlockingScript};
     if !is_p2pkh_lock(lock) {
-        return false;
+        return None;
     }
-    let Some(input) = tx.inputs.get(vin) else {
-        return false;
-    };
-    let Some(unlocking_bytes) = input
+    let input = tx.inputs.get(vin)?;
+    let unlocking_bytes = input
         .unlocking_script
         .as_ref()
-        .map(bsv_rs::UnlockingScript::to_binary)
-    else {
-        return false;
-    };
+        .map(bsv_rs::UnlockingScript::to_binary)?;
     if unlocking_bytes.is_empty() || unlocking_bytes.len() > P2PKH_UNLOCK_MAX_BYTES {
-        return false;
+        return None;
     }
-    let Ok(source_txid) = input.get_source_txid_bytes() else {
-        return false;
-    };
-    let (Ok(lock), Ok(unlock)) = (
-        Script::from_binary(lock),
-        Script::from_binary(&unlocking_bytes),
-    ) else {
-        return false;
-    };
+    let source_txid = input.get_source_txid_bytes().ok()?;
+    let lock = Script::from_binary(lock).ok()?;
+    let unlock = Script::from_binary(&unlocking_bytes).ok()?;
     let other_inputs: Vec<TxInput> = tx
         .inputs
         .iter()
@@ -378,7 +381,7 @@ pub fn p2pkh_input_signed(
             script: o.locking_script.to_binary(),
         })
         .collect();
-    let mut spend = Spend::new(SpendParams {
+    Some(SpendParams {
         source_txid,
         source_output_index: input.source_output_index,
         source_satoshis: sats,
@@ -390,10 +393,9 @@ pub fn p2pkh_input_signed(
         unlocking_script: UnlockingScript::from_script(unlock),
         input_sequence: input.sequence,
         lock_time: tx.lock_time,
-        memory_limit: None,
+        memory_limit: Some(DoorBudget::DEFAULT.memory_limit),
         work_limit: None,
-    });
-    matches!(spend.validate(), Ok(true))
+    })
 }
 
 /// True iff `s` is a bare 2-of-3 multisig lock (`build_2of3_lock` shape):
@@ -615,6 +617,55 @@ pub fn classify_covenant(
 mod tests {
     use super::*;
     use crate::pot::POC5_TEMPLATE_HEX;
+
+    /// One input spending `key`'s P2PKH coin of 20,000 sats, signed by `signer`.
+    async fn p2pkh_spend(
+        key: &bsv_rs::primitives::PrivateKey,
+        signer: &bsv_rs::primitives::PrivateKey,
+    ) -> bsv_rs::transaction::Transaction {
+        use bsv_rs::script::{templates::P2PKH, LockingScript, SignOutputs};
+        use bsv_rs::transaction::{Transaction, TransactionOutput};
+        let lock = |pkh: &[u8; 20]| LockingScript::from_binary(&p2pkh_lock(pkh)).unwrap();
+        let mut coin = Transaction::new();
+        coin.outputs.push(TransactionOutput::new(
+            20_000,
+            lock(&key.public_key().hash160()),
+        ));
+        let mut tx = Transaction::new();
+        tx.add_input_from_tx(coin, 0, P2PKH::unlock(signer, SignOutputs::All, false))
+            .unwrap();
+        tx.outputs
+            .push(TransactionOutput::new(19_000, lock(&[0x11; 20])));
+        tx.sign().await.unwrap();
+        tx
+    }
+
+    #[tokio::test]
+    async fn p2pkh_input_signed_accepts_the_locks_key_alone() {
+        let key = bsv_rs::primitives::PrivateKey::random();
+        let other = bsv_rs::primitives::PrivateKey::random();
+        let lock = p2pkh_lock(&key.public_key().hash160());
+        let signed = p2pkh_spend(&key, &key).await;
+        assert!(p2pkh_input_signed(&signed, 0, &lock, 20_000));
+        assert!(!p2pkh_input_signed(&signed, 0, &lock, 20_001));
+        let forged = p2pkh_spend(&key, &other).await;
+        assert!(!p2pkh_input_signed(&forged, 0, &lock, 20_000));
+    }
+
+    /// Read from the parameters: an unlocking script is push-only and at most [`P2PKH_UNLOCK_MAX_BYTES`], so no
+    /// input the function runs can reach the limit.
+    #[tokio::test]
+    async fn p2pkh_input_signed_runs_under_the_engines_memory_limit() {
+        let key = bsv_rs::primitives::PrivateKey::random();
+        let lock = p2pkh_lock(&key.public_key().hash160());
+        let tx = p2pkh_spend(&key, &key).await;
+        let params = p2pkh_spend_params(&tx, 0, &lock, 20_000).expect("a signed P2PKH input runs");
+        assert_eq!(
+            params.memory_limit,
+            Some(DoorBudget::DEFAULT.memory_limit),
+            "the P2PKH check passes the engine's interpreter memory limit"
+        );
+    }
 
     #[test]
     fn script_num_decoding_is_minimal_and_non_negative() {
