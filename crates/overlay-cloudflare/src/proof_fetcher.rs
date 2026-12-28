@@ -3350,7 +3350,7 @@ async fn store_confirmed_spender_bytes(
 
 /// One row of [`store_confirmed_spender_bytes`]: a confirmed covenant pot whose spender's bytes the index lacks has
 /// the raw fetched from the couriers' ladder bound to the outpoint (`spender_binding_raw`, one place of the pass
-/// whatever it answers) and stored hash-checked. Then THE POT'S OWN ROW IS WRITTEN, so its seats are told: the bytes'
+/// whatever it answers, the ask for a path the bytes are stored only with included) and stored hash-checked. Then THE POT'S OWN ROW IS WRITTEN, so its seats are told: the bytes'
 /// write marks nobody (a `pot_beefs` row under the spender's txid names no party of a pot), and a seat's judgement
 /// reads those bytes. Where the row carries no current verdict and the bytes classify, that write is the verdict
 /// group under the pointer CAS; where no verdict is written (already current, the row not decoded, no exit matched,
@@ -3392,6 +3392,24 @@ async fn store_one_spenders_bytes(
             return;
         }
     };
+    // A spender of the unlisted form is stored only with its path (`store_spender_raw`). One confirmed in an earlier
+    // pass has none in hand: the ladder is asked for it in this same place, on the pass's own budget. Every rung is
+    // asked: the spend is confirmed, so a broadcaster's "held unmined" word is behind the chain.
+    let mut proven = None;
+    if bump.is_none()
+        && hex::decode(&raw).is_ok_and(|raw| overlay_engine::unlisted_form::is_unlisted_form(&raw))
+    {
+        proven = match fetcher.verified_proof_for_exhaustive(spender).await {
+            Ok(proven) => proven,
+            Err(e) => {
+                push_log(&format!(
+                    "[spender-bytes] {spender} path unavailable (retried next pass): {e}"
+                ));
+                return;
+            }
+        };
+    }
+    let bump = bump.or(proven.as_deref());
     let Some(facts) = store_spender_raw(pot_storage, spender, &raw, bump).await else {
         return;
     };
@@ -4603,7 +4621,9 @@ pub struct RebroadcastSummary {
     /// (`rescued` / `accepted-unwitnessed` / `rejected` / `transport` /
     /// `no-subject-leg`). The caller records each into `rebroadcast_state`
     /// so the attempt cap binds; probe-only candidates (present /
-    /// inconclusive / budget-skipped / no-bytes) are NOT attempts.
+    /// inconclusive / budget-skipped / no-bytes) are NOT attempts. One entry
+    /// is recorded with nothing posted: `unlisted-form`, a row holding an
+    /// unproven transaction of the unlisted form.
     pub attempted: Vec<(String, &'static str)>,
     /// Proofless admitted rows old enough to probe this tick.
     pub scanned: usize,
@@ -4616,7 +4636,8 @@ pub struct RebroadcastSummary {
     /// and whose SUBJECT the network then accepted.
     pub rebroadcast: usize,
     /// Absent rows whose rebroadcast did not land (definitive rejection,
-    /// transport on both hosts, unparseable stored BEEF, or the leg cap) —
+    /// transport on both hosts, unparseable stored BEEF, an unproven
+    /// transaction of the unlisted form, or the leg cap) —
     /// logged, retried next tick.
     pub rebroadcast_failed: usize,
     /// Candidates skipped because the per-tick POST budget ran out.
@@ -4663,6 +4684,19 @@ fn rebroadcast_legs(beef: &[u8]) -> Option<(String, Vec<RebroadcastLeg>)> {
             Some((subject_txid.clone(), vec![(subject_txid, raw)]))
         }
     }
+}
+
+/// The first transaction of the unlisted form (`overlay_engine::unlisted_form`) that a stored `beef` holds unproven:
+/// one the pass would post (a leg goes out with no path), or one whose entry carries no merkle path.
+fn unproven_unlisted_form(beef: &[u8], legs: &[RebroadcastLeg]) -> Option<String> {
+    let found = overlay_engine::unlisted_form::scan(beef).found;
+    let mut txids = found.into_iter().map(|raw| {
+        bsv_rs::transaction::beef_stream::display_hex(&bsv_rs::primitives::sha256d(raw))
+    });
+    txids.find(|txid| {
+        legs.iter().any(|(leg, _)| leg.eq_ignore_ascii_case(txid))
+            || beef_limits::own_bump(beef, txid).is_none()
+    })
 }
 
 async fn presence_counted(
@@ -4781,6 +4815,14 @@ pub(crate) async fn rebroadcast_absent_admitted(
             summary.rebroadcast_failed += 1;
             continue;
         };
+        if let Some(form) = unproven_unlisted_form(&candidate.beef, &legs) {
+            push_log(&format!(
+                "[rebroadcast-backstop] {txid} not posted: it holds {form}, a transaction of a form taken only with its merkle path (GHSA-hv77-8rpq-h6j9) — attempt recorded"
+            ));
+            summary.rebroadcast_failed += 1;
+            summary.attempted.push((txid.clone(), "unlisted-form"));
+            continue;
+        }
         if legs.len() > REBROADCAST_MAX_LEGS {
             push_log(&format!(
                 "[rebroadcast-backstop] {txid} has {} EF legs > cap {REBROADCAST_MAX_LEGS} — skipped",
@@ -7879,6 +7921,86 @@ pub(crate) mod tests {
         assert_eq!((subj3.as_str(), legs3.len()), (subject_txid.as_str(), 1));
         // … and garbage is honestly unbroadcastable.
         assert!(rebroadcast_legs(&[0xde, 0xad]).is_none());
+    }
+
+    /// THE REBROADCAST BACKSTOP posts no row that holds an unproven transaction of the unlisted form, as its subject,
+    /// as an ancestor it would post, or as one it could not convert: the row is a failed attempt of the pass, its txid
+    /// in the log. An ordinary row, and one whose ancestor of the form carries its path, are posted as before.
+    #[tokio::test]
+    async fn form_w4_the_backstop_posts_no_row_of_the_unlisted_form() {
+        use crate::broadcaster::TEST_POSTED;
+        let tx_of = |source: &str, lock: &[u8]| {
+            let mut tx = Transaction::new();
+            let mut input = bsv_rs::transaction::TransactionInput::new(source.to_string(), 0);
+            input.unlocking_script =
+                Some(bsv_rs::script::UnlockingScript::from_binary(&[0x51]).unwrap());
+            tx.inputs.push(input);
+            tx.outputs.push(bsv_rs::transaction::TransactionOutput::new(
+                1,
+                bsv_rs::script::LockingScript::from_binary(lock).unwrap(),
+            ));
+            tx
+        };
+        let form = &overlay_engine::unlisted_form::UNLISTED_FORM_PREFIX[..];
+        let plain = &[0x51u8][..];
+        // (the grandparent's lock, held or not), (the parent's lock, proven or not), the subject's; the posts
+        for (grandparent, parent, subject, posts) in [
+            ((plain, true), (plain, false), plain, 2),
+            ((plain, true), (plain, false), form, 0),
+            ((plain, true), (form, false), plain, 0),
+            ((plain, false), (form, false), plain, 0),
+            ((plain, true), (form, true), plain, 1),
+        ] {
+            let (older, held) = (tx_of(&"11".repeat(32), grandparent.0), grandparent.1);
+            let middle = tx_of(&older.id(), parent.0);
+            let row = tx_of(&middle.id(), subject);
+            let mut beef = Beef::new();
+            if held {
+                let at = beef.merge_bump(single_tx_bump(&older.id(), 900_000));
+                beef.merge_raw_tx(older.to_binary(), Some(at));
+            }
+            let at = parent
+                .1
+                .then(|| beef.merge_bump(single_tx_bump(&middle.id(), 900_001)));
+            beef.merge_raw_tx(middle.to_binary(), at);
+            beef.merge_raw_tx(row.to_binary(), None);
+            let id = row.id();
+            // Absent at both indexers: WoC's 404 is the stand-in's default, BananaBlocks' names its not-found.
+            TEST_HTTP_RESPONSES.with(|r| {
+                let mut r = r.borrow_mut();
+                r.clear();
+                r.insert(
+                    format!("{DEFAULT_BANANABLOCKS_BASE}/tx/{id}"),
+                    (404, r#"{"error":"Transaction not found"}"#.into()),
+                );
+            });
+            TEST_POSTED.with(|posted| posted.borrow_mut().clear());
+            TEST_PROOF_LOGS.with(|logs| logs.borrow_mut().clear());
+            let candidate = overlay_engine::storage::TransactionBeef {
+                txid: id.clone(),
+                beef: beef.to_binary(),
+                early_gasp: false,
+            };
+            let sources = ProofSources::parse("woc,bananablocks");
+            let s = rebroadcast_absent_admitted(vec![candidate], None, None, sources, None).await;
+            let posted = TEST_POSTED.with(|posted| posted.borrow().len());
+            assert_eq!(posted, posts, "{s:?}");
+            let outcome = if posts > 0 {
+                "rescued"
+            } else {
+                "unlisted-form"
+            };
+            assert_eq!(s.attempted, [(id.clone(), outcome)]);
+            assert_eq!(
+                (s.rebroadcast, s.rebroadcast_failed),
+                (usize::from(posts > 0), usize::from(posts == 0))
+            );
+            let named = TEST_PROOF_LOGS.with(|logs| {
+                let logs = logs.borrow();
+                logs.iter().any(|l| l.contains(&format!("{id} not posted")))
+            });
+            assert_eq!(named, posts == 0);
+        }
     }
 
     // ── 1. Arcade merklePath extraction ──────────────────────────────────────
@@ -12868,6 +12990,54 @@ pub(crate) mod tests {
             let held = store.get_beef(&spenders[1].0).await.unwrap().unwrap();
             assert!(beef_limits::has_proof(&held, &spenders[1].0));
             assert!(store.get_beef(&spenders[2].0).await.unwrap().is_none());
+        }
+
+        /// CONFIRMED EARLIER, its bytes never stored: the bytes step asks the ladder for the path of a spender of the
+        /// unlisted form. With none to be had nothing is written. The pass that finds one stores the bytes with it and
+        /// writes the pot's row; the spender takes no place after, and once its payouts are measured from those bytes
+        /// the pot is no candidate.
+        #[tokio::test]
+        async fn form_w3_b_a_spender_confirmed_earlier_is_stored_with_the_path_the_ladder_finds() {
+            let store = MemoryPotStorage::new();
+            let (_, p) = real_key_params();
+            let pot = hex::encode([0xd4u8; 32]);
+            let (spender, raw) = of_the_form(&pot);
+            store
+                .store_record(&pre406_row(&pot, &p, 2500))
+                .await
+                .unwrap();
+            store
+                .mark_spent(&pot, 0, &spender, true, None, None, None)
+                .await
+                .unwrap();
+            let couriers = |mined: bool| MockProofFetcher {
+                minable: mined.then(|| spender.clone()).into_iter().collect(),
+                binding_raw: [(spender.clone(), raw.clone())].into_iter().collect(),
+                real_bumps: [(spender.clone(), single_tx_bump(&spender, 901_000).to_hex())]
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            };
+
+            let s = complete_spend_confirmations(&store, &couriers(false), 20, 0).await;
+            assert_eq!((s.spender_bytes, s.verdicts), (0, 0), "{s:?}");
+            assert!(store.get_beef(&spender).await.unwrap().is_none());
+            let row = store.get_spent_status(&pot, 0).await.unwrap().unwrap();
+            assert_eq!(row.spender_facts_txid, None);
+
+            let s = complete_spend_confirmations(&store, &couriers(true), 20, 0).await;
+            assert_eq!(s.spender_bytes, 1, "stored on the pass that finds its path");
+            let held = store.get_beef(&spender).await.unwrap().unwrap();
+            let path = beef_limits::own_bump(&held, &spender).expect("stored with its path");
+            assert_eq!(path.block_height, 901_000);
+            let row = store.get_spent_status(&pot, 0).await.unwrap().unwrap();
+            assert_eq!(row.spender_facts_txid.as_deref(), Some(spender.as_str()));
+
+            let s = complete_spend_confirmations(&store, &couriers(true), 20, 0).await;
+            assert_eq!(s.spender_bytes, 0, "asked for once");
+            assert_eq!(backfill_spender_payouts(&store, 20).await.measured, 1);
+            let left = store.find_spender_payouts_unlatched(20).await.unwrap();
+            assert!(left.is_empty(), "{left:?}");
         }
 
         /// (c) THE BACKFILL'S SECOND CANDIDATE SET: the 27-shaped rows of READ-986 (spent, confirmed, a decoded
