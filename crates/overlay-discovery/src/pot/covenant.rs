@@ -321,8 +321,9 @@ pub const P2PKH_UNLOCK_MAX_BYTES: usize = 512;
 /// lock `lock` holding `sats`? The interpreter runs here (`bsv_rs::script::Spend`, the engine's own walk) over the
 /// sighash of the bytes given, so a `true` is the lock's KEY signing THIS transaction: unforgeable by whoever
 /// carried the bytes, and independent of whether the transaction is mined, admitted or refused elsewhere. Anything
-/// that is not a canonical P2PKH lock, an oversized or absent unlocking script, or a script that does not verify is
-/// `false`. One signature check: the cost is bounded by construction.
+/// that is not a canonical P2PKH lock, an oversized or absent unlocking script, one that is not push-only (at every
+/// transaction version), or a script that does not verify is `false`. One signature check: the cost is bounded by
+/// construction.
 pub fn p2pkh_input_signed(
     tx: &bsv_rs::transaction::Transaction,
     vin: usize,
@@ -331,6 +332,19 @@ pub fn p2pkh_input_signed(
 ) -> bool {
     p2pkh_spend_params(tx, vin, lock, sats)
         .is_some_and(|params| matches!(bsv_rs::script::Spend::new(params).validate(), Ok(true)))
+}
+
+/// The unlocking script `bytes` holds, where [`p2pkh_input_signed`] admits it: 1 to [`P2PKH_UNLOCK_MAX_BYTES`] bytes
+/// and push-only (every opcode at most `OP_16`), whatever the transaction's version. This is the house's own rule,
+/// asked before the interpreter is built, so the answer does not rest on which versions the interpreter asks it at.
+fn p2pkh_unlock(bytes: &[u8]) -> Option<bsv_rs::script::Script> {
+    use bsv_rs::script::{op::OP_16, Script};
+    if bytes.is_empty() || bytes.len() > P2PKH_UNLOCK_MAX_BYTES {
+        return None;
+    }
+    let script = Script::from_binary(bytes).ok()?;
+    let push_only = script.chunks().iter().all(|chunk| chunk.op <= OP_16);
+    push_only.then_some(script)
 }
 
 /// What [`p2pkh_input_signed`] runs the interpreter over, under the engine's interpreter memory limit
@@ -351,12 +365,9 @@ fn p2pkh_spend_params(
         .unlocking_script
         .as_ref()
         .map(bsv_rs::UnlockingScript::to_binary)?;
-    if unlocking_bytes.is_empty() || unlocking_bytes.len() > P2PKH_UNLOCK_MAX_BYTES {
-        return None;
-    }
+    let unlock = p2pkh_unlock(&unlocking_bytes)?;
     let source_txid = input.get_source_txid_bytes().ok()?;
     let lock = Script::from_binary(lock).ok()?;
-    let unlock = Script::from_binary(&unlocking_bytes).ok()?;
     let other_inputs: Vec<TxInput> = tx
         .inputs
         .iter()
@@ -618,10 +629,11 @@ mod tests {
     use super::*;
     use crate::pot::POC5_TEMPLATE_HEX;
 
-    /// One input spending `key`'s P2PKH coin of 20,000 sats, signed by `signer`.
+    /// One input spending `key`'s P2PKH coin of 20,000 sats, signed by `signer` at transaction version `version`.
     async fn p2pkh_spend(
         key: &bsv_rs::primitives::PrivateKey,
         signer: &bsv_rs::primitives::PrivateKey,
+        version: u32,
     ) -> bsv_rs::transaction::Transaction {
         use bsv_rs::script::{templates::P2PKH, LockingScript, SignOutputs};
         use bsv_rs::transaction::{Transaction, TransactionOutput};
@@ -632,6 +644,7 @@ mod tests {
             lock(&key.public_key().hash160()),
         ));
         let mut tx = Transaction::new();
+        tx.version = version;
         tx.add_input_from_tx(coin, 0, P2PKH::unlock(signer, SignOutputs::All, false))
             .unwrap();
         tx.outputs
@@ -645,10 +658,10 @@ mod tests {
         let key = bsv_rs::primitives::PrivateKey::random();
         let other = bsv_rs::primitives::PrivateKey::random();
         let lock = p2pkh_lock(&key.public_key().hash160());
-        let signed = p2pkh_spend(&key, &key).await;
+        let signed = p2pkh_spend(&key, &key, 1).await;
         assert!(p2pkh_input_signed(&signed, 0, &lock, 20_000));
         assert!(!p2pkh_input_signed(&signed, 0, &lock, 20_001));
-        let forged = p2pkh_spend(&key, &other).await;
+        let forged = p2pkh_spend(&key, &other, 1).await;
         assert!(!p2pkh_input_signed(&forged, 0, &lock, 20_000));
     }
 
@@ -658,13 +671,68 @@ mod tests {
     async fn p2pkh_input_signed_runs_under_the_engines_memory_limit() {
         let key = bsv_rs::primitives::PrivateKey::random();
         let lock = p2pkh_lock(&key.public_key().hash160());
-        let tx = p2pkh_spend(&key, &key).await;
+        let tx = p2pkh_spend(&key, &key, 1).await;
         let params = p2pkh_spend_params(&tx, 0, &lock, 20_000).expect("a signed P2PKH input runs");
         assert_eq!(
             params.memory_limit,
             Some(DoorBudget::DEFAULT.memory_limit),
             "the P2PKH check passes the engine's interpreter memory limit"
         );
+    }
+
+    /// The bytes of input 0's unlocking script.
+    fn unlock_of(tx: &bsv_rs::transaction::Transaction) -> Vec<u8> {
+        tx.inputs[0].unlocking_script.as_ref().unwrap().to_binary()
+    }
+
+    #[tokio::test]
+    async fn p2pkh_unlock_admits_a_bounded_push_only_script_alone() {
+        use bsv_rs::script::op::{OP_16, OP_NOP, OP_PUSHDATA2};
+        let key = bsv_rs::primitives::PrivateKey::random();
+        let signed = unlock_of(&p2pkh_spend(&key, &key, 1).await);
+        let and_nop = [signed.as_slice(), &[OP_NOP]].concat();
+        // One push whose script is `total` bytes: the opcode, its two length bytes, the data.
+        let push = |total: usize| {
+            let data = total - 3;
+            let mut s = vec![OP_PUSHDATA2, (data & 0xff) as u8, (data >> 8) as u8];
+            s.resize(total, 0x01);
+            s
+        };
+        for (name, unlock, admitted) in [
+            ("a signature and its key", signed, true),
+            ("the same and one non-push opcode", and_nop, false),
+            ("one non-push opcode alone", vec![OP_NOP], false),
+            ("the highest push opcode alone", vec![OP_16], true),
+            ("an empty unlock", vec![], false),
+            ("a push at the bound", push(P2PKH_UNLOCK_MAX_BYTES), true),
+            (
+                "a push past the bound",
+                push(P2PKH_UNLOCK_MAX_BYTES + 1),
+                false,
+            ),
+        ] {
+            assert_eq!(p2pkh_unlock(&unlock).is_some(), admitted, "{name}");
+        }
+    }
+
+    /// The answers here are also the interpreter's own on today's key library, which refuses a non-push unlock at
+    /// every version; [`p2pkh_unlock`] keeps them on a later line of the key library.
+    #[tokio::test]
+    async fn p2pkh_input_signed_refuses_a_non_push_unlock_at_every_version() {
+        use bsv_rs::script::{op::OP_NOP, UnlockingScript};
+        let key = bsv_rs::primitives::PrivateKey::random();
+        let lock = p2pkh_lock(&key.public_key().hash160());
+        for version in [1, 2] {
+            let mut tx = p2pkh_spend(&key, &key, version).await;
+            assert_eq!(tx.version, version);
+            assert!(p2pkh_input_signed(&tx, 0, &lock, 20_000), "v{version}");
+            let and_nop = [unlock_of(&tx).as_slice(), &[OP_NOP]].concat();
+            tx.inputs[0].unlocking_script = Some(UnlockingScript::from_binary(&and_nop).unwrap());
+            assert!(
+                !p2pkh_input_signed(&tx, 0, &lock, 20_000),
+                "v{version} and one non-push opcode"
+            );
+        }
     }
 
     #[test]
