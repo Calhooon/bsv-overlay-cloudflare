@@ -20,9 +20,8 @@
 //! is not parsed here and the tracker is not asked.
 //!
 //! A refusal is of THESE BYTES, not of the transaction: presented again with
-//! its merkle path it passes. A body that names an ancestor without carrying
-//! it (a txid-only entry, a missing source) cannot show the ancestor's form;
-//! the script walk reads such a body as a structural fault.
+//! its merkle path it passes. The one exception is an engine with no chain
+//! tracker: it has nothing to check a path with, and says so.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -117,14 +116,14 @@ pub enum FormAnswer {
     /// is refused, it is of the 64 bytes no path proves, the body is past the
     /// proof limb (its paths are not read), or the engine has no tracker.
     Unproven {
-        /// A transaction of the form: the first the scan found.
+        /// The first transaction of the form, in wire order, that is not.
         txid: String,
-        /// Why it is not taken as proven.
+        /// Why it is not taken as proven, and what the sender can do.
         why: String,
     },
     /// The chain tracker did not answer: no verdict.
     TrackerFault {
-        /// A transaction of the form: the first the scan found.
+        /// The transaction of the form whose root was asked.
         txid: String,
         /// The tracker's words.
         why: String,
@@ -143,8 +142,7 @@ impl FormAnswer {
             FormAnswer::Clear | FormAnswer::NotFollowed => Ok(()),
             FormAnswer::Unproven { txid, why } => Err(EngineError::SpvError(format!(
                 "{UNLISTED_FORM_REFUSED_WORDS} transaction {txid} is not proven here and its \
-                 first output's script begins with {} (GHSA-hv77-8rpq-h6j9): {why}; present it \
-                 again with its merkle path",
+                 first output's script begins with {} (GHSA-hv77-8rpq-h6j9): {why}",
                 bsv_rs::primitives::to_hex(&UNLISTED_FORM_PREFIX)
             ))),
             FormAnswer::TrackerFault { txid, why } => Err(EngineError::SpvError(format!(
@@ -156,7 +154,8 @@ impl FormAnswer {
 }
 
 /// THE QUESTION, over a borrowed tracker (the GASP anchor check holds one and
-/// no engine).
+/// no engine). It stops at the first transaction it cannot clear and names
+/// that one; none after it is hashed.
 pub(crate) async fn ask(
     chain_tracker: Option<&dyn ChainTracker>,
     body: &[u8],
@@ -166,37 +165,56 @@ pub(crate) async fn ask(
     if !scanned.followed {
         return FormAnswer::NotFollowed;
     }
-    let reached: Vec<String> = scanned
-        .found
-        .iter()
-        .map(|raw| display_hex(&bsv_rs::primitives::sha256d(raw)))
-        .collect();
-    let Some(txid) = reached.first().cloned() else {
+    let Some(first) = scanned.found.first() else {
         return FormAnswer::Clear;
     };
-    let unproven = |why: String| FormAnswer::Unproven {
-        txid: txid.clone(),
-        why,
-    };
     let Some(tracker) = chain_tracker else {
-        return unproven("this host has no chain tracker to check a merkle path with".into());
+        return FormAnswer::Unproven {
+            txid: txid_of(first),
+            why: "this engine has no chain tracker to check a merkle path with".into(),
+        };
     };
     if let Err(stop) = budget.proof_limb(body) {
-        return unproven(format!("its merkle path was not read ({stop})"));
+        return FormAnswer::Unproven {
+            txid: txid_of(first),
+            why: format!("its merkle path was not read ({stop})"),
+        };
     }
     let roots = RootsAlone {
         inner: tracker,
         faulted: AtomicBool::new(false),
     };
-    match crate::engine::check_roots(&roots, body, &reached).await {
+    // The root check draws one at a time and stops at the first that fails:
+    // the last drawn is the one it answers for.
+    let mut txid = String::new();
+    let drawn = scanned.found.iter().map(|raw| {
+        txid = txid_of(raw);
+        txid.clone()
+    });
+    match crate::engine::check_roots(&roots, body, drawn).await {
         Ok(()) => FormAnswer::Clear,
         Err(EngineError::BeefParseError(_)) => FormAnswer::NotFollowed,
         Err(e) if roots.faulted.load(Ordering::Relaxed) => FormAnswer::TrackerFault {
             txid,
             why: e.to_string(),
         },
-        Err(e) => unproven(e.to_string()),
+        Err(e) => FormAnswer::Unproven {
+            txid,
+            why: format!("{e}; present it again with its merkle path"),
+        },
     }
+}
+
+fn txid_of(raw_tx: &[u8]) -> String {
+    #[cfg(test)]
+    HASHED.with(|n| n.set(n.get() + 1));
+    display_hex(&bsv_rs::primitives::sha256d(raw_tx))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The transactions this thread's questions hashed.
+    static HASHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Lends the tracker to the root check for the ROOTS alone, and notes whether
@@ -289,6 +307,43 @@ mod tests {
         }
         assert!(is_unlisted_form(&whole[..script_at + form.len()]));
         assert!(!is_unlisted_form(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+    }
+
+    /// The question stops at the first transaction it cannot clear and names
+    /// it: of 50, the first two proven, the third is named and none after it
+    /// is hashed.
+    #[tokio::test]
+    async fn form_c_the_question_stops_at_the_first_it_cannot_clear() {
+        let mut txs: Vec<Transaction> = (0..50)
+            .map(|tag| tx(tag, 1, &[&UNLISTED_FORM_PREFIX]))
+            .collect();
+        // The unproven ones spend a proven one, so the writer puts them after.
+        let source = txs[0].id();
+        for (vout, tx) in txs.iter_mut().enumerate().skip(2) {
+            tx.inputs[0].source_txid = Some(source.clone());
+            tx.inputs[0].source_output_index = vout as u32;
+        }
+        let mut beef = Beef::new();
+        for (i, tx) in txs.iter().enumerate() {
+            let at = (i < 2).then(|| {
+                let leaf = MerklePathLeaf::new_txid(1, tx.id());
+                let beside = MerklePathLeaf::new(0, "ee".repeat(32));
+                beef.merge_bump(MerklePath::new(100 + i as u32, vec![vec![beside, leaf]]).unwrap())
+            });
+            beef.merge_raw_tx(tx.to_binary(), at);
+        }
+        let body = beef.to_binary();
+        let third = display_hex(&bsv_rs::primitives::sha256d(scan(&body).found[2]));
+        assert!(txs[2..].iter().any(|tx| tx.id() == third));
+        let tracker = bsv_rs::transaction::AlwaysValidChainTracker::new(1_000);
+        let before = HASHED.with(std::cell::Cell::get);
+        let answer = ask(Some(&tracker), &body, DoorBudget::DEFAULT).await;
+        let hashed = HASHED.with(std::cell::Cell::get) - before;
+        assert!(
+            matches!(&answer, FormAnswer::Unproven { txid, .. } if *txid == third),
+            "{answer:?}"
+        );
+        assert_eq!(hashed, 3, "none after the first it cannot clear");
     }
 
     /// The scan sees the transactions the parse reads: over a body in its
