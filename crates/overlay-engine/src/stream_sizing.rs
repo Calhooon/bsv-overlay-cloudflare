@@ -153,6 +153,7 @@ pub fn estimate(body: &[u8], charges: &StreamCharges, limit: u64) -> StreamEstim
         proof_limit: u64::MAX,
         proof_over_at: None,
         sdk_flags: false,
+        visit: None,
     };
     let followed = sizer.frame().is_some();
     StreamEstimate {
@@ -162,7 +163,7 @@ pub fn estimate(body: &[u8], charges: &StreamCharges, limit: u64) -> StreamEstim
     }
 }
 
-struct Sizer<'a> {
+struct Sizer<'a, 'v> {
     f: Fields<'a>,
     charges: &'a StreamCharges,
     limit: u64,
@@ -186,9 +187,12 @@ struct Sizer<'a> {
     /// INTAKE-BOUND-FOLD, H1); the memory estimate keeps the stream's rule
     /// (its frame is the stream's).
     sdk_flags: bool,
+    /// Handed each raw transaction as the frame reader passes it
+    /// ([`each_raw_tx`]).
+    visit: Option<&'v mut dyn FnMut(&'a [u8])>,
 }
 
-impl Sizer<'_> {
+impl Sizer<'_, '_> {
     /// An element at `at` holds `bytes` in hand: `None` once that is past
     /// the limit.
     fn in_hand(&mut self, at: usize, bytes: u64) -> Option<()> {
@@ -310,6 +314,9 @@ impl Sizer<'_> {
             self.tx_in_hand(at, inputs, outputs)?;
         }
         self.f.take(4)?;
+        if let Some(visit) = self.visit.as_mut() {
+            visit(self.f.raw.get(at..self.f.at)?);
+        }
         self.tx_in_hand(at, inputs, outputs)?;
         self.kept = self
             .kept
@@ -422,6 +429,7 @@ pub fn proof_limb(body: &[u8], max_proof_nodes: u64) -> Result<ProofFrame, Proof
         proof_limit: max_proof_nodes,
         proof_over_at: None,
         sdk_flags: true,
+        visit: None,
     };
     let followed = sizer.frame().is_some();
     match sizer.proof_over_at {
@@ -459,6 +467,7 @@ pub fn path_proof_limb(path: &[u8], max_proof_nodes: u64) -> Result<ProofFrame, 
         proof_limit: max_proof_nodes,
         proof_over_at: None,
         sdk_flags: true,
+        visit: None,
     };
     let followed = sizer.bump().is_some();
     match sizer.proof_over_at {
@@ -473,6 +482,28 @@ pub fn path_proof_limb(path: &[u8], max_proof_nodes: u64) -> Result<ProofFrame, 
             read: followed,
         }),
     }
+}
+
+/// Hands `visit` every raw transaction of `body` (a BEEF), in wire order,
+/// borrowed from the body: the same walk of the frame [`proof_limb`] makes,
+/// nothing hashed, nothing copied. A txid-only entry carries none. `true` when
+/// the frame was followed to its end; `false` for bytes this read does not
+/// follow as a frame, what came before having been handed out.
+pub fn each_raw_tx<'a>(body: &'a [u8], visit: &mut dyn FnMut(&'a [u8])) -> bool {
+    let mut sizer = Sizer {
+        f: Fields { raw: body, at: 0 },
+        charges: &StreamCharges::NOTHING,
+        limit: u64::MAX,
+        kept: 0,
+        largest: 0,
+        over_at: None,
+        proof_nodes: 0,
+        proof_limit: u64::MAX,
+        proof_over_at: None,
+        sdk_flags: true,
+        visit: Some(visit),
+    };
+    sizer.frame().is_some()
 }
 
 /// The subject a BRC-95 atomic prefix names, display hex, read from its 32
