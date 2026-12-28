@@ -1146,6 +1146,20 @@ fn ibf_h1_every_caller_of_the_limb_reads_the_stream_next() {
             "self.walk_budget.proof_limb(&root_beef)",
             "beef_limits::parse_beef(&root_beef",
         ),
+        // The guard of the unlisted-form question: `ask` makes the limb's call
+        // again (the next entry) before it parses.
+        (
+            "overlay-engine/src/gasp_overlay.rs",
+            "self.walk_budget.proof_limb(&root_beef).is_ok()",
+            "crate::unlisted_form::ask(self.chain_tracker, &root_beef",
+        ),
+        // The root check, whose one read of the body is the stream-first parse
+        // (asserted below).
+        (
+            "overlay-engine/src/unlisted_form.rs",
+            "budget.proof_limb(body)",
+            "crate::engine::check_roots(&roots, body",
+        ),
         (
             "overlay-cloudflare/src/mainnet_fanout.rs",
             "WORKER_WALK_BUDGET.proof_limb(beef)",
@@ -1172,9 +1186,14 @@ fn ibf_h1_every_caller_of_the_limb_reads_the_stream_next() {
             "beef_limits::read_beef(bytes)",
         ),
     ];
-    let mut per_file: std::collections::BTreeMap<&str, usize> = Default::default();
+    let direct_readers = [
+        "Beef::from_binary(",
+        "Transaction::from_beef(",
+        "from_binary_with_limits(",
+    ];
+    let mut per_file: std::collections::BTreeMap<String, usize> = Default::default();
     for (file, limb, next) in callers {
-        *per_file.entry(file).or_default() += 1;
+        *per_file.entry(file.to_string()).or_default() += 1;
         let src = std::fs::read_to_string(root.join(file)).unwrap();
         let at = src
             .find(limb)
@@ -1186,24 +1205,61 @@ fn ibf_h1_every_caller_of_the_limb_reads_the_stream_next() {
         let next_at = after
             .find(next)
             .unwrap_or_else(|| panic!("{file}: {next} follows {limb}"));
-        for direct in [
-            "Beef::from_binary(",
-            "Transaction::from_beef(",
-            "from_binary_with_limits(",
-        ] {
+        for direct in direct_readers {
             assert!(
                 !after[..next_at].contains(direct),
                 "{file}: {direct} between the limb and the stream-first read"
             );
         }
     }
-    // Every production call of the limb is listed (tests cut off).
-    for (file, listed) in per_file {
-        let src = std::fs::read_to_string(root.join(file)).unwrap();
-        let prod = src.split("#[cfg(test)]\nmod ").next().unwrap();
-        let calls = prod.matches(".proof_limb(").count();
-        assert_eq!(calls, listed, "{file}: every call of the limb is listed");
+    // `check_roots` is `Engine::check_reached_roots`: its first read of the
+    // body is the stream-first parse.
+    let engine = std::fs::read_to_string(root.join("overlay-engine/src/engine.rs")).unwrap();
+    let roots = &engine[engine.find("async fn check_reached_roots<").unwrap()..];
+    let roots = &roots[..roots.find("\n    }\n").unwrap()];
+    let parse = roots
+        .find("beef_limits::parse_beef(beef_bytes")
+        .expect("the root check reads the body by the stream-first parse");
+    assert!(
+        !direct_readers.iter().any(|d| roots[..parse].contains(d)),
+        "a direct read before the root check's stream-first parse"
+    );
+    // Every production call of the limb is listed, in every source file of the
+    // four crates (a file of tests skipped, a test module and comments cut).
+    let mut counted: std::collections::BTreeMap<String, usize> = Default::default();
+    let mut dirs: Vec<_> = [
+        "overlay-engine/src",
+        "overlay-cloudflare/src",
+        "overlay-discovery/src",
+        "low-app-layer/src",
+    ]
+    .map(|d| root.join(d))
+    .into();
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_str().unwrap();
+            if path.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            if !name.ends_with(".rs") || name.ends_with("_tests.rs") || name == "tests.rs" {
+                continue;
+            }
+            let src = std::fs::read_to_string(&path).unwrap();
+            let prod = src.split("#[cfg(test)]\nmod ").next().unwrap();
+            let calls = prod
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .map(|line| line.matches(".proof_limb(").count())
+                .sum::<usize>();
+            if calls > 0 {
+                let file = path.strip_prefix(&root).unwrap().to_str().unwrap();
+                counted.insert(file.to_string(), calls);
+            }
+        }
     }
+    assert_eq!(counted, per_file, "every call of the limb is listed");
 }
 
 /// INTAKE-BOUND-FOLD-2 (the delta review's L4): a FINALIZE with no graph kept
