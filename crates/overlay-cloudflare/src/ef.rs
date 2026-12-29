@@ -23,7 +23,8 @@ use overlay_engine::beef_limits;
 use std::collections::{HashMap, HashSet};
 
 use bsv_rs::primitives::Writer;
-use bsv_rs::transaction::{Beef, Transaction};
+use bsv_rs::script::UnlockingScript;
+use bsv_rs::transaction::{Beef, Transaction, TransactionOutput};
 use thiserror::Error;
 
 use crate::door_words::SubjectLock;
@@ -76,66 +77,159 @@ pub use overlay_engine::subject::{sorted_last_txid_of, subject_txid_of};
 /// broadcast fails with missing-inputs, which is exactly the right signal.
 /// Only the SUBJECT failing to convert is an error.
 pub fn beef_to_ef_batch(beef_bytes: &[u8]) -> Result<(Vec<EfTx>, String), EfError> {
-    let mut beef = beef_limits::parse_beef(beef_bytes, &beef_limits::EF_BEEF_LIMITS)
-        .map_err(|e| EfError::Parse(e.to_string()))?;
-    // The subject is order-independent (atomic name → unique tip → the
-    // reference's sorted-last); the sort below only orders the EF legs.
-    let subject_txid = subject_txid_of(&mut beef).unwrap_or_default();
-    beef.sort_txs();
+    GatedRead::of(beef_bytes)?.ef_batch()
+}
 
-    // txid → the BEEF's own parsed transaction, borrowed (nothing cloned):
-    // an input's source output is read in place.
-    let txids: Vec<String> = beef.txs.iter().map(|b| b.txid()).collect();
-    let mut sources: HashMap<&str, &Transaction> = HashMap::with_capacity(beef.txs.len());
-    for (btx, txid) in beef.txs.iter().zip(&txids) {
-        if let Some(tx) = btx.tx() {
-            sources.insert(txid.as_str(), tx);
-        }
+/// The gated arm's ONE read of a body before its broadcast: parsed, its
+/// subject named, its transactions in dependency order. The arm asks it for
+/// the subject's missing sources, the name a sorted-last reader would have
+/// given, the EF legs and a mined claim's raw bytes; each was a parse of the
+/// whole body of its own (every transaction hashed again, every merkle path
+/// walked again). It holds the hydrated body, so it is spent by
+/// [`GatedRead::ef_batch`], before the door's walk.
+pub struct GatedRead {
+    beef: Beef,
+    /// The txid of each of `beef.txs`, in its order.
+    txids: Vec<String>,
+    subject: Option<String>,
+    /// The subject's first entry in the read's order carries its bytes.
+    subject_held: bool,
+    missing: Vec<String>,
+}
+
+impl GatedRead {
+    /// Reads `beef_bytes`; refuses only bytes that do not parse.
+    pub fn of(beef_bytes: &[u8]) -> Result<Self, EfError> {
+        let mut beef = beef_limits::parse_beef(beef_bytes, &beef_limits::EF_BEEF_LIMITS)
+            .map_err(|e| EfError::Parse(e.to_string()))?;
+        // The subject is order-independent (atomic name → unique tip → the
+        // reference's sorted-last); the sort below only orders the EF legs.
+        let subject = subject_txid_of(&mut beef);
+        let txids: Vec<String> = beef.txs.iter().map(|b| b.txid()).collect();
+        let entry = txids
+            .iter()
+            .position(|txid| txid.eq_ignore_ascii_case(subject.as_deref().unwrap_or_default()))
+            .and_then(|at| beef.txs[at].tx());
+        let missing = entry.map_or_else(Vec::new, |tx| missing_sources(tx, &beef, &txids));
+        let subject_held = entry.is_some();
+        beef.sort_txs();
+        let txids = beef.txs.iter().map(|b| b.txid()).collect();
+        Ok(Self {
+            beef,
+            txids,
+            subject,
+            subject_held,
+            missing,
+        })
     }
-    // Every outpoint a converted input of this batch spends: one written lock each.
-    let mut spent: HashSet<(&str, u32)> = HashSet::new();
 
-    let mut efs = Vec::new();
+    /// [`missing_source_txids`] of the body read.
+    #[must_use]
+    pub fn missing_sources(&self) -> &[String] {
+        &self.missing
+    }
 
-    for (btx, txid) in beef.txs.iter().zip(&txids) {
-        if btx.has_proof() {
-            // Already mined — provides source data for children, nothing to broadcast.
-            continue;
-        }
+    /// The sorted-last txid (the pre-loop-2 rule) where it is NOT the
+    /// subject's, for the arm's log line; `None` where the two agree or the
+    /// body names no subject.
+    #[must_use]
+    pub fn misnamed_by_sorted_last(&self) -> Option<(&str, Option<String>, bool)> {
+        let subject = self.subject.as_deref()?;
+        let last = self.txids.last().map(|txid| txid.to_ascii_lowercase());
+        (last.as_deref() != Some(subject)).then(|| (subject, last, self.beef.is_atomic()))
+    }
 
-        let converted = btx
-            .tx()
-            .ok_or_else(|| {
-                EfError::EfConversion(format!("txid-only entry {txid} has no transaction data"))
-            })
-            .and_then(|tx| {
-                write_ef(tx, txid, &sources, &mut spent).map(|ef| (ef, SubjectLock::of_tx(tx)))
-            });
+    /// [`proven_subject_raw`] of the body read.
+    #[must_use]
+    pub fn subject_raw(&self) -> Option<Vec<u8>> {
+        let subject = self.subject.as_deref().filter(|_| self.subject_held)?;
+        self.beef
+            .txs
+            .iter()
+            .zip(&self.txids)
+            .filter(|(_, txid)| txid.eq_ignore_ascii_case(subject))
+            .find_map(|(entry, _)| Some(entry.tx()?.to_binary()))
+    }
 
-        match converted {
-            Ok((ef, lock)) => efs.push(EfTx {
-                txid: txid.clone(),
-                ef,
-                lock,
-            }),
-            Err(e) if *txid == subject_txid => return Err(e),
-            Err(e) => {
-                // Ancestor without its own sources — broadcast long ago by
-                // construction; the subject's verdict is the arbiter.
-                tracing::debug!("ef: skipping unconvertible ancestor {txid}: {e}");
+    /// [`GatedRead::subject_raw`] of a subject that carries a proof: the only
+    /// one whose batch can come to no leg at all.
+    #[must_use]
+    pub fn proven_subject_raw(&self) -> Option<Vec<u8>> {
+        let subject = self.subject.as_deref()?;
+        self.beef
+            .txs
+            .iter()
+            .zip(&self.txids)
+            .any(|(entry, txid)| entry.has_proof() && txid.eq_ignore_ascii_case(subject))
+            .then(|| self.subject_raw())?
+    }
+
+    /// [`beef_to_ef_batch`] of the body read, which it drops.
+    pub fn ef_batch(self) -> Result<(Vec<EfTx>, String), EfError> {
+        let Self {
+            beef,
+            txids,
+            subject,
+            ..
+        } = self;
+        let subject_txid = subject.unwrap_or_default();
+
+        // txid → the BEEF's own parsed transaction, borrowed (nothing cloned):
+        // an input's source output is read in place.
+        let mut sources: HashMap<&str, &Transaction> = HashMap::with_capacity(beef.txs.len());
+        for (btx, txid) in beef.txs.iter().zip(&txids) {
+            if let Some(tx) = btx.tx() {
+                sources.insert(txid.as_str(), tx);
             }
         }
-    }
+        // Every outpoint a converted input of this batch spends: one written lock each.
+        let mut spent: HashSet<(&str, u32)> = HashSet::new();
 
-    Ok((efs, subject_txid))
+        let mut efs = Vec::new();
+
+        for (btx, txid) in beef.txs.iter().zip(&txids) {
+            if btx.has_proof() {
+                // Already mined — provides source data for children, nothing to broadcast.
+                continue;
+            }
+
+            let converted = btx
+                .tx()
+                .ok_or_else(|| {
+                    EfError::EfConversion(format!("txid-only entry {txid} has no transaction data"))
+                })
+                .and_then(|tx| {
+                    write_ef(tx, txid, &sources, &mut spent).map(|ef| (ef, SubjectLock::of_tx(tx)))
+                });
+
+            match converted {
+                Ok((ef, lock)) => efs.push(EfTx {
+                    txid: txid.clone(),
+                    ef,
+                    lock,
+                }),
+                Err(e) if *txid == subject_txid => return Err(e),
+                Err(e) => {
+                    // Ancestor without its own sources — broadcast long ago by
+                    // construction; the subject's verdict is the arbiter.
+                    tracing::debug!("ef: skipping unconvertible ancestor {txid}: {e}");
+                }
+            }
+        }
+
+        Ok((efs, subject_txid))
+    }
 }
 
 /// One transaction in Extended Format (BRC-30), written from its own fields
 /// and, per input, the satoshis and locking script of the one output it
 /// spends, read in place from `sources` (the field order and encoding of
-/// `Transaction::to_ef`, whose bytes these are). The outpoints are recorded
-/// in `spent` only once the whole transaction converted, so a transaction
-/// that fails leaves the batch's record as it was.
+/// `Transaction::to_ef`, whose bytes these are). EVERY INPUT IS LOOKED UP
+/// BEFORE A BYTE IS WRITTEN: an ancestor that does not convert costs its
+/// lookups, never a copy of the locks it did find (one large lock named by
+/// each of many failing ancestors was written once for each). The outpoints
+/// are recorded in `spent` only once the whole transaction converted, so a
+/// transaction that fails leaves the batch's record as it was.
 fn write_ef<'a>(
     tx: &Transaction,
     txid: &str,
@@ -143,35 +237,36 @@ fn write_ef<'a>(
     spent: &mut HashSet<(&'a str, u32)>,
 ) -> Result<Vec<u8>, EfError> {
     let mut mine: Vec<(&'a str, u32)> = Vec::with_capacity(tx.inputs.len());
-    let written = write_ef_recording(tx, txid, sources, spent, &mut mine);
-    if written.is_err() {
+    let found = spent_outputs(tx, txid, sources, spent, &mut mine);
+    if found.is_err() {
         for outpoint in &mine {
             spent.remove(outpoint);
         }
     }
-    written
+    Ok(write_ef_over(tx, &found?))
 }
 
-/// [`write_ef`]'s body: each outpoint it spends is added to `spent` (and to
-/// `mine`, so a failure can take them out again) as its input is written.
-fn write_ef_recording<'a>(
-    tx: &Transaction,
+/// What an input's EF entry is written from: the source txid's wire bytes, its
+/// own unlocking script, and the output it spends.
+type EfInput<'t> = (Vec<u8>, &'t UnlockingScript, &'t TransactionOutput);
+
+/// [`write_ef`]'s lookups, input by input: each outpoint it spends is added to
+/// `spent` (and to `mine`, so a failure can take them out again).
+fn spent_outputs<'t, 'a: 't>(
+    tx: &'t Transaction,
     txid: &str,
     sources: &HashMap<&'a str, &'a Transaction>,
     spent: &mut HashSet<(&'a str, u32)>,
     mine: &mut Vec<(&'a str, u32)>,
-) -> Result<Vec<u8>, EfError> {
+) -> Result<Vec<EfInput<'t>>, EfError> {
     let sdk = |e: bsv_rs::Error| EfError::EfConversion(format!("{txid}: {e}"));
-    let mut writer = Writer::new();
-    writer.write_u32_le(tx.version);
-    writer.write_bytes(&[0x00, 0x00, 0x00, 0x00, 0x00, 0xEF]);
-    writer.write_var_int(tx.inputs.len() as u64);
+    let mut found = Vec::with_capacity(tx.inputs.len());
     for input in &tx.inputs {
         let src_txid = input
             .source_txid
             .as_deref()
             .ok_or_else(|| EfError::EfConversion(format!("input in {txid} has no source txid")))?;
-        let (&src_key, src) = sources.get_key_value(src_txid).ok_or_else(|| {
+        let (&src_key, &src) = sources.get_key_value(src_txid).ok_or_else(|| {
             EfError::EfConversion(format!(
                 "source tx {src_txid} for {txid} not present in BEEF"
             ))
@@ -184,20 +279,12 @@ fn write_ef_recording<'a>(
             )));
         }
         mine.push(outpoint);
-        writer.write_bytes(&input.get_source_txid_bytes().map_err(sdk)?);
-        writer.write_u32_le(input.source_output_index);
-        let unlocking = input
-            .unlocking_script
-            .as_ref()
-            .ok_or_else(|| {
-                sdk(bsv_rs::Error::TransactionError(
-                    "unlockingScript is undefined".to_string(),
-                ))
-            })?
-            .to_binary();
-        writer.write_var_int(unlocking.len() as u64);
-        writer.write_bytes(&unlocking);
-        writer.write_u32_le(input.sequence);
+        let prev = input.get_source_txid_bytes().map_err(sdk)?;
+        let unlocking = input.unlocking_script.as_ref().ok_or_else(|| {
+            sdk(bsv_rs::Error::TransactionError(
+                "unlockingScript is undefined".to_string(),
+            ))
+        })?;
         let output = src
             .outputs
             .get(input.source_output_index as usize)
@@ -206,20 +293,49 @@ fn write_ef_recording<'a>(
                     "Source output index out of bounds".to_string(),
                 ))
             })?;
-        writer.write_u64_le(output.satoshis.unwrap_or(0));
-        let lock = output.locking_script.to_binary();
-        writer.write_var_int(lock.len() as u64);
-        writer.write_bytes(&lock);
+        found.push((prev.to_vec(), unlocking, output));
+    }
+    Ok(found)
+}
+
+/// [`write_ef`]'s bytes, over the outputs its inputs spend.
+fn write_ef_over(tx: &Transaction, found: &[EfInput<'_>]) -> Vec<u8> {
+    let mut writer = Writer::new();
+    writer.write_u32_le(tx.version);
+    writer.write_bytes(&[0x00, 0x00, 0x00, 0x00, 0x00, 0xEF]);
+    writer.write_var_int(tx.inputs.len() as u64);
+    for (input, (prev, unlocking, spends)) in tx.inputs.iter().zip(found) {
+        writer.write_bytes(prev);
+        writer.write_u32_le(input.source_output_index);
+        let unlocking = unlocking.to_binary();
+        writer.write_var_int(unlocking.len() as u64);
+        writer.write_bytes(&unlocking);
+        writer.write_u32_le(input.sequence);
+        write_output(&mut writer, spends);
     }
     writer.write_var_int(tx.outputs.len() as u64);
     for output in &tx.outputs {
-        writer.write_u64_le(output.satoshis.unwrap_or(0));
-        let script = output.locking_script.to_binary();
-        writer.write_var_int(script.len() as u64);
-        writer.write_bytes(&script);
+        write_output(&mut writer, output);
     }
     writer.write_u32_le(tx.lock_time);
-    Ok(writer.into_bytes())
+    writer.into_bytes()
+}
+
+/// An output's satoshis and locking script, as a transaction's own output and
+/// an EF input's source are both written.
+fn write_output(writer: &mut Writer, output: &TransactionOutput) {
+    #[cfg(test)]
+    LOCKS_WRITTEN.with(|n| n.set(n.get() + 1));
+    writer.write_u64_le(output.satoshis.unwrap_or(0));
+    let script = output.locking_script.to_binary();
+    writer.write_var_int(script.len() as u64);
+    writer.write_bytes(&script);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The outputs this thread's conversions wrote.
+    static LOCKS_WRITTEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// PURE (loop-2 hardening, 2026-09-05 — F-D): the SUBJECT's input source
@@ -230,36 +346,27 @@ fn write_ef_recording<'a>(
 /// txid-only hop was refused 400 while the hop was on the network — this is
 /// the list the route completes from the courier ladder before converting.
 pub fn missing_source_txids(beef_bytes: &[u8]) -> Vec<String> {
-    let Ok(mut beef) = beef_limits::parse_beef(beef_bytes, &beef_limits::EF_BEEF_LIMITS) else {
-        return Vec::new();
-    };
-    let subject_txid = subject_txid_of(&mut beef).unwrap_or_default();
-    let held: std::collections::HashSet<String> = beef
+    GatedRead::of(beef_bytes).map_or_else(|_| Vec::new(), |read| read.missing)
+}
+
+/// Each source `subject` names that the BEEF does not hold, once, in the order
+/// of its inputs.
+fn missing_sources(subject: &Transaction, beef: &Beef, txids: &[String]) -> Vec<String> {
+    let mut known: HashSet<&str> = beef
         .txs
         .iter()
-        .filter(|b| b.tx().is_some())
-        .map(|b| b.txid())
+        .zip(txids)
+        .filter(|(entry, _)| entry.tx().is_some())
+        .map(|(_, txid)| txid.as_str())
         .collect();
-    let Some(subject) = beef
-        .txs
+    subject
+        .inputs
         .iter()
-        .find(|b| b.txid().eq_ignore_ascii_case(&subject_txid))
-        .and_then(|b| b.tx().cloned())
-    else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for input in &subject.inputs {
-        if input.source_transaction.is_some() {
-            continue;
-        }
-        if let Some(src) = input.source_txid.clone() {
-            if !held.contains(&src) && !out.contains(&src) {
-                out.push(src);
-            }
-        }
-    }
-    out
+        .filter(|input| input.source_transaction.is_none())
+        .filter_map(|input| input.source_txid.as_deref())
+        .filter(|&source| known.insert(source))
+        .map(str::to_string)
+        .collect()
 }
 
 /// PURE (F-D): merge courier-served raw transactions into the BEEF as
@@ -382,14 +489,7 @@ pub fn strip_subject_bump(beef_bytes: &[u8], subject_txid: &str) -> Option<Vec<u
 /// txid-only entry with no tx data — the caller then refuses admission
 /// (fail-closed: an unverifiable claim never admits).
 pub fn proven_subject_raw(beef_bytes: &[u8]) -> Option<Vec<u8>> {
-    let mut beef = beef_limits::parse_beef(beef_bytes, &beef_limits::EF_BEEF_LIMITS).ok()?;
-    let subject_txid = subject_txid_of(&mut beef)?;
-    let subject = beef
-        .txs
-        .iter()
-        .find(|b| b.txid().eq_ignore_ascii_case(&subject_txid))?;
-    let tx = subject.tx()?;
-    Some(tx.to_binary())
+    GatedRead::of(beef_bytes).ok()?.subject_raw()
 }
 
 #[cfg(test)]
@@ -1186,5 +1286,209 @@ mod tests {
             vec![sid.as_str()],
             "the subject; the unsourced ancestors skipped"
         );
+    }
+
+    /// A transaction of version 1 spending `sources` with empty scripts.
+    fn spending(sources: impl Iterator<Item = (String, u32)>, lock: &[u8]) -> Transaction {
+        let mut tx = Transaction::new();
+        tx.inputs = sources
+            .map(|(txid, vout)| TransactionInput {
+                source_txid: Some(txid),
+                source_output_index: vout,
+                unlocking_script: Some(UnlockingScript::from_binary(&[]).unwrap()),
+                sequence: u32::MAX,
+                ..Default::default()
+            })
+            .collect();
+        tx.outputs.push(TransactionOutput::new(
+            1,
+            LockingScript::from_binary(lock).unwrap(),
+        ));
+        tx
+    }
+
+    /// 120,000 distinct missing sources, each named twice, are listed once in
+    /// the order of the inputs by one lookup each, never by a search of the
+    /// list.
+    #[test]
+    fn a_list_of_missing_sources_follows_their_number() {
+        const N: u32 = 120_000;
+        let names: Vec<String> = (0..N).map(|i| format!("{i:064x}")).collect();
+        let twice = names.iter().chain(&names);
+        let subject = spending(
+            twice.enumerate().map(|(i, name)| (name.clone(), i as u32)),
+            &[0x51],
+        );
+        let started = std::time::Instant::now();
+        let listed = missing_sources(&subject, &Beef::new(), &[]);
+        let took = started.elapsed();
+        assert!(listed == names, "each once, in order");
+        assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+    }
+
+    /// AN ANCESTOR THAT DOES NOT CONVERT WRITES NOTHING: 400 of them each spend
+    /// one large lock the body holds and then a source it lacks; the outputs
+    /// written are the subject's alone, and its bytes are the SDK's.
+    #[test]
+    fn an_ancestor_that_fails_copies_no_lock() {
+        const N: u32 = 400;
+        let mut lock = vec![0x4e];
+        lock.extend_from_slice(&100_000u32.to_le_bytes());
+        lock.extend(vec![7u8; 100_000]);
+        let mut parent = spending([("aa".repeat(32), 0)].into_iter(), &lock);
+        parent.outputs.push(TransactionOutput::new(
+            1,
+            LockingScript::from_binary(&[0x51]).unwrap(),
+        ));
+        let mut beef = Beef::new();
+        let id = parent.id();
+        for i in 0..N {
+            let missing = (format!("{:064x}", u64::from(i) + 1), 0);
+            beef.merge_transaction(spending([(id.clone(), 0), missing].into_iter(), &[0x51]));
+        }
+        beef.merge_transaction(parent);
+        let subject = spending([(id, 1)].into_iter(), &[0x51]);
+        let named = subject.id();
+        beef.merge_transaction(subject);
+        beef.atomic_txid = Some(named.clone());
+        let mut bytes = vec![1, 1, 1, 1];
+        let mut wire = hex::decode(&named).unwrap();
+        wire.reverse();
+        bytes.extend(wire);
+        beef.atomic_txid = None;
+        bytes.extend(beef.to_binary());
+        let before = LOCKS_WRITTEN.with(std::cell::Cell::get);
+        let (efs, subject_txid) = beef_to_ef_batch(&bytes).unwrap();
+        assert_eq!(subject_txid, named);
+        assert_eq!(LOCKS_WRITTEN.with(std::cell::Cell::get) - before, 2);
+        let (sdk, _) = sdk_reference_batch(&bytes).unwrap();
+        let ours: Legs = efs.into_iter().map(|e| (e.txid, e.ef)).collect();
+        assert_eq!(ours, sdk);
+        assert_eq!(ours.len(), 1);
+    }
+
+    /// The subject, the sorted-last txid and whether the body is atomic.
+    type Misnamed = (String, Option<String>, bool);
+
+    /// The three questions the arm asked by a parse each, as it asked them,
+    /// kept here verbatim but for their names: the reference of
+    /// [`the_one_read_answers_what_each_parse_answered`].
+    fn by_a_parse_each(bytes: &[u8]) -> (Vec<String>, Option<Misnamed>, Option<Vec<u8>>) {
+        let parse = || beef_limits::parse_beef(bytes, &beef_limits::EF_BEEF_LIMITS).unwrap();
+        let missing = {
+            let mut beef = parse();
+            let subject_txid = subject_txid_of(&mut beef).unwrap_or_default();
+            let held: HashSet<String> = beef
+                .txs
+                .iter()
+                .filter(|b| b.tx().is_some())
+                .map(|b| b.txid())
+                .collect();
+            let subject = beef
+                .txs
+                .iter()
+                .find(|b| b.txid().eq_ignore_ascii_case(&subject_txid))
+                .and_then(|b| b.tx().cloned());
+            let mut out = Vec::new();
+            for input in subject.iter().flat_map(|tx| &tx.inputs) {
+                if let Some(src) = input.source_txid.clone() {
+                    if !held.contains(&src) && !out.contains(&src) {
+                        out.push(src);
+                    }
+                }
+            }
+            out
+        };
+        let misnamed = {
+            let mut named = parse();
+            let tip = subject_txid_of(&mut named);
+            let last = sorted_last_txid_of(&named);
+            tip.filter(|tip| Some(tip) != last.as_ref())
+                .map(|tip| (tip, last, named.is_atomic()))
+        };
+        let raw = {
+            let mut beef = parse();
+            subject_txid_of(&mut beef).and_then(|subject| {
+                let entry = beef
+                    .txs
+                    .iter()
+                    .find(|b| b.txid().eq_ignore_ascii_case(&subject))?;
+                Some(entry.tx()?.to_binary())
+            })
+        };
+        (missing, misnamed, raw)
+    }
+
+    /// ONE READ, THE SAME ANSWERS: over every fixture, generated graphs, and
+    /// each of them with a transaction taken out, made txid-only or named by an
+    /// atomic prefix, the one read lists the missing sources, says where the
+    /// sorted-last rule names another and hands the subject's raw exactly as a
+    /// parse for each did. (The legs are held to the SDK's bytes above.)
+    #[test]
+    fn the_one_read_answers_what_each_parse_answered() {
+        let mut bodies: Vec<Vec<u8>> = real_beefs().into_iter().map(|(_, b)| b).collect();
+        for seed in 1..25u64 {
+            bodies.push(generated(
+                seed * 977,
+                1 + (seed % 4) as u32,
+                3,
+                1 + (seed % 5) as u32,
+            ));
+        }
+        let mut variants = Vec::new();
+        for body in &bodies {
+            // One fixture is no BEEF: it has no variant, and is refused below.
+            let Ok(whole) = Beef::from_binary(body) else {
+                continue;
+            };
+            let ids: Vec<String> = whole.txs.iter().map(|b| b.txid()).collect();
+            for (at, id) in ids.iter().enumerate().take(6) {
+                let mut without = whole.clone();
+                without.txs.remove(at);
+                if !without.txs.is_empty() {
+                    variants.push(without.to_binary());
+                }
+                let mut bare = whole.clone();
+                bare.version = bsv_rs::transaction::BEEF_V2;
+                bare.make_txid_only(id);
+                variants.push(bare.to_binary());
+                let mut named = vec![1, 1, 1, 1];
+                let mut wire = hex::decode(id).unwrap();
+                wire.reverse();
+                named.extend(wire);
+                named.extend_from_slice(&body[if whole.is_atomic() { 36 } else { 0 }..]);
+                variants.push(named);
+            }
+        }
+        bodies.extend(variants);
+        let (mut missing, mut misnamed, mut bare) = (0, 0, 0);
+        for bytes in &bodies {
+            if beef_limits::parse_beef(bytes, &beef_limits::EF_BEEF_LIMITS).is_err() {
+                assert!(matches!(GatedRead::of(bytes), Err(EfError::Parse(_))));
+                continue;
+            }
+            let expected = by_a_parse_each(bytes);
+            let read = GatedRead::of(bytes).unwrap();
+            assert_eq!(read.missing_sources(), expected.0);
+            assert_eq!(
+                read.misnamed_by_sorted_last().map(|(tip, last, atomic)| (
+                    tip.to_string(),
+                    last,
+                    atomic
+                )),
+                expected.1
+            );
+            assert_eq!(read.subject_raw(), expected.2);
+            assert_eq!(missing_source_txids(bytes), expected.0);
+            assert_eq!(proven_subject_raw(bytes), expected.2);
+            missing += usize::from(!expected.0.is_empty());
+            misnamed += usize::from(expected.1.is_some());
+            bare += usize::from(expected.2.is_none());
+        }
+        println!(
+            "{} bodies: {missing} lack a source, {misnamed} misnamed by the sorted last, {bare} with no raw",
+            bodies.len()
+        );
+        assert!(missing > 10 && misnamed > 10 && bare > 10);
     }
 }

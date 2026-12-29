@@ -10832,12 +10832,17 @@ fn heavy_lock_hex() -> String {
 // input 0 and cannot run it (OverWork); the funding is the one proven
 // source the walk reached, so its root is the one question the tracker gets.
 fn anchored_heavy_graph() -> Vec<GASPNode> {
-    let heavy = heavy_lock_hex();
+    anchored_graph_over(&heavy_lock_hex(), 100)
+}
+
+// The same graph, the funding's lock `heavy` and its block `height` (at 100 the
+// coin is pre-Genesis, and its era stops a walk before any charge).
+fn anchored_graph_over(heavy: &str, height: u32) -> Vec<GASPNode> {
     let mut funding = Transaction::new();
     funding.inputs.push(coinbase_input());
     funding.outputs.push(TransactionOutput::new(
         1000,
-        LockingScript::from_hex(&heavy).unwrap(),
+        LockingScript::from_hex(heavy).unwrap(),
     ));
     let funding_txid = funding.id();
     let mut parent = Transaction::new();
@@ -10854,7 +10859,7 @@ fn anchored_heavy_graph() -> Vec<GASPNode> {
         LockingScript::from_hex("51").unwrap(),
     ));
     vec![
-        node_of(&funding, 0, Some(honest_proof(&funding_txid, 100))),
+        node_of(&funding, 0, Some(honest_proof(&funding_txid, height))),
         node_of(&parent, 0, None),
         node_of(&tip, 0, None),
     ]
@@ -11059,6 +11064,53 @@ async fn e592_q8_4_an_anchor_walk_that_cannot_run_holds_the_graph_and_a_rejected
             assert_eq!(anchored.cursor().await, 1, "the cursor moves past it");
             assert_eq!(topic.cursor_moves, moved(0, 1));
         }
+    }
+}
+
+// THE ANCHOR ROW of `breach_reads.rs` (overlay-engine): a graph past the ITEM
+// limb alone asks the one root a walk with no item limb asked (the funding's).
+// Held true: `AnchorWalkHeld`. Not readable: `AnchorUnavailable`, held too, its
+// record kept, never discarded. Answered false: refused. Nothing is admitted.
+#[tokio::test]
+async fn an_anchor_past_the_item_limb_asks_the_walks_roots_and_an_unreadable_one_holds() {
+    use bsv_rs::script::op::{OP_0, OP_1, OP_CAT, OP_DROP, OP_NOT};
+    let (_logs, _guard) = capture_logs();
+    let lock = [
+        vec![OP_0, OP_CAT],
+        [OP_1, OP_NOT, OP_DROP].repeat(3_000),
+        vec![OP_DROP, OP_1],
+    ]
+    .concat();
+    let nodes = anchored_graph_over(&hex::encode(lock), 800_000);
+    let down = KnownRoots::of(&nodes);
+    *down.down.lock().unwrap() = true;
+    // (the tracker, why the graph's record is kept: `None`, discarded)
+    for (tracker, kept) in [
+        (KnownRoots::of(&nodes), Some("anchor_walk_held")),
+        (down, Some("anchor_unavailable")),
+        (KnownRoots::default(), None),
+    ] {
+        *tracker.tip.lock().unwrap() = Some(800_200);
+        let state = Rc::new(RefCell::new(HeadState::default()));
+        let remote = RecordingRemote::new(&nodes, &[2]);
+        let anchored = Anchored::new(
+            remote.requests.clone(),
+            Box::new(remote),
+            Some(Box::new(tracker.clone())),
+            state.clone(),
+        );
+        let (topic, _) = anchored.tick().await;
+        assert_eq!(
+            tracker.asked.load(Ordering::SeqCst),
+            1,
+            "the funding's root"
+        );
+        let records = anchored.store.deferred_graphs();
+        let reasons: Vec<String> = records.iter().map(|r| record_shape(r).4).collect();
+        assert_eq!(reasons, kept.into_iter().collect::<Vec<_>>());
+        assert_eq!(topic.discarded_graphs, u64::from(kept.is_none()));
+        assert_eq!(topic.finalized_graphs, 0);
+        assert!(state.borrow().admitted.is_empty());
     }
 }
 

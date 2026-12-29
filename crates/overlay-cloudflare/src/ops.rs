@@ -82,16 +82,21 @@ pub const COUNTER_SUBMIT_SCRIPT_WALK_INCONCLUSIVE: &str = "submit_script_walk_in
 pub const COUNTER_SUBMIT_SCRIPT_WALK_ANCESTOR_INCONCLUSIVE: &str =
     "submit_script_walk_ancestor_inconclusive_total";
 /// …whose door walk exceeded the door's OWN bound (`DoorBudget`: the static
-/// work estimate or the memory limit) — the door's verdict, never the
-/// network's; the request proceeds to the network gate. Sustained non-zero on
-/// honest traffic means the budget is too tight for a real shape.
+/// work estimate or the interpreter's memory limit), answered "not yet"
+/// (`routes::gated_not_yet`): nothing broadcast, admitted or queued. A body
+/// past more than one static limb is counted once, in the row of the FIRST one
+/// passed in the walk's order (this row, the memory's, the item's; the engine's
+/// three rows below by the same rule). A coin of
+/// an era the door does not judge is counted here too and goes on to the
+/// network. Sustained non-zero on honest traffic means the budget is too tight
+/// for a real shape.
 pub const COUNTER_SUBMIT_SCRIPT_WALK_OVER_BUDGET: &str = "submit_script_walk_over_budget_total";
 /// …whose door walk was not made because it would hold more MEMORY than the
 /// door's budget beside the body (`DoorBudget::max_memory_bytes`, bsv-low
 /// #585: the estimate is made from the frame's lengths and counts before the
 /// stream is opened: a BUMP of tens of thousands of leaves, a hundred
-/// thousand tiny transactions) — the door's verdict, never the network's;
-/// the request proceeds to the network gate.
+/// thousand tiny transactions; or from an input's chunks before its scripts
+/// are parsed), answered "not yet" as above.
 pub const COUNTER_SUBMIT_SCRIPT_WALK_OVER_MEMORY: &str = "submit_script_walk_over_memory_total";
 
 /// Submits whose ENGINE walk could not run within the engine's budget
@@ -117,9 +122,19 @@ pub const COUNTER_SUBMIT_ENGINE_WALK_OVER_PROOF: &str = "submit_engine_walk_over
 /// …whose door walk stopped at the proof limb (the gated door's own belt: the
 /// route stops such a body first, [`COUNTER_SUBMIT_INTAKE_OVER_PROOF`]).
 pub const COUNTER_SUBMIT_SCRIPT_WALK_OVER_PROOF: &str = "submit_script_walk_over_proof_total";
+/// Network-gated submits whose scripts the door did not run because their
+/// opcodes could cost more, by the bytes of the items they touch or the depth
+/// of the stack, than the budget's ITEM limb (`DoorBudget::max_item_work`,
+/// lane DOOR-ITEM-LIMB), answered "not yet" as above.
+/// Sustained non-zero on honest traffic means the budget is too tight for a
+/// real shape.
+pub const COUNTER_SUBMIT_SCRIPT_WALK_OVER_ITEM: &str = "submit_script_walk_over_item_total";
+/// …whose ENGINE walk could not run for the same limb (the ungated submit,
+/// `/admin/readmit`, the queue's replay, the peer crawl).
+pub const COUNTER_SUBMIT_ENGINE_WALK_OVER_ITEM: &str = "submit_engine_walk_over_item_total";
 /// `/submit` bodies stopped at the route's entry, on either arm, before
 /// anything of the body was parsed, because their merkle paths carry more
-/// nodes than the proof limb (lane INTAKE-BOUND): answered 503
+/// nodes than the proof limb (lane INTAKE-BOUND): answered 413
 /// `walk-could-not-run`, limb `over_proof`, not retryable, nothing broadcast,
 /// admitted or queued. The deferred EF job's run passes the same entry.
 pub const COUNTER_SUBMIT_INTAKE_OVER_PROOF: &str = "submit_intake_over_proof_total";
@@ -137,6 +152,7 @@ pub fn engine_walk_over_counter(limb: overlay_engine::engine::WalkLimb) -> &'sta
         }
         overlay_engine::engine::DoorLimb::Memory => COUNTER_SUBMIT_ENGINE_WALK_OVER_MEMORY,
         overlay_engine::engine::DoorLimb::Proof => COUNTER_SUBMIT_ENGINE_WALK_OVER_PROOF,
+        overlay_engine::engine::DoorLimb::Item => COUNTER_SUBMIT_ENGINE_WALK_OVER_ITEM,
         // `DoorLimb` is non-exhaustive: a limb this Worker does not know is still a walk that could not run,
         // counted with the walks the door's budget stopped (never dropped from the count, never a memory or proof row
         // it is not).
@@ -218,12 +234,13 @@ pub fn engine_walk_not_now_line(
 /// The counter of a door walk past its own bound, by the limb it passed.
 pub fn script_walk_over_counter(limb: overlay_engine::engine::DoorLimb) -> &'static str {
     match limb {
-        // The coin's era (bsv-rs 0.8.10) is counted with the work limb: the network judges.
+        // The coin's era (bsv-rs 0.8.10) is counted with the work limb: that one alone the network judges.
         overlay_engine::engine::DoorLimb::Work | overlay_engine::engine::DoorLimb::Era => {
             COUNTER_SUBMIT_SCRIPT_WALK_OVER_BUDGET
         }
         overlay_engine::engine::DoorLimb::Memory => COUNTER_SUBMIT_SCRIPT_WALK_OVER_MEMORY,
         overlay_engine::engine::DoorLimb::Proof => COUNTER_SUBMIT_SCRIPT_WALK_OVER_PROOF,
+        overlay_engine::engine::DoorLimb::Item => COUNTER_SUBMIT_SCRIPT_WALK_OVER_ITEM,
         // `DoorLimb` is non-exhaustive: a limb this Worker does not know is still the door's own bound, counted
         // with the walks past the door's budget.
         _ => COUNTER_SUBMIT_SCRIPT_WALK_OVER_BUDGET,
@@ -1699,7 +1716,7 @@ async fn read_counters(db: &D1Database) -> serde_json::Value {
         COUNTER_SUBMIT_SCRIPT_WALK_ANCESTOR_INCONCLUSIVE: 0,
         COUNTER_SUBMIT_SCRIPT_WALK_OVER_BUDGET: 0,
         COUNTER_SUBMIT_SCRIPT_WALK_OVER_MEMORY: 0,
-        // bsv-low #592: the engine's own walk under the same two limbs.
+        // bsv-low #592: the engine's own walk under the same limbs (the proof's and the item's rows below).
         COUNTER_SUBMIT_ENGINE_WALK_OVER_BUDGET: 0,
         COUNTER_SUBMIT_ENGINE_WALK_OVER_MEMORY: 0,
         COUNTER_QUEUE_MUTATION_APPLIED: 0,
@@ -1733,6 +1750,9 @@ async fn read_counters(db: &D1Database) -> serde_json::Value {
         COUNTER_SUBMIT_SCRIPT_WALK_OVER_PROOF,
         COUNTER_SUBMIT_INTAKE_OVER_PROOF,
         COUNTER_QUEUE_REPLAY_OVER_PROOF,
+        // lane DOOR-ITEM-LIMB: the item limb at the gated door and in the engine's walk, served from 0
+        COUNTER_SUBMIT_SCRIPT_WALK_OVER_ITEM,
+        COUNTER_SUBMIT_ENGINE_WALK_OVER_ITEM,
         // bsv-low #620: the chain-event feed, served from 0
         "overlay_chain_events_pass_total",
         "overlay_chain_events_total",
