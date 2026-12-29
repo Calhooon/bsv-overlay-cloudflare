@@ -736,7 +736,7 @@ pub(crate) async fn completed_first(
     paths: &SourcePaths,
 ) -> Result<(Vec<u8>, Result<crate::ef::GatedRead, crate::ef::EfError>), FormStop> {
     use overlay_engine::unlisted_form::{is_unlisted_form_refusal, FormAnswer};
-    let merged = crate::ef::merge_raw_sources(submitted, fetched, &paths.found);
+    let merged = crate::ef::merge_raw_sources_with_paths(submitted, fetched, &paths.found);
     match form_first(engine, &merged, || crate::ef::GatedRead::of(&merged)).await {
         Ok(read) => Ok((merged, read)),
         Err(mut stop) => {
@@ -1829,7 +1829,7 @@ async fn submit_parts(
         // F-D (loop-2 hardening, 2026-09-05): the reference engine admits a tx
         // whose sources the store lacks; our gate needs their bytes for EF.
         // Complete the SUBJECT's missing sources from the courier ladder
-        // (content-addressed, hash-verified in `merge_raw_sources`, bounded)
+        // (content-addressed, hash-verified in `merge_raw_sources_with_paths`, bounded)
         // before converting — a JOIN carrying a txid-only hop that is already
         // on the network is admitted instead of refused 400.
         let invalid = |e: &crate::ef::EfError| {
@@ -2043,15 +2043,20 @@ async fn submit_parts(
             }
             match verdict {
                 Ok(stats) => {
+                    // The item figure is the estimate's (`DoorEstimate::item_work`), and a body that is walked was
+                    // never estimated apart (only one about to be deferred is), so the static reads are made once
+                    // more for it. They passed inside the walk over these very bytes, so they answer here.
+                    let item = engine
+                        .door_estimate(&gated_beef, &subject_txid)
+                        .map_or_else(|_| "unread".to_string(), |read| read.item_work.to_string());
                     script_walk_desc = format!(
-                        "txs={} inputs={} bytes={} hash={} sig={} work={} item={}",
+                        "txs={} inputs={} bytes={} hash={} sig={} work={} item={item}",
                         stats.unproven_txs,
                         stats.inputs_executed,
                         stats.script_bytes,
                         stats.hash_ops,
                         stats.sig_ops,
-                        stats.work_bytes,
-                        stats.item_work
+                        stats.work_bytes
                     );
                     worker::console_log!(
                         "POST /submit(broadcast-gated): door walk PASSED for {subject_txid} ({script_walk_desc}; bracket {script_verify_ms:.1} ms)"

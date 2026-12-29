@@ -25,7 +25,7 @@ use async_trait::async_trait;
 use bsv_overlay_engine::broadcaster::ArcBroadcaster;
 use bsv_overlay_engine::builder::EngineBuilder;
 use bsv_overlay_engine::engine::{
-    DoorBudget, DoorLimb, Engine, EngineError, WalkCouldNotRun, WalkLimb, WalkStats,
+    DoorBudget, DoorEstimate, DoorLimb, Engine, EngineError, WalkCouldNotRun, WalkLimb, WalkStats,
 };
 use bsv_overlay_engine::storage::memory::MemoryStorage;
 use bsv_overlay_engine::topic_manager::{TopicManager, TopicManagerError};
@@ -170,17 +170,50 @@ fn unlimited() -> Engine {
         .build()
 }
 
-fn walk(engine: &Engine, unlock: &[u8], lock: &[u8]) -> (Result<WalkStats, EngineError>, Duration) {
+/// A walk to its end, and the item figure the door's estimate reads from the
+/// same bytes: a walk's statistics name none ([`DoorEstimate::item_work`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Walked {
+    stats: WalkStats,
+    item_work: u64,
+}
+
+impl std::ops::Deref for Walked {
+    type Target = WalkStats;
+    fn deref(&self) -> &WalkStats {
+        &self.stats
+    }
+}
+
+/// `verdict`, `engine`'s walk of `body`, with its item figure.
+fn with_item(
+    engine: &Engine,
+    body: &[u8],
+    subject: &str,
+    verdict: Result<WalkStats, EngineError>,
+) -> Result<Walked, EngineError> {
+    let stats = verdict?;
+    let read: DoorEstimate = engine
+        .door_estimate(body, subject)
+        .expect("walked, so inside every static limb");
+    Ok(Walked {
+        stats,
+        item_work: read.item_work,
+    })
+}
+
+fn walk(engine: &Engine, unlock: &[u8], lock: &[u8]) -> (Result<Walked, EngineError>, Duration) {
     let (body, subject) = body_of(unlock, lock);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .expect("a runtime");
     let started = Instant::now();
     let verdict = runtime.block_on(engine.verify_scripts_only(&body, &subject));
-    (verdict, started.elapsed())
+    let took = started.elapsed();
+    (with_item(engine, &body, &subject, verdict), took)
 }
 
-fn say(verdict: &Result<WalkStats, EngineError>) -> String {
+fn say(verdict: &Result<Walked, EngineError>) -> String {
     match verdict {
         Ok(stats) => format!(
             "walked, valid, work {} ({:.2} %), memory {} ({:.2} %), item {} ({:.2} %)",
@@ -815,7 +848,12 @@ fn item_b_the_worst_walk_that_fits() {
             let (body, subject) = body_of_inputs(&s.unlock, &lock_of(n), *inputs);
             let started = Instant::now();
             let verdict = runtime.block_on(engine.verify_scripts_only(&body, &subject));
-            (body.len(), verdict, started.elapsed())
+            let took = started.elapsed();
+            (
+                body.len(),
+                with_item(&engine, &body, &subject, verdict),
+                took,
+            )
         };
         // The most rounds that walk, by bisection from the estimate alone: a
         // probe over a limb runs nothing, one that walks is the measure.
@@ -1036,7 +1074,7 @@ struct Honest {
     txid: String,
     from: String,
     body: Vec<u8>,
-    verdict: Result<WalkStats, EngineError>,
+    verdict: Result<Walked, EngineError>,
     took: Duration,
 }
 
@@ -1074,8 +1112,10 @@ fn honest_walks(engine: &Engine) -> Vec<Honest> {
         };
         let started = Instant::now();
         let verdict = runtime.block_on(engine.verify_scripts_only(&body, txid));
+        let took = started.elapsed();
+        let verdict = with_item(engine, &body, txid, verdict);
         walks.push(Honest {
-            took: started.elapsed(),
+            took,
             txid: txid.clone(),
             from: from.clone(),
             body,
@@ -1168,12 +1208,12 @@ fn submit(body: &[u8]) -> (Result<usize, EngineError>, usize, usize) {
     (answer, network.0.get(), manager.0.get())
 }
 
-fn limb_of(engine: &Engine, body: &[u8], subject: &str) -> Result<WalkStats, DoorLimb> {
+fn limb_of(engine: &Engine, body: &[u8], subject: &str) -> Result<Walked, DoorLimb> {
     let verdict = tokio::runtime::Builder::new_current_thread()
         .build()
         .expect("a runtime")
         .block_on(engine.verify_scripts_only(body, subject));
-    match verdict {
+    match with_item(engine, body, subject, verdict) {
         Ok(stats) => Ok(stats),
         Err(EngineError::ScriptWalkOverBudget {
             limb,
@@ -1558,10 +1598,12 @@ fn item_a8_the_pinned_shapes_without_the_limb() {
             .build()
             .expect("a runtime")
             .block_on(engine.verify_scripts_only(&body, &subject));
+        let took = started.elapsed();
+        let verdict = with_item(&engine, &body, &subject, verdict);
         println!(
             "| {name} | {} | {:.3} s | {} |",
             body.len(),
-            started.elapsed().as_secs_f64(),
+            took.as_secs_f64(),
             say(&verdict)
         );
     }
@@ -1608,17 +1650,44 @@ fn item_d_the_static_part_estimates_as_the_walk_charges() {
     {
         let Ok(walked) = verdict else { continue };
         let read = engine.door_estimate(&body, &txid).expect("inside");
+        let item_work = read.item_work;
+        let read = read.stats;
         assert_eq!((read.unproven_txs, read.inputs_executed), (0, 0));
+        assert!(!read.subject_judged);
         assert_eq!(
             (read.script_bytes, read.hash_ops, read.sig_ops),
             (walked.script_bytes, walked.hash_ops, walked.sig_ops),
             "{txid}"
         );
         assert_eq!(
-            (read.work_bytes, read.memory_bytes, read.item_work),
-            (walked.work_bytes, walked.memory_bytes, walked.item_work),
+            (read.work_bytes, read.memory_bytes),
+            (walked.work_bytes, walked.memory_bytes),
             "{txid}"
         );
+        // The item figure is what the WALK is charged: it walks under a limb
+        // of exactly that, and is past one of a unit less.
+        let walk_under = |max: u64| {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("a runtime")
+                .block_on(engine.verify_scripts_only_under(
+                    &body,
+                    &txid,
+                    DoorBudget::DEFAULT.with_max_item_work(max),
+                ))
+        };
+        assert_eq!(
+            walk_under(item_work).expect("at it"),
+            walked.stats,
+            "{txid}"
+        );
+        match walk_under(item_work.checked_sub(1).expect("a figure")) {
+            Err(EngineError::ScriptWalkOverBudget {
+                limb: DoorLimb::Item,
+                ..
+            }) => {}
+            other => panic!("{txid}: {other:?}"),
+        }
         same += 1;
     }
     assert!(same > 50, "{same}");

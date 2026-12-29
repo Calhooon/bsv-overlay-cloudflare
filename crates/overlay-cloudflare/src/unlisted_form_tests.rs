@@ -719,7 +719,9 @@ fn form_w1_e_the_route_asks_before_each_read() {
     assert!(first < paths && paths < second);
     assert!(at("if missing.len() > MAX_COMPLETED_SOURCES {") < paths);
     assert_eq!(parts.matches("GatedRead::of(").count(), 1);
-    assert!(!parts.contains("merge_raw_sources("));
+    for merge in ["merge_raw_sources(", "merge_raw_sources_with_paths("] {
+        assert!(!parts.contains(merge), "{merge}");
+    }
     assert!(at("intake_proof_answer(") < first && at("intake_memory_answer(") < first);
     assert!(first < second);
     for later in [
