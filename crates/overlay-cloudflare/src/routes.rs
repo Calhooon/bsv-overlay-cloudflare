@@ -82,6 +82,9 @@ pub fn walk_not_now_body(stop: &overlay_engine::engine::WalkCouldNotRun) -> serd
     if stop.limb.same_bytes_will_fail() {
         return proof_limb_body(stop);
     }
+    if stop.limb == overlay_engine::engine::WalkLimb::OverItem {
+        return gated_not_yet_body(stop);
+    }
     serde_json::json!({
         "status": "error",
         "code": WALK_NOT_NOW_CODE,
@@ -94,6 +97,85 @@ pub fn walk_not_now_body(stop: &overlay_engine::engine::WalkCouldNotRun) -> serd
             stop.limb.as_str(),
             stop.what
         ),
+    })
+}
+
+/// PURE: the gated door's "not yet" (lane DOOR-ITEM-LIMB; every limb since its fold): the shape of
+/// [`walk_not_now_body`], its message saying what this request did (it did not check the transaction's scripts in full
+/// and broadcast, admitted and queued nothing), that this is no verdict on the transaction, and the way in: the same
+/// transaction PROVEN, which is not walked. The proof limb keeps its own body ([`proof_limb_body`]): no block lifts it.
+pub(crate) fn gated_not_yet_body(stop: &overlay_engine::engine::WalkCouldNotRun) -> serde_json::Value {
+    gated_not_yet_body_of(stop, false)
+}
+
+/// PURE: [`gated_not_yet_body`], and for a deferred job's resumed run whose earlier run already posted its subject
+/// (`earlier_run_posted`; a job at rest from before the limb it is past), what that RUN did and the sentence
+/// [`PROOF_LIMB_EARLIER_RUN_WORDS`]: the network may hold those bytes.
+pub(crate) fn gated_not_yet_body_of(
+    stop: &overlay_engine::engine::WalkCouldNotRun,
+    earlier_run_posted: bool,
+) -> serde_json::Value {
+    if stop.limb.same_bytes_will_fail() {
+        return proof_limb_body_of(stop, earlier_run_posted);
+    }
+    let did = if earlier_run_posted {
+        format!("this run broadcast, admitted and queued nothing; {PROOF_LIMB_EARLIER_RUN_WORDS}")
+    } else {
+        "this request broadcast, admitted and queued nothing".to_string()
+    };
+    // At the route's entry nothing was parsed to find the subject.
+    let subject = match stop.subject_txid.as_str() {
+        "" => "this body",
+        txid => txid,
+    };
+    serde_json::json!({
+        "status": "error",
+        "code": WALK_NOT_NOW_CODE,
+        "limb": stop.limb.as_str(),
+        "retryable": true,
+        "retryAfterSecs": WALK_NOT_NOW_RETRY_AFTER_S,
+        "message": format!(
+            "not yet: this host did not run all the scripts of {} ({}: {}); that is no verdict on the transaction; {did}; \
+             present it again PROVEN, after its block; a sender who needs it broadcast takes it to a broadcaster",
+            subject,
+            stop.limb.as_str(),
+            stop.what
+        ),
+    })
+}
+
+/// PURE: whether the gated door ends the request on its walk's answer, or on its estimate's, with "not yet": past ANY
+/// limb of the door's budget (the owner's ruling of 2026-11-17, applied to every limb of this door on 2026-12-28;
+/// `DoorBudget::max_item_work`'s doc states the rule and what the limbs count). What goes on to the network as before:
+/// a walk that is inconclusive for a structural fault, and a coin of an era the door does not judge.
+pub(crate) fn gated_not_yet<T>(
+    verdict: &Result<T, EngineError>,
+    subject_txid: &str,
+) -> Option<overlay_engine::engine::WalkCouldNotRun> {
+    use overlay_engine::engine::{DoorLimb, WalkLimb};
+    let Err(EngineError::ScriptWalkOverBudget {
+        at_txid,
+        subject_judged,
+        limb,
+        what,
+    }) = verdict
+    else {
+        return None;
+    };
+    let limb = match limb {
+        DoorLimb::Era => return None,
+        DoorLimb::Item => WalkLimb::OverItem,
+        DoorLimb::Memory => WalkLimb::OverMemory,
+        DoorLimb::Proof => WalkLimb::OverProof,
+        // `DoorLimb` is non-exhaustive: a limb this Worker does not know is still the door's own bound, never a pass.
+        _ => WalkLimb::OverWork,
+    };
+    Some(overlay_engine::engine::WalkCouldNotRun {
+        subject_txid: subject_txid.to_string(),
+        at_txid: at_txid.clone(),
+        subject_judged: *subject_judged,
+        limb,
+        what: what.clone(),
     })
 }
 
@@ -142,7 +224,7 @@ pub fn proof_limb_body_of(
 }
 
 /// The `/submit` route's own proof-limb stop, at its entry on BOTH arms, before the census, the gated arm's first
-/// parse (`ef::missing_source_txids`), the EF conversion, the door and the engine (lane INTAKE-BOUND). `None` when
+/// parse (`ef::GatedRead::of`), the EF conversion, the door and the engine (lane INTAKE-BOUND). `None` when
 /// the limb holds the body. The deferred EF job's run passes the same entry.
 pub(crate) fn intake_proof_stop(beef: &[u8]) -> Option<overlay_engine::engine::WalkCouldNotRun> {
     crate::WORKER_WALK_BUDGET
@@ -165,6 +247,26 @@ pub(crate) fn intake_proof_answer(
         return None;
     }
     intake_proof_stop(beef)
+}
+
+/// PURE: the MEMORY limb over the body's FRAME, asked at the route's entry beside the proof limb: read from the
+/// frame's lengths and counts with no allocation and no hash, where the door gave the same "not yet" only after the
+/// arm had parsed the whole body. Asked where the door's walk runs (the network-gated arm, its policy `Execute`);
+/// with the switch off no limb is read, as before. The bytes past the stop are not read, so nothing is said of them.
+pub(crate) fn intake_memory_answer(
+    action: &crate::submit_gate::SubmitAction,
+    beef: &[u8],
+) -> Option<overlay_engine::engine::WalkCouldNotRun> {
+    if !matches!(
+        action,
+        crate::submit_gate::SubmitAction::ProceedWithNetworkGate {
+            scripts: crate::submit_gate::ScriptPolicy::Execute,
+            ..
+        }
+    ) {
+        return None;
+    }
+    crate::WORKER_WALK_BUDGET.frame_memory_stop(beef)
 }
 
 /// PURE: the status a walk that could not run is answered: [`PROOF_LIMB_STATUS`] for the proof limb, 503 (with
@@ -194,18 +296,110 @@ async fn walk_not_now(
     } else if let Ok(db) = env.d1("OVERLAY_DB") {
         crate::ops::note_engine_walk_not_now(&db, stop, door).await;
     }
+    walk_not_now_answer(stop, &walk_not_now_body(stop), door)
+}
+
+/// The response of a walk that could not run, counted by its caller.
+fn walk_not_now_answer(
+    stop: &overlay_engine::engine::WalkCouldNotRun,
+    body: &serde_json::Value,
+    door: &str,
+) -> worker::Result<Response> {
     let status = walk_could_not_run_status(stop);
     worker::console_log!(
         "{door} -> {status} (walk-could-not-run, {})",
         stop.limb.as_str()
     );
-    let mut resp = json_response(&walk_not_now_body(stop), status)?;
+    let mut resp = json_response(body, status)?;
     if !stop.limb.same_bytes_will_fail() {
         let _ = resp
             .headers_mut()
             .set("Retry-After", &WALK_NOT_NOW_RETRY_AFTER_S.to_string());
     }
     Ok(resp)
+}
+
+/// The gated door's "not yet" ([`gated_not_yet`]), logged and counted by its limb: the one answer of both places the
+/// arm asks, before it puts a body at rest and at the door's walk; each names the reason where it returns.
+/// `earlier_run_posted`: [`gated_not_yet_body_of`]'s.
+fn gated_not_yet_answer(
+    stop: &overlay_engine::engine::WalkCouldNotRun,
+    earlier_run_posted: bool,
+    counters: &SubmitCounters,
+) -> worker::Result<Response> {
+    const DOOR: &str = "POST /submit(broadcast-gated)";
+    worker::console_log!("{}", crate::ops::engine_walk_not_now_line(stop, DOOR));
+    counters.bump(
+        crate::ops::script_walk_over_counter(stop.limb.door_limb()),
+        1,
+    );
+    walk_not_now_answer(stop, &gated_not_yet_body_of(stop, earlier_run_posted), DOOR)
+}
+
+/// The interpreter's refusal of one input, as the gated door's walk or its static reads found it.
+pub(crate) struct ScriptRefusal<'a> {
+    pub(crate) subject_txid: &'a str,
+    pub(crate) failed_txid: &'a str,
+    pub(crate) input_index: u32,
+    pub(crate) reason: &'a str,
+}
+
+impl<'a> ScriptRefusal<'a> {
+    /// The refusal a door read answered, if it is one.
+    pub(crate) fn of<T>(read: &'a Result<T, EngineError>, subject_txid: &'a str) -> Option<Self> {
+        let Err(EngineError::ScriptVerificationFailed {
+            subject_txid: failed_txid,
+            input_index,
+            reason,
+        }) = read
+        else {
+            return None;
+        };
+        Some(Self {
+            subject_txid,
+            failed_txid,
+            input_index: *input_index,
+            reason,
+        })
+    }
+
+    /// The 400's words.
+    pub(crate) fn words(&self) -> String {
+        format!(
+            "broadcast-gated: script verification failed: transaction {} input {}: {} (the network would refuse this spend; nothing was broadcast)",
+            self.failed_txid, self.input_index, self.reason
+        )
+    }
+}
+
+/// The gated door's 400 `script-refused`, counted, its durable word written: the one answer of both places that find
+/// the interpreter's refusal, before a body is put at rest and at the door's walk; each names the reason where it
+/// returns.
+fn script_refused_answer(
+    refusal: &ScriptRefusal<'_>,
+    gated_beef: &[u8],
+    env: &Env,
+    ctx: &Context,
+    counters: &SubmitCounters,
+) -> worker::Result<Response> {
+    worker::console_log!(
+        "POST /submit(broadcast-gated) -> 400 (script-refused: {} input {}: {}; subject {}; NOTHING broadcast)",
+        refusal.failed_txid,
+        refusal.input_index,
+        refusal.reason,
+        refusal.subject_txid
+    );
+    counters.bump(crate::ops::COUNTER_SUBMIT_SCRIPT_REFUSED, 1);
+    // bsv-low #486: the refusal's durable word for the owed list (the hops whose own keys signed
+    // this subject), written after the verdict and never part of it
+    ctx.wait_until(crate::submit_refusals::record(
+        env.clone(),
+        gated_beef.to_vec(),
+        refusal.subject_txid.to_string(),
+        crate::submit_refusals::REASON_SCRIPT_REFUSED.to_string(),
+        worker::Date::now().as_millis() as i64,
+    ));
+    json_error_coded(&refusal.words(), SCRIPT_REFUSED_CODE, 400)
 }
 
 // =============================================================================
@@ -1221,10 +1415,10 @@ async fn submit_parts(
     let mode = action.engine_mode();
     // ── THE PROOF LIMB at the route's entry (lane INTAKE-BOUND) ──
     // Before ANY parse of the body on either arm: the ungated census, the gated arm's
-    // `ef::missing_source_txids`, the subject's log line, the EF conversion, the door's stream and the engine's
+    // one read (`ef::GatedRead::of`), the EF conversion, the door's stream and the engine's
     // own parses each compute every merkle path's root again. Read from the frame alone; this request broadcasts,
     // admits and queues nothing (a deferred job's resumed run past its first leg says an earlier run posted its
-    // subject: `budget.resumed_mid_walk()`). NEW on the gated arm: for its two other limbs it goes on and the network judges; for this
+    // subject: `budget.resumed_mid_walk()`). NEW on the gated arm: for its other limbs the door answers "not yet" once it has read the body; for this
     // limb going on IS the cost. A refusal of the operator check above answers first (it reads no body).
     if let Some(stop) = intake_proof_answer(&action, &tagged_beef.beef) {
         counters.reason(SubmitReason::WalkOverProof);
@@ -1237,6 +1431,11 @@ async fn submit_parts(
             &proof_limb_body_of(&stop, budget.resumed_mid_walk()),
             PROOF_LIMB_STATUS,
         );
+    }
+    // The memory limb over the frame, before the gated arm's one parse; the door's own answer, and its count.
+    if let Some(stop) = intake_memory_answer(&action, &tagged_beef.beef) {
+        counters.reason(SubmitReason::WalkCouldNotRun);
+        return gated_not_yet_answer(&stop, budget.resumed_mid_walk(), counters);
     }
     // ── #371 SEEN corroboration flag — the UNGATED arm's latch feed. ──
     // Read from the SAME `action` value the exhaustive match below consumes
@@ -1393,55 +1592,72 @@ async fn submit_parts(
         // before converting — a JOIN carrying a txid-only hop that is already
         // on the network is admitted instead of refused 400.
         const MAX_COMPLETED_SOURCES: usize = 4;
-        let gated_beef: Vec<u8> = {
-            let missing = crate::ef::missing_source_txids(&tagged_beef.beef);
-            if missing.is_empty() {
-                tagged_beef.beef.clone()
-            } else if missing.len() > MAX_COMPLETED_SOURCES {
-                worker::console_log!(
-                    "broadcast-gated: {} missing source(s) exceed the completion bound ({MAX_COMPLETED_SOURCES}) — converting as submitted",
-                    missing.len()
-                );
-                tagged_beef.beef.clone()
-            } else {
-                let fetcher = crate::courier_fetcher(env, crate::lookup_service_chain_tracker(env))
-                    .with_courier_counters(counters.couriers());
-                let mut raws: Vec<(String, String)> = Vec::new();
-                for txid in &missing {
-                    match fetcher.fetch_raw_hex(txid).await {
-                        Ok(raw) => {
-                            worker::console_log!("broadcast-gated: completed missing source {txid} from the couriers (F-D)");
-                            raws.push((txid.clone(), raw));
-                        }
-                        Err(e) => worker::console_log!("broadcast-gated: missing source {txid} not served by any courier ({e})"),
+        let invalid = |e: &crate::ef::EfError| {
+            worker::console_log!("POST /submit(broadcast-gated) -> 400 (EF: {e})");
+            counters.reason(SubmitReason::InvalidBeef);
+            json_error(&format!("broadcast-gated: {e}"), 400)
+        };
+        // ONE read of the body for everything asked of it before the door: each question was a parse of its own.
+        let mut read = match crate::ef::GatedRead::of(&tagged_beef.beef) {
+            Ok(read) => read,
+            Err(e) => return invalid(&e),
+        };
+        let missing = read.missing_sources().to_vec();
+        let mut raws: Vec<(String, String)> = Vec::new();
+        if missing.len() > MAX_COMPLETED_SOURCES {
+            worker::console_log!(
+                "broadcast-gated: {} missing source(s) exceed the completion bound ({MAX_COMPLETED_SOURCES}) — converting as submitted",
+                missing.len()
+            );
+        } else if !missing.is_empty() {
+            let fetcher = crate::courier_fetcher(env, crate::lookup_service_chain_tracker(env))
+                .with_courier_counters(counters.couriers());
+            for txid in &missing {
+                match fetcher.fetch_raw_hex(txid).await {
+                    Ok(raw) => {
+                        worker::console_log!("broadcast-gated: completed missing source {txid} from the couriers (F-D)");
+                        raws.push((txid.clone(), raw));
                     }
+                    Err(e) => worker::console_log!(
+                        "broadcast-gated: missing source {txid} not served by any courier ({e})"
+                    ),
                 }
-                crate::ef::merge_raw_sources(&tagged_beef.beef, &raws)
             }
+        }
+        // Read again only where a courier's bytes were merged: the bytes that go on are the ones read.
+        let completed = !raws.is_empty();
+        let gated_beef: Vec<u8> = if completed {
+            let merged = crate::ef::merge_raw_sources(&tagged_beef.beef, &raws);
+            read = match crate::ef::GatedRead::of(&merged) {
+                Ok(read) => read,
+                Err(e) => return invalid(&e),
+            };
+            merged
+        } else {
+            tagged_beef.beef.clone()
         };
         // Loop-2 hardening (2026-09-05): name the subject rule's work when it
         // disagrees with the old sorted-last — the log line a mis-targeted
         // admission would have needed (pair-17's JOIN admitted a HOP for 200).
-        if let Ok(mut named) = beef_limits::parse_beef(&gated_beef, &beef_limits::EF_BEEF_LIMITS) {
-            let tip = crate::ef::subject_txid_of(&mut named);
-            let last = crate::ef::sorted_last_txid_of(&named);
-            if tip.is_some() && tip != last {
-                worker::console_log!(
-                    "broadcast-gated: subject {} by the {} rule — sorted-last was {} (an incomplete ancestry; loop-2 class)",
-                    tip.as_deref().unwrap_or("?"),
-                    if named.is_atomic() { "atomic" } else { "unique-tip" },
-                    last.as_deref().unwrap_or("?")
-                );
-            }
+        if let Some((subject, last, atomic)) = read.misnamed_by_sorted_last() {
+            worker::console_log!(
+                "broadcast-gated: subject {subject} by the {} rule — sorted-last was {} (an incomplete ancestry; loop-2 class)",
+                if atomic { "atomic" } else { "unique-tip" },
+                last.as_deref().unwrap_or("?")
+            );
         }
-        let (efs, subject_txid) = match crate::ef::beef_to_ef_batch(&gated_beef) {
-            Ok(v) => v,
-            Err(e) => {
-                worker::console_log!("POST /submit(broadcast-gated) -> 400 (EF: {e})");
-                counters.reason(SubmitReason::InvalidBeef);
-                return json_error(&format!("broadcast-gated: {e}"), 400);
-            }
+        // #268: when every leg claims a bump (efs empty) the subject's RAW, as submitted, is the mined-claim
+        // corroboration body — extracted here (the route holds the BEEF; the broadcaster does not), from the read
+        // the batch then drops: nothing hydrated is held under the door's walk.
+        let mined_subject_raw = match read.proven_subject_raw() {
+            Some(_) if completed => crate::ef::proven_subject_raw(&tagged_beef.beef),
+            raw => raw,
         };
+        let (efs, subject_txid) = match read.ef_batch() {
+            Ok(v) => v,
+            Err(e) => return invalid(&e),
+        };
+        let mined_subject_raw = mined_subject_raw.filter(|_| efs.is_empty());
         // ── bsv-low LOOP 18 (2026-09-21, pair 11's JOIN): an OPEN eviction is READ at the door; the network's
         // FRESH word decides it below. The ledger holds a two-source refusal (Arcade LIVE + both indexers absent)
         // that is not yet readmitted. The first cut refused here, blind — and the gate's HIGH-2 showed that trades a
@@ -1487,6 +1703,28 @@ async fn submit_parts(
         let work = crate::ef_deferred::EfWork::of(&efs, &subject_txid);
         gated_work = Some(work);
         if budget == crate::ef_deferred::WorkBudget::InRequest && !work.fits_request() {
+            // Lane DOOR-ITEM-LIMB-FOLD: a body the door will never walk is answered here, before anything of it is
+            // at rest or queued. The door's static reads alone, no script run; a body that fits the request meets
+            // them in the walk below. Never an answer for the body's size.
+            if matches!(
+                action,
+                crate::submit_gate::SubmitAction::ProceedWithNetworkGate {
+                    scripts: crate::submit_gate::ScriptPolicy::Execute,
+                    ..
+                }
+            ) {
+                let read = engine.door_estimate(&gated_beef, &subject_txid);
+                if let Some(stop) = gated_not_yet(&read, &subject_txid) {
+                    counters.reason(SubmitReason::WalkCouldNotRun);
+                    return gated_not_yet_answer(&stop, budget.resumed_mid_walk(), counters);
+                }
+                // The interpreter's own refusal, found by the static reads: the walk's answer, before a byte of
+                // the body is at rest.
+                if let Some(refusal) = ScriptRefusal::of(&read, &subject_txid) {
+                    counters.reason(SubmitReason::ScriptRefused);
+                    return script_refused_answer(&refusal, &gated_beef, env, ctx, counters);
+                }
+            }
             counters.reason(SubmitReason::Queued);
             return crate::ef_deferred::defer(
                 env,
@@ -1527,51 +1765,37 @@ async fn submit_parts(
             let verdict = engine.verify_scripts_only(&gated_beef, &subject_txid).await;
             script_verify_ms = js_sys::Date::now() - walk_started;
             let count = |name: &'static str| counters.bump(name, 1);
+            // Lane DOOR-ITEM-LIMB: past any limb of the door's budget the scripts were not checked in full, and
+            // nothing is broadcast, admitted or queued: "not yet" (the owner's ruling of 2026-11-17, applied to
+            // every limb of this door on 2026-12-28: an unconfirmed transaction only on our own full check).
+            if let Some(stop) = gated_not_yet(&verdict, &subject_txid) {
+                counters.reason(SubmitReason::WalkCouldNotRun);
+                return gated_not_yet_answer(&stop, budget.resumed_mid_walk(), counters);
+            }
+            // ONLY the interpreter's verdict refuses: nothing is broadcast.
+            if let Some(refusal) = ScriptRefusal::of(&verdict, &subject_txid) {
+                counters.reason(SubmitReason::ScriptRefused);
+                let resp = script_refused_answer(&refusal, &gated_beef, env, ctx, counters)?;
+                return Ok(with_server_timing(
+                    resp,
+                    &format!("script-verify;dur={script_verify_ms:.1}"),
+                ));
+            }
             match verdict {
                 Ok(stats) => {
                     script_walk_desc = format!(
-                        "txs={} inputs={} bytes={} hash={} sig={} work={}",
+                        "txs={} inputs={} bytes={} hash={} sig={} work={} item={}",
                         stats.unproven_txs,
                         stats.inputs_executed,
                         stats.script_bytes,
                         stats.hash_ops,
                         stats.sig_ops,
-                        stats.work_bytes
+                        stats.work_bytes,
+                        stats.item_work
                     );
                     worker::console_log!(
                         "POST /submit(broadcast-gated): door walk PASSED for {subject_txid} ({script_walk_desc}; bracket {script_verify_ms:.1} ms)"
                     );
-                }
-                Err(EngineError::ScriptVerificationFailed {
-                    subject_txid: failed_txid,
-                    input_index,
-                    reason,
-                }) => {
-                    worker::console_log!(
-                        "POST /submit(broadcast-gated) -> 400 (script-refused: {failed_txid} input {input_index}: {reason}; subject {subject_txid}; NOTHING broadcast)"
-                    );
-                    counters.reason(SubmitReason::ScriptRefused);
-                    count(crate::ops::COUNTER_SUBMIT_SCRIPT_REFUSED);
-                    // bsv-low #486: the refusal's durable word for the owed list (the hops whose own keys signed
-                    // this subject), written after the verdict and never part of it
-                    ctx.wait_until(crate::submit_refusals::record(
-                        env.clone(),
-                        gated_beef.clone(),
-                        subject_txid.clone(),
-                        crate::submit_refusals::REASON_SCRIPT_REFUSED.to_string(),
-                        worker::Date::now().as_millis() as i64,
-                    ));
-                    let resp = json_error_coded(
-                        &format!(
-                            "broadcast-gated: script verification failed: transaction {failed_txid} input {input_index}: {reason} (the network would refuse this spend; nothing was broadcast)"
-                        ),
-                        SCRIPT_REFUSED_CODE,
-                        400,
-                    )?;
-                    return Ok(with_server_timing(
-                        resp,
-                        &format!("script-verify;dur={script_verify_ms:.1}"),
-                    ));
                 }
                 Err(EngineError::ScriptWalkOverBudget {
                     at_txid,
@@ -1579,14 +1803,11 @@ async fn submit_parts(
                     limb,
                     what,
                 }) => {
-                    // The DOOR's own bound, never the network's verdict: the
-                    // request proceeds and the network judges. Each limb of
-                    // the budget has its counter (bsv-low #585, the doors
-                    // lens L3: the memory limb stops a walk before the stream
-                    // is opened).
+                    // The coin's era alone (`DoorLimb::Era`): every other limb was answered "not yet" above. The door
+                    // does not judge that coin as the node does, so the request proceeds and the network judges.
                     script_walk_desc = format!("over-budget at={at_txid} judged={subject_judged}");
                     worker::console_log!(
-                        "POST /submit(broadcast-gated): door walk OVER BUDGET ({limb:?}) at {at_txid} (subject {subject_txid} judged: {subject_judged}; {what}) — the door's bound, the network judges"
+                        "POST /submit(broadcast-gated): door walk DECLINED ({limb:?}) at {at_txid} (subject {subject_txid} judged: {subject_judged}; {what}) — a coin of an era this door does not judge; the network judges"
                     );
                     count(crate::ops::script_walk_over_counter(limb));
                 }
@@ -1655,14 +1876,6 @@ async fn submit_parts(
         if let Some(h) = hosting_url {
             arcade = arcade.with_callback(format!("{}/arc-ingest", h.trim_end_matches('/')));
         }
-        // #268: when every leg claims a bump (efs empty) the subject's RAW is
-        // the mined-claim corroboration body — extracted here (the route holds
-        // the BEEF; the broadcaster does not).
-        let mined_subject_raw = if efs.is_empty() {
-            crate::ef::proven_subject_raw(&tagged_beef.beef)
-        } else {
-            None
-        };
         // #413 DUAL-BROADCAST AT FIRST SEND (owner decision 2026-08-26): the
         // ARC-tracker indictment proved Arcade/ARC acceptance is not delivery
         // (SEEN-for-14h-never-held one way, mined-but-still-SEEN/0 the other),
@@ -5457,10 +5670,12 @@ mod tests {
         let needle = ["SubmitAction::ProceedWithNetwork", "Gate {"].concat();
         assert_eq!(
             src.matches(&needle).count(),
-            5,
-            "expected EXACTLY five references to the gated action — the match \
+            7,
+            "expected EXACTLY seven references to the gated action — the frame's memory limb at the entry \
+             (`intake_memory_answer`, lane DOOR-ITEM-LIMB-FOLD-3), the match \
              arm, the branch that runs the broadcast, the #413 0-admit \
-             refusal, the bsv-low W-A door walk, and the admit-fast policy \
+             refusal, the door's static read before a deferral (lane \
+             DOOR-ITEM-LIMB-FOLD), the bsv-low W-A door walk, and the admit-fast policy \
              read (each READS the same derived action — a further READ, never \
              a second derivation); a changed count means the only public \
              admission bar MOVED, was RENAMED or was DELETED. An unchanged \
@@ -5562,34 +5777,40 @@ mod tests {
             1,
             "exactly one arm consumes the interpreter's verdict at the door"
         );
-        let arm_start = src.find(&verdict_arm).unwrap();
-        // The arm ends where the NEXT arm (the door's over-budget class)
-        // begins — a split needle, so this test's own text never bounds it
-        // (a plain literal once did, and the slice ran to the test module).
-        let next_arm = ["Err(EngineError::ScriptWalkOver", "Budget {"].concat();
-        let arm_end = src[arm_start..]
-            .find(&next_arm)
-            .expect("the over-budget arm follows")
-            + arm_start;
-        let arm = &src[arm_start..arm_end];
+        // ... read by `ScriptRefusal::of`, asked of the static reads before a
+        // deferral and of the walk; one function answers both, the coded 400.
+        let answer = ["fn script_refused_", "answer("].concat();
+        let answer = &src[src.find(&answer).expect("the one answer")..];
+        let answer = &answer[..answer.find("\n}\n").unwrap()];
         assert_eq!(
-            arm.matches("json_error_coded(").count(),
+            answer.matches("json_error_coded(").count(),
             1,
-            "the verdict arm must answer with the CODED body"
+            "the refusal is answered with the CODED body"
         );
-        assert_eq!(arm.matches("SCRIPT_REFUSED_CODE,").count(), 1);
-        assert_eq!(arm.matches("400,").count(), 1, "the verdict is a 400");
-        assert_eq!(
-            arm.matches("return Ok(with_server_timing(").count(),
-            1,
-            "the refusal must RETURN (nothing broadcast), with its timing"
+        assert!(answer.contains("SCRIPT_REFUSED_CODE, 400)"), "a coded 400");
+        let asked = ["ScriptRefusal::", "of(&"].concat();
+        let asked: Vec<usize> = src.match_indices(&asked).map(|(at, _)| at).collect();
+        assert_eq!(asked.len(), 2, "before a deferral, and at the walk");
+        let deferral = ["crate::ef_deferred::", "defer("].concat();
+        assert!(asked[0] < src.find(&deferral).unwrap() && src.find(&walk).unwrap() < asked[1]);
+        for at in asked {
+            let arm = &src[at..at + 520];
+            assert!(
+                arm.contains("return "),
+                "the refusal must RETURN (nothing broadcast)"
+            );
+            assert!(arm.contains("script_refused_answer(&refusal, &gated_beef, env, ctx, counters)"));
+        }
+        assert!(
+            src.find(&walk).unwrap() < src.find("return Ok(with_server_timing(").unwrap(),
+            "the walk's refusal carries its timing"
         );
         // The policy rides the derived action: read there, never from the env twice.
         let policy_read = ["scripts: crate::submit_gate::ScriptPolicy::", "Execute,"].concat();
         assert_eq!(
             src.matches(&policy_read).count(),
-            1,
-            "the door reads the policy off the derived action exactly once"
+            3,
+            "the door reads the policy off the derived action, at the entry, before a deferral and at its walk"
         );
         let var_read = ["env.var(\"SCRIPT_VERIFY_NETWORK_", "GATED\")"].concat();
         assert_eq!(

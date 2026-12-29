@@ -260,7 +260,7 @@ fn ibf_w_m3_the_route_entry_decides_by_one_function() {
 /// The route's ORDER, by its source (no native harness drives `/submit`):
 /// in `submit_parts` the decision stands after the operator refusal is decided
 /// (it reads no body) and BEFORE every parse of the body on either arm (the
-/// census, `ef::missing_source_txids`, the subject's log parse, the EF
+/// census, the gated arm's one read `ef::GatedRead::of`, the EF
 /// conversion, the door, the engine) and before any broadcast or enqueue; it
 /// returns 413, and `walk_not_now` answers the limb's status with no
 /// `Retry-After`.
@@ -277,8 +277,8 @@ fn ib_w_the_route_stops_before_any_parse() {
     assert!(at("let action = crate::submit_gate::action_for(") < stop);
     for later in [
         "crate::submit_census::census_verdict(&tagged_beef.beef)",
-        "ef::missing_source_txids(",
-        "ef::beef_to_ef_batch(",
+        "ef::GatedRead::of(",
+        ".ef_batch(",
         ".verify_scripts_only(",
         "broadcast_efs_gated(",
         ".submit_with_report(",
@@ -298,7 +298,8 @@ fn ib_w_the_route_stops_before_any_parse() {
     let not_now = src.find("async fn walk_not_now(").unwrap();
     let not_now = &src[not_now..not_now + 1400];
     assert!(not_now.contains("let status = walk_could_not_run_status(stop);"));
-    assert!(not_now.contains("json_response(&walk_not_now_body(stop), status)"));
+    assert!(not_now.contains("walk_not_now_answer(stop, &walk_not_now_body(stop), door)"));
+    assert!(not_now.contains("json_response(body, status)"));
     assert!(not_now.contains("if !stop.limb.same_bytes_will_fail()"));
 }
 

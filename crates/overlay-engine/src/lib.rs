@@ -35,6 +35,7 @@ pub mod fault_memo;
 pub mod gasp;
 pub mod gasp_overlay;
 pub mod health_checker;
+mod item_census;
 mod load_remote;
 mod load_storage;
 pub mod lookup_service;

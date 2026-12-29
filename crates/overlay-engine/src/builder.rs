@@ -141,7 +141,7 @@ impl EngineBuilder {
     }
 
     /// The budget of the submit's own script walk (bsv-low #592): the door's
-    /// two limbs, [`crate::engine::DoorBudget::DEFAULT`] unless set. See
+    /// limbs, [`crate::engine::DoorBudget::DEFAULT`] unless set. See
     /// [`Engine::set_walk_budget`].
     pub fn with_walk_budget(mut self, budget: crate::engine::DoorBudget) -> Self {
         self.walk_budget = budget;

@@ -302,7 +302,8 @@ fn p0811_f1_the_census_memory_follows_the_body() {
 
 /// PORT-0811 fold: the deferred EF job's run converts through the same
 /// function the request does (`submit_resumed` hands its bytes to
-/// `submit_parts`, whose gated arm calls `ef::beef_to_ef_batch`), so the
+/// `submit_parts`, whose gated arm calls `ef::GatedRead::ef_batch`, all of
+/// `ef::beef_to_ef_batch` past its read), so the
 /// bound above is the job's too. A second conversion would be a second thing
 /// to bound: none exists.
 #[test]
@@ -320,7 +321,7 @@ fn p0811_f1_the_deferred_run_converts_through_the_same_batch() {
         .or_else(|| parts.find("\npub"))
         .unwrap_or(parts.len())];
     assert_eq!(
-        parts.matches("crate::ef::beef_to_ef_batch(").count(),
+        parts.matches(".ef_batch()").count() + parts.matches("beef_to_ef_batch(").count(),
         1,
         "one conversion in the arm"
     );
