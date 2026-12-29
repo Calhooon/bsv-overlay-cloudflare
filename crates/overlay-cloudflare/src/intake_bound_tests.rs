@@ -279,7 +279,7 @@ fn ib_w_the_route_stops_before_any_parse() {
         "crate::submit_census::census_verdict(&tagged_beef.beef)",
         "ef::GatedRead::of(",
         ".ef_batch(",
-        ".verify_scripts_only(",
+        ".verify_scripts_only_with_estimate(",
         "broadcast_efs_gated(",
         ".submit_with_report(",
         "enqueue_replay(",

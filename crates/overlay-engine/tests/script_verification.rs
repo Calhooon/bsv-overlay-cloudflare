@@ -48,6 +48,9 @@ use bsv_rs::transaction::{
 use std::rc::Rc;
 use std::time::Instant;
 
+#[path = "support/door_walk.rs"]
+mod door_walk;
+
 // ============================================================================
 // Fixtures
 // ============================================================================
@@ -1789,10 +1792,11 @@ async fn door_low_shapes_sit_under_a_quarter_of_the_work_budget() {
         ("the covenant settle (CHECKMULTISIG, real)", &settle),
         ("the covenant refund (real)", &refund),
     ] {
-        let stats = engine
+        let verdict = engine
             .verify_scripts_only(&leg.beef, &leg.subject_txid)
-            .await
-            .expect("a real covenant leg passes the door");
+            .await;
+        door_walk::the_same_walk(&engine, &leg.beef, &leg.subject_txid, &verdict).await;
+        let stats = verdict.expect("a real covenant leg passes the door");
         rows.push((name, leg.beef.len(), stats));
     }
 
@@ -1815,10 +1819,9 @@ async fn door_low_shapes_sit_under_a_quarter_of_the_work_budget() {
     join.outputs.push(TransactionOutput::new(19_000, pot_lock));
     join.sign().await.expect("the JOIN signs");
     let join_beef = join.to_beef(false).expect("the JOIN's BEEF");
-    let stats = engine
-        .verify_scripts_only(&join_beef, &join.id())
-        .await
-        .expect("LOW's JOIN passes the door");
+    let verdict = engine.verify_scripts_only(&join_beef, &join.id()).await;
+    door_walk::the_same_walk(&engine, &join_beef, &join.id(), &verdict).await;
+    let stats = verdict.expect("LOW's JOIN passes the door");
     assert_eq!(stats.inputs_executed, 2 + 2 * 40);
     rows.push((
         "LOW's JOIN: two seats, 40 hops each (real pot lock)",
@@ -1837,10 +1840,9 @@ async fn door_low_shapes_sit_under_a_quarter_of_the_work_budget() {
     join.outputs.push(TransactionOutput::new(80_000, lock));
     join.sign().await.expect("the JOIN signs");
     let join_beef = join.to_beef(false).expect("the JOIN's BEEF");
-    let stats = engine
-        .verify_scripts_only(&join_beef, &join.id())
-        .await
-        .expect("the JOIN passes the door");
+    let verdict = engine.verify_scripts_only(&join_beef, &join.id()).await;
+    door_walk::the_same_walk(&engine, &join_beef, &join.id(), &verdict).await;
+    let stats = verdict.expect("the JOIN passes the door");
     assert_eq!(stats.inputs_executed, 9 + 9 * 3);
     rows.push((
         "stress: a JOIN of nine seats, three hops each",
@@ -1851,10 +1853,9 @@ async fn door_low_shapes_sit_under_a_quarter_of_the_work_budget() {
     // A coin 30 unproven hops deep.
     let tip = p2pkh_hop_chain(&key, 30, 10_000).await;
     let hops_beef = tip.to_beef(false).expect("the chain's BEEF");
-    let stats = engine
-        .verify_scripts_only(&hops_beef, &tip.id())
-        .await
-        .expect("30 hops pass the door");
+    let verdict = engine.verify_scripts_only(&hops_beef, &tip.id()).await;
+    door_walk::the_same_walk(&engine, &hops_beef, &tip.id(), &verdict).await;
+    let stats = verdict.expect("30 hops pass the door");
     assert_eq!(stats.inputs_executed, 30);
     rows.push(("a coin 30 P2PKH hops deep", hops_beef.len(), stats));
 

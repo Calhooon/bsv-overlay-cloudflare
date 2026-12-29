@@ -1424,9 +1424,9 @@ mod e592 {
         assert!(routes.contains("crate::ops::note_engine_walk_not_now(&db, stop, door).await;"));
         // only the gated arm marks its replay
         assert!(routes.contains("gated_subject.is_some(),\n            )\n            .await,"));
-        // The gated door walks under the ENGINE's budget (`verify_scripts_only` reads it: one budget per engine,
-        // the E592 lens fold's NOTE-2), and the Worker's engine is built under the door's default.
-        assert!(routes.contains("engine.verify_scripts_only(&gated_beef, &subject_txid).await"));
+        // The gated door walks under the ENGINE's budget (`verify_scripts_only_with_estimate` reads it:
+        // one budget per engine, the E592 lens fold's NOTE-2), and the Worker's engine is built under the door's default.
+        assert!(routes.contains(".verify_scripts_only_with_estimate(&gated_beef, &subject_txid)"));
         assert_eq!(crate::WORKER_WALK_BUDGET, DoorBudget::DEFAULT);
 
         // The counters are served from 0 and named by their limb.
