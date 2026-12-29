@@ -45,6 +45,9 @@ use bsv_rs::transaction::{
     Beef, MerklePath, MerklePathLeaf, Transaction, TransactionInput, TransactionOutput,
 };
 
+#[path = "support/door_walk.rs"]
+mod door_walk;
+
 // ── The counting allocator (as `script_door_stream.rs`) ─────────────────
 
 static LIVE: AtomicUsize = AtomicUsize::new(0);
@@ -1201,6 +1204,7 @@ fn e585f_n2_the_doors_answers_are_frozen_per_body() {
         let mut rows = Vec::new();
         for (name, beef, subject) in table_bodies().await {
             let verdict = engine.verify_scripts_only(&beef, &subject).await;
+            door_walk::the_same_walk(&engine, &beef, &subject, &verdict).await;
             rows.push(row(&name, &verdict));
         }
         let digest = hex::encode(sha256(

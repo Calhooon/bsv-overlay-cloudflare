@@ -218,9 +218,10 @@ poll, the job run by the queue consumer through the same arm, the door
 included), never a 429, once the door's static limbs were read
 (`Engine::door_estimate`, which answers a `DoorEstimate`: the `WalkStats` as
 `stats`, and `item_work`, which a walk's own statistics do not name): a body
-past one is "not yet" there, not deferred. The log line and `Server-Timing` of a
-walk that passed print `item=` from an estimate made after it, over the same
-bytes: the static reads once more.
+past one is "not yet" there, not deferred. The arm walks with
+`Engine::verify_scripts_only_with_estimate`, that walk answering a
+`DoorEstimate` from its one static part, and the log line and `Server-Timing` of
+a walk that passed print `item=` from it.
 The pin's 2 MB subject passes the DOOR; through the
 route it is deferred, and the job's run meets the door. That read hydrates
 the body before the work, the item and each input's script memory are judged,

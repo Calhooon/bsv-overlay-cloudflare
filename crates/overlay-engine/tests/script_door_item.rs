@@ -37,6 +37,9 @@ use bsv_rs::script::op::*;
 use bsv_rs::script::Script;
 use bsv_rs::transaction::{Beef, MerklePath, MerklePathLeaf, Transaction};
 
+#[path = "support/door_walk.rs"]
+mod door_walk;
+
 type Hash32 = [u8; 32];
 
 // ── Bodies written byte by byte (as `script_door_fold.rs`) ──────────────
@@ -1715,6 +1718,71 @@ fn item_d_the_static_part_estimates_as_the_walk_charges() {
     // A script the interpreter refuses is not run, so it is not refused here.
     let (body, subject) = body_of(&[], &[OP_RETURN]);
     assert!(engine.door_estimate(&body, &subject).is_ok());
+}
+
+/// THE WALK THAT ANSWERS ITS ITEM FIGURE is `verify_scripts_only`'s: over every
+/// honest spend, the same statistics and the estimate's figure; over a body
+/// past a limb, refused by the interpreter or faulted, the same error.
+#[test]
+fn item_d_the_walk_with_its_estimate_is_the_walk() {
+    let engine = engine();
+    let mut bodies: Vec<(String, Vec<u8>, String)> = honest_walks(&engine)
+        .into_iter()
+        .map(|h| (h.txid.clone(), h.body, h.txid))
+        .collect();
+    let honest = bodies.len();
+    bodies.extend(slow_bodies());
+    let named = |name: &str, (body, subject): (Vec<u8>, String)| (name.to_string(), body, subject);
+    for (lock, limb, _) in past_an_older_limb() {
+        bodies.push(named(&format!("{limb:?}"), body_of(&[OP_1], &lock)));
+    }
+    let era = cat(&[&[OP_HASH160, 20], &[0x11; 20], &[OP_EQUAL]]);
+    bodies.extend([
+        named("the era", body_of(&[OP_1], &era)),
+        named("false", body_of(&[], &[OP_0])),
+        named("an error", body_of(&[], &[OP_RETURN])),
+        named("not push-only", body_of(&[OP_NOP], &[OP_1])),
+        named("a false claim", with_a_false_claim(&[], &[OP_1], 7)),
+        named(
+            "a missing source",
+            beside_a_missing_source(&[OP_DROP, OP_1]),
+        ),
+        named("no BEEF", (vec![0; 9], "00".repeat(32))),
+    ]);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("a runtime");
+    let (mut walked, mut answers) = (0, BTreeSet::new());
+    for (at, (name, body, subject)) in bodies.iter().enumerate() {
+        let verdict = runtime.block_on(engine.verify_scripts_only(body, subject));
+        runtime.block_on(door_walk::the_same_walk(&engine, body, subject, &verdict));
+        match verdict {
+            Ok(_) => walked += usize::from(at < honest),
+            Err(e) => {
+                answers.insert(match e {
+                    EngineError::ScriptWalkOverBudget { limb, .. } => format!("{limb:?}"),
+                    EngineError::ScriptVerificationFailed { .. } => "refused".into(),
+                    EngineError::ScriptWalkInconclusive { .. } => "inconclusive".into(),
+                    EngineError::BeefParseError(_) => "unread".into(),
+                    other => panic!("{name}: {other:?}"),
+                });
+            }
+        }
+    }
+    assert!(walked > 50, "{walked}");
+    let answers: Vec<_> = answers.iter().map(String::as_str).collect();
+    assert_eq!(
+        answers,
+        [
+            "Era",
+            "Item",
+            "Memory",
+            "Work",
+            "inconclusive",
+            "refused",
+            "unread"
+        ]
+    );
 }
 
 /// `body` with one more entry after its first: a small transaction nothing
