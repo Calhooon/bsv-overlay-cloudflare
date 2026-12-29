@@ -325,6 +325,27 @@ pub const COUNTER_SUBMIT_DUPLICATE_IN_FLIGHT: &str = "submit_duplicate_in_flight
 /// class the answer has. One submission can count more than once (at its deferral, and at each run that ends short of
 /// accepted), also when its job later settles accepted: counting high is the safe direction.
 pub const COUNTER_SUBMIT_NOT_ACCEPTED_ON_RECEIPT: &str = "submit_not_accepted_on_receipt_total";
+/// Final 400s (`routes::UNLISTED_FORM_CODE`) of a body holding an unproven transaction of the unlisted form
+/// (`overlay_engine::unlisted_form`, GHSA-hv77-8rpq-h6j9): once a `/submit` answer on either arm, a deferred job's run
+/// or an `/admin/readmit` answer. Beside the submit's reason rows, which count as they did.
+pub const COUNTER_SUBMIT_UNLISTED_FORM_REFUSED: &str = "submit_unlisted_form_refused_total";
+/// The same doors' retryable 503s for one whose merkle path could not be checked (nothing was judged). A deferred job
+/// counts once a run that ends in it.
+pub const COUNTER_SUBMIT_UNLISTED_FORM_NOT_NOW: &str = "submit_unlisted_form_not_now_total";
+
+/// PURE. The counter of an engine error that is one of the unlisted form's two answers; `None` for every other error.
+pub(crate) fn unlisted_form_counter(
+    e: &overlay_engine::engine::EngineError,
+) -> Option<&'static str> {
+    use overlay_engine::unlisted_form::{is_unlisted_form_not_now, is_unlisted_form_refusal};
+    if is_unlisted_form_refusal(e) {
+        Some(COUNTER_SUBMIT_UNLISTED_FORM_REFUSED)
+    } else if is_unlisted_form_not_now(e) {
+        Some(COUNTER_SUBMIT_UNLISTED_FORM_NOT_NOW)
+    } else {
+        None
+    }
+}
 /// Pending fast admissions from stored Reached POST echoes, separate from new accepts.
 pub const COUNTER_SUBMIT_FAST_ADMITTED_ECHO: &str = "submit_fast_admitted_echo_total";
 /// Pending admission classes have disjoint counters.
@@ -1799,6 +1820,9 @@ async fn read_counters(db: &D1Database) -> serde_json::Value {
         COUNTER_SUBMIT_FAST_ADMITTED,
         COUNTER_SUBMIT_DUPLICATE_IN_FLIGHT,
         COUNTER_SUBMIT_NOT_ACCEPTED_ON_RECEIPT,
+        // The unlisted form's two answers, served from 0.
+        COUNTER_SUBMIT_UNLISTED_FORM_REFUSED,
+        COUNTER_SUBMIT_UNLISTED_FORM_NOT_NOW,
         COUNTER_SUBMIT_FAST_ADMITTED_ECHO,
         COUNTER_SUBMIT_PENDING_ADMITTED,
         COUNTER_SUBMIT_PENDING_SEEN_LATCHED,
