@@ -19,12 +19,14 @@ use bsv_rs::transaction::Beef;
 
 /// The subject txid (lowercase hex) by `atomic ?? unique tip ?? sorted-last`.
 pub fn subject_txid_of(beef: &mut Beef) -> Option<String> {
+    // Each name is a hash of the transaction's bytes: asked for once.
+    let txids: Vec<String> = beef
+        .txs
+        .iter()
+        .map(bsv_rs::transaction::BeefTx::txid)
+        .collect();
     if let Some(atomic) = beef.atomic_txid.clone() {
-        if beef
-            .txs
-            .iter()
-            .any(|b| b.txid().eq_ignore_ascii_case(&atomic))
-        {
+        if txids.iter().any(|t| t.eq_ignore_ascii_case(&atomic)) {
             return Some(atomic.to_ascii_lowercase());
         }
     }
@@ -45,8 +47,9 @@ pub fn subject_txid_of(beef: &mut Beef) -> Option<String> {
     let tips: Vec<String> = beef
         .txs
         .iter()
-        .filter(|b| b.tx().is_some())
-        .map(|b| b.txid().to_ascii_lowercase())
+        .zip(&txids)
+        .filter(|(b, _)| b.tx().is_some())
+        .map(|(_, txid)| txid.to_ascii_lowercase())
         .filter(|t| !spent.contains(t))
         .collect();
     if tips.len() == 1 {

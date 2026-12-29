@@ -47,7 +47,7 @@ in `Transaction::verify` (2.1 s in a debug build). Workers wasm is slower
 than native; budget CPU accordingly for big covenant legs. (Since #592 that
 spend is past the submit's work limb at submit: below.)
 
-### The submit's walk takes the door's two limbs (bsv-low #592; the owner's ruling 3a of 2026-10-10)
+### The submit's walk takes the door's limbs (bsv-low #592; the owner's ruling 3a of 2026-10-10)
 
 Until #592 the walk above ran with no memory charge and no work bound:
 219.7 MB natively (217,765,812 measured by the pin) for a valid BEEF whose
@@ -65,9 +65,14 @@ until it dead-lettered.
 **One walker.** `Engine::submit`'s walk (`verify_beef_linear`, every mode but
 `HistoricalTxNoSpv`) and the GASP anchor check (`verify_spv_like_the_reference`)
 now run the DOOR's stream walk (`script_door::walk_trusting`, the function
-`verify_scripts_only` runs) under the engine's `DoorBudget`: the same two limbs
-(64 MiB of work, 48 MiB of memory), the same estimates charged from the bytes
+`verify_scripts_only` runs) under the engine's `DoorBudget`: the same limbs
+(64 MiB of work, 48 MiB of memory, and since lane DOOR-ITEM-LIMB 2^30 of ITEM
+work, `DoorBudget::max_item_work`), the same estimates charged from the bytes
 before anything is parsed or run, the same 128 KB interpreter element limit.
+Of a body the stream reads, every static limb is judged over every input the
+walk can reach BEFORE any script runs and before any fault but a non-push-only
+unlocking script; past more than one, the first in the walk's order is named,
+here, at the gated door and at the anchor alike.
 The walk and `DoorBudget` were already in `overlay-engine` (since #585), so
 nothing moved; the worker's door is unchanged byte for byte. What the submit
 adds after the walk: the roots of the proven transactions it reached, in its
@@ -77,13 +82,13 @@ none). A body with BOTH a refused script and a bad root now names the script
 
 **The budget is configuration.** `EngineBuilder::with_walk_budget` /
 `Engine::set_walk_budget`, `DoorBudget::DEFAULT` unless set (a library
-consumer, Zanaadu, gets 64 MiB / 48 MiB). The worker sets
+consumer, Zanaadu, gets the figures above). The worker sets
 `WORKER_WALK_BUDGET` (`lib.rs`, equal to `DoorBudget::DEFAULT`, under which
 the gated door walks; pinned equal) and the engine hands it to the GASP
 anchor check (`OverlayGASPStorage::with_walk_budget`). A budget is built
 from `DoorBudget::DEFAULT` and its setters (`with_memory_limit`,
 `with_max_work_bytes`, `with_sig_check_floor`, `with_max_memory_bytes`,
-`with_max_proof_nodes`, one per field): `DoorBudget`, `DoorLimb` and
+`with_max_proof_nodes`, `with_max_item_work`, one per field): `DoorBudget`, `DoorLimb` and
 `WalkLimb` are `#[non_exhaustive]`, so outside the engine crate no budget is a
 struct literal and every `match` on a limb carries a wildcard arm (an unknown
 `WalkLimb` is "the walk could not run" and an unknown `DoorLimb` is the door's
@@ -126,9 +131,12 @@ the mode:
   of these very bytes is on record. Used by ONE caller: the queue consumer, for
   a message the broadcast-gated arm's producer marked (`MutationMessage::gated`,
   `"gated":true` on the wire only when set; `queue::replay_breach_policy`). The
-  submit goes on exactly as under `HistoricalTxNoSpv`, reported on
+  submit goes on as under `HistoricalTxNoSpv` once the roots below were
+  checked (a false one refuses it, a header that cannot be read is "not now"
+  even here; past the proof limb nothing was read and none is asked), reported on
   `MutationReport::walk_could_not_run` (`subject_txid`, `at_txid`,
-  `subject_judged`, `limb`: `OverWork`, `OverMemory` or `InterpreterMemory`;
+  `subject_judged`, `limb`: `OverWork`, `OverMemory`, `OverItem`,
+  `InterpreterMemory`, `CoinEra`, or the proof limb's and the link's own;
   `what`), durable, acked, never dead-lettered for the walk's size.
 
 Stated, found by the fold: the gated arm submits, and enqueues its S2 replay,
@@ -143,6 +151,26 @@ an UNGATED submit's fault replay (its own mode), which is now "not now".
 transaction the walk reached and every proven SOURCE an input read before the
 breach (`WalkTrace::proven_sources`, recorded when the input reads its lock),
 once per BUMP; a bad root is the `SpvError` it is on a walk that ran.
+- WHICH ROOTS, past a static limb (no script ran): exactly those a walk IN
+  ORDER asks up to its stop, the first input past the work or the memory limb
+  or the first whose coin's era the door does not judge, that input's own
+  source included; all it reaches when only the item limb is passed
+  (`script_door::OverLimb`). THE EXCEPTION: where that walk refused the body
+  before it asked any root (a missing source, a false proof claim, the value
+  rule, a script the interpreter refuses), or stopped at the interpreter's own memory limit, the limb is the
+  answer and the breach's roots are asked all the same. Asking none would let a
+  submit under the network's word go on over proofs nobody checked.
+- A HEADER THE TRACKER CANNOT READ on this arm is "not now"
+  (`EngineError::WalkCouldNotRun`, 503) at every read, under both policies, and
+  held at the GASP anchor (`AnchorUnavailable`). THIS CHANGED THE ARM'S ANSWER:
+  such a header was the `SpvError` (400) of a false root. A tracker that cannot
+  answer is never a verdict on a body, the answer admits nothing under either
+  policy, and one arm does not answer one outage two ways.
+- THE CLEAN WALK'S OWN ROOTS CHECK IS UNCHANGED: a walk that ran to its end
+  and meets a header that cannot be read is still an `SpvError` (issue 375,
+  open).
+Pins: `--test breach_reads`, and at the anchor
+`an_anchor_past_the_item_limb_asks_the_walks_roots_and_an_unreadable_one_holds`.
 
 **A static refusal is a refusal, never a breach.** An unlocking script that is
 not push-only is refused BEFORE any charge, in the interpreter's own words
@@ -194,8 +222,10 @@ now") at the queue, `/submit`, `/admin/readmit` and the peer crawl (counted INSI
 submit returns, the cron's and `/admin/crawlPeers`' alike, so a crawl the
 cron drops at `PEER_CRAWL_BUDGET_MS` keeps what it finished; they were
 counted after the race and lost with it: the E592 delta lens, NOTE-3), into
-`submit_engine_walk_over_budget_total` (work, interpreter memory) or
-`submit_engine_walk_over_memory_total`; the anchor's hold into
+`submit_engine_walk_over_budget_total` (work, interpreter memory),
+`submit_engine_walk_over_memory_total` or `submit_engine_walk_over_item_total`,
+each the bodies whose FIRST static breach in the walk's order is that limb (the
+gated door's `submit_script_walk_over_*_total` rows by the same rule); the anchor's hold into
 `gasp_anchor_walk_held_total` and `anchor_walk_held_graphs` on both GASP sync
 lines (`TopicSyncResult::anchor_walk_held_graphs`). A clean FALSE from the
 interpreter is the refusal it was; a structural fault is the `SpvError` it

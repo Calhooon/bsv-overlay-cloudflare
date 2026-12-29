@@ -291,10 +291,7 @@ fn e585f_m1_a_chain_of_17000_bare_signature_checks_stops_at_the_work_budget() {
                 what,
                 ..
             }) => {
-                assert!(
-                    subject_judged,
-                    "the subject is the first input the walk ran"
-                );
+                assert!(!subject_judged, "the work is judged before any script runs");
                 assert!(
                     what.starts_with("estimated work ")
                         && what.contains("exceeds the door budget of 67108864"),
@@ -1181,7 +1178,7 @@ const TABLE: &[&str] = &[
     "six sig-less readers, version 1 | REFUSED script verification failed (subject 70c50b8d8a78da8bea0e15ca80d641cf95652944b9e68c36906b7375859e308c): input 5: OP_VER is disabled until Chronicle.",
     "six sig-less readers, version 2 | OK txs=1 inputs=6 bytes=38 hash=1 sig=0 work=131110 judged=true",
     "5 bare signature checks | OK txs=5 inputs=5 bytes=230 hash=0 sig=5 work=327910 judged=true",
-    "1,100 bare signature checks | OVER script walk over budget at 1bde628f079f00365ef5ea90d00a6798c32b669fe26814777fc7712c4a837118 (subject judged: true): estimated work 67155968 bytes exceeds the door budget of 67108864 (input 0 of 1bde628f079f00365ef5ea90d00a6798c32b669fe26814777fc7712c4a837118)",
+    "1,100 bare signature checks | OVER script walk over budget at 1bde628f079f00365ef5ea90d00a6798c32b669fe26814777fc7712c4a837118 (subject judged: false): estimated work 67155968 bytes exceeds the door budget of 67108864 (input 0 of 1bde628f079f00365ef5ea90d00a6798c32b669fe26814777fc7712c4a837118)",
     "2,000 minimal transactions | PARSE BEEF parsing failed: invalid BEEF at byte 8: NoInputs",
     "one BUMP of 2^10 leaves | OK txs=1 inputs=1 bytes=4 hash=0 sig=0 work=4 judged=true",
     "one BUMP of 2^17 leaves | OVER script walk over budget at 57b7478b7f84560e965a831cfb84ad2022982a8e355e76f68d4a6c33cef7bea0 (subject judged: false): estimated memory 50332050 bytes exceeds the door memory budget of 50331648 (the element at byte 5 of the BEEF)",
@@ -1190,7 +1187,9 @@ const TABLE: &[&str] = &[
 /// The SHA-256 of the rows, each followed by a line feed.
 /// Re-frozen on the land onto bsv-rs 0.4.3 (bsv-low #585 land2): one row moved, the 2,000 minimal transactions,
 /// now the door's refusal of a transaction with no input (NL-6e).
-const TABLE_DIGEST: &str = "92b869b234ae19b95315a92ce3ac8f999a32c69786db638ba88993b7cff2ebc4";
+/// Re-frozen by lane DOOR-ITEM-LIMB-FOLD-2: one row moved, the 1,100 bare signature checks, whose work is judged
+/// before any script runs ("subject judged: false").
+const TABLE_DIGEST: &str = "2c6bce97aa777d2d9d81aa4032ea958883e9542b4a39d660cdda8919f2081798";
 
 /// THE PIN (N2). The parity of the door, kept in the tree: a body table with
 /// the door's answer frozen per body, statistics and error text, and the

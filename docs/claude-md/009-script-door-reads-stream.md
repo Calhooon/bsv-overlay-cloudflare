@@ -6,17 +6,30 @@ unproven transaction the subject reaches executed, a proven one trusted as it
 stands, no tracker asked. Its verdicts are unchanged: only the INTERPRETER
 refuses (`ScriptVerificationFailed`, the route's 400 `script-refused`); a
 structural fault is `ScriptWalkInconclusive` and the door's own bound
-`ScriptWalkOverBudget`, and on both the request goes on and the network judges
-(counted, `submit_script_walk_*_total`).
+`ScriptWalkOverBudget`. A structural fault still goes on and the network
+judges; a breach of the door's budget the gated route now answers "not yet"
+(503 `walk-could-not-run`, the request forwards nothing), never a refusal and
+never an admission (the owner's ruling of 2026-11-17, applied to every limb of
+this door on 2026-12-28; until then a work or a memory breach went on to the
+network). Both counted,
+`submit_script_walk_*_total`.
 
 **The rule.** A valid BEEF is never REFUSED for its size or its counts, and
 never left unjudged for a count of the body. Until #585 the door had four
 bounds on the BODY: 64 unproven transactions, 256 inputs per transaction, 512
 KB per transaction (`DoorBudget`), and the parse's own (`beef_limits::parse_beef`,
 `ENGINE_BEEF_LIMITS`). All four are gone from the door. What it has is a
-BUDGET of two limbs, each estimated from the bytes before it is spent, each a
-breach that is "the network judges" and never a refusal. `script_door.rs`
-reads the bytes the caller holds three times:
+BUDGET of limbs, each estimated from the bytes before it is spent, each a
+breach the gated route answers "not yet" (the request forwards nothing: not
+broadcast, not admitted, not queued), never a refusal and never an admission
+(the ruling above; `DoorBudget::max_item_work`'s doc states the served
+answer). The static pass that judges the limbs over every reachable input names
+the FIRST one passed in the walk's order, and each `submit_script_walk_over_*`
+row counts the bodies whose first breach is its limb. The gated door stops at
+that breach; the pass that learns which roots a walk in order asks reads on past
+the item limb only where roots are asked or computed (a submit's own walk, the
+GASP anchor), and there reads each lock once (`script_door::Source`).
+`script_door.rs` reads the bytes the caller holds three times:
 
 0. THE SIZING (`stream_sizing::estimate`): the frame's lengths and counts,
    with no allocation and no hash, give what the next two reads will hold.
@@ -86,8 +99,8 @@ What the floor changes for a body under the old bounds (the frozen table, 13
 of its 39 rows): the `work` figure of every walked input with a signature
 check; and a CHECKMULTISIG whose key count is a COMPUTED value, which was
 charged the most keys the element limit admits (3,971) at its transaction's
-bytes and run, is now 260 MB by the estimate and never run at the door (the
-network judges). That closes one of `DoorBudget`'s three open residuals.
+bytes and run, is now 260 MB by the estimate and never run at the door (the gated
+route answers "not yet"). That closes one of `DoorBudget`'s three open residuals.
 
 **The memory limb** (`DoorBudget::max_memory_bytes`, 48 MiB; the lens's
 E585-D12-L3). What the door holds beside the body follows the body's element
@@ -108,7 +121,7 @@ buckets at the fullest load, native sizes): the pin holds the measured peak
 under the estimate for six shapes, 1.3 to 5.3 times over. A breach is
 `ScriptWalkOverBudget { limb: DoorLimb::Memory }`, counted
 `submit_script_walk_over_memory_total`, the stream never opened (the call
-holds 250 bytes on both lens bodies), the network judges.
+holds 250 bytes on both lens bodies), the gated route "not yet".
 
 **The scripts' parse is the limb's too** (the delta lens's E585-D12-DELTA-M1).
 bsv-rs cuts a script into one 32 byte `ScriptChunk` per chunk (natively; 16
@@ -146,7 +159,8 @@ once, the interpreter's raw copies of the unlocking script among its 4 bytes a
 byte); the scripts' charge is the EXPANSION of one input past those bytes,
 held while it runs. `WalkStats::memory_bytes` is the frame's plus the largest
 input's charge. What it costs a valid BEEF: an input whose two scripts are
-about 96,000 opcodes (or a 1 MB `OP_NOP` lock) is left to the network; data
+about 96,000 opcodes (or a 1 MB `OP_NOP` lock) is left unwalked, the gated
+route "not yet"; data
 pushes are 8 bytes a byte (a 1 MB push is 8 MB); LOW's covenant leg (6,608
 script bytes) is charged 1,282,178 in all, 2.55 % of the limb.
 
@@ -187,32 +201,35 @@ what `d6d2774` answered that the stream does not: a BEEF cut short is
 Truncated { needed: 25 }`), and limit (3) below.
 
 Limits, stated. (1) The door is reached through the gated route, whose own
-steps stand BEFORE it and are not this door's. (Since lane INTAKE-BOUND the
-route reads the PROOF limb before any of them: a body whose BUMPs carry more
-nodes than `DoorBudget::max_proof_nodes` is not parsed at all, answered 413;
-"The proof limb" below. What follows still holds for a body's transactions
-and for the BUMP nodes under the limb, which each of those parses reads
-again.) Since NL-6 the route caps no
-request and its parses (`ef::missing_source_txids`, the subject's log line,
-`ef::beef_to_ef_batch`: `beef_limits::parse_beef`, the streaming door, then a
-HYDRATED `Beef`; `EF_BEEF_LIMITS` is a name only, no count or size is
-compared) refuse invalid bytes only (since bsv-rs 0.4.2 / 0.4.3 a transaction
+steps stand BEFORE it and are not this door's. At its entry the route reads
+two limbs from the frame, nothing parsed: the PROOF limb (a body whose BUMPs
+carry more nodes than `DoorBudget::max_proof_nodes` is answered 413; "The
+proof limb" below), then the frame's MEMORY limb
+(`DoorBudget::frame_memory_stop`, 503 `walk-could-not-run`). What follows
+holds for a body inside both. Since NL-6 the route caps no
+request and its ONE read of the body (`ef::GatedRead::of`; one more where a
+missing source was fetched and merged: `beef_limits::parse_beef`, the
+streaming door, then a HYDRATED `Beef`; `EF_BEEF_LIMITS` is a name only, no
+count or size is compared) refuses invalid bytes only (since bsv-rs 0.4.2 / 0.4.3 a transaction
 with no input or no output among them); then the route's EF work budget
 (`ef_deferred.rs` `IN_REQUEST_SUBJECT_EF_BYTES` 256 KiB,
 `IN_REQUEST_BATCH_EF_BYTES` 2 MiB): past it NL-6c DEFERS the work (202 and a
 poll, the job run by the queue consumer through the same arm, the door
-included), never a 429. The pin's 2 MB subject passes the DOOR; through the
-route it is deferred, and the job's run meets the door. Those parses hydrate the body before the door's limb is read, and
-nothing but the isolate bounds them (the land lens E585-LAND-M1, measured
-natively, release, on `7730e20`: a 9,900,010 byte body of 900,000 minimal
+included), never a 429, once the door's static limbs were read
+(`Engine::door_estimate`): a body past one is "not yet" there, not deferred.
+The pin's 2 MB subject passes the DOOR; through the
+route it is deferred, and the job's run meets the door. That read hydrates
+the body before the work, the item and each input's script memory are judged,
+and the two entry limbs and the isolate are all that bound it. Before the
+entry's memory limb and the one read, the isolate alone did (the land lens
+E585-LAND-M1, measured natively, release, on `7730e20`: a 9,900,010 byte body of 900,000 minimal
 transactions peaked at 1,427,616,056 bytes in the route's parse and EF
 conversion; since bsv-rs 0.4.2 the route's parse refuses that body at its
 first element, `NoInputs`; a body of as many VALID transactions was not
 measured through the route; the wide BUMP, 2^18 leaves in 9,830,056 bytes, 190,320,572
-in each of its three parses, then the door stops at its memory limb in 250
-bytes; on wasm32 both die in the route, the platform's error; identical on
-`7730e20`, NL-6's, the stack-lean captain's NL-6c): the door's memory limb
-bounds the door, not the route. (2) The body is the caller's
+in each of its three parses, then the door stopped at its memory limb in 250
+bytes; both bodies are past the frame's memory limb, so the entry now stops
+them unparsed). (2) The body is the caller's
 `&[u8]`: the door adds one element and the index beside it, it does not make
 the route stream its request. (3) A body the stream refuses for its bytes
 (trailing bytes, a BUMP whose nodes disagree, a BUMP leaf flag or a V2 format
@@ -226,12 +243,14 @@ parse. (4) A
 transaction's length is its raw bytes (it was the SDK's re-serialization: the
 same for canonical varints), and a script is the raw bytes (it was the SDK's
 parse written back). (5) wasm32 was not measured: neither the time of 1,024
-verifications nor the heap under the 48 MiB. (6) The open residuals of the
-work estimate are as before and bounded by the body alone: bignum rounds,
-`OP_NUM2BIN`'s allocation, and an opcode that copies an element (`OP_DUP`,
-`OP_CAT`, `OP_PICK`: charged its one script byte, up to 128 KB copied; the
-lens's N7). (7) The memory estimate is conservative, so a valid BEEF can be
-left to the network that would have fitted: the walk's own tables are charged
+verifications nor the heap under the 48 MiB. (6) The WORK
+estimate still charges its one script byte to a bignum round, to
+`OP_NUM2BIN`'s allocation and to an opcode that copies an element (`OP_DUP`,
+`OP_CAT`, `OP_PICK`; the lens's N7); since lane DOOR-ITEM-LIMB the ITEM limb
+charges each of them by the bytes it can touch (`DoorBudget::max_item_work`,
+`item_census.rs`), so they are no longer bounded by the body alone. (7) The memory estimate is conservative, so a valid BEEF that
+would have fitted can be answered "not yet" at the gated door (present it
+proven, after its block): the walk's own tables are charged
 to every transaction though only a walked one pays them, so 10 MB of
 one-input, one-output transactions under about 113 bytes each is past the
 limb. (8) The sizing read
