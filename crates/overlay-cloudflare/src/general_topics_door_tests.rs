@@ -155,13 +155,17 @@ async fn hold(topic: &str, what: &str, tx: &Transaction, holds: Holds) {
         (holds.unproven_txs, holds.inputs),
         "{topic}, {what}: every unproven transaction and input is run"
     );
+    let item_work = engine
+        .door_estimate(&beef, &tx.id())
+        .expect("walked, so inside every static limb")
+        .item_work;
     let proof = budget.proof_limb(&beef).expect("inside the proof limb");
     assert!(proof.read, "{topic}, {what}: the frame is read to its end");
 
     let limbs = [
         ("work", stats.work_bytes, budget.max_work_bytes),
         ("memory", stats.memory_bytes, budget.max_memory_bytes),
-        ("item", stats.item_work, budget.max_item_work),
+        ("item", item_work, budget.max_item_work),
         ("proof", proof.nodes, budget.max_proof_nodes),
     ];
     let shares: Vec<String> = limbs
