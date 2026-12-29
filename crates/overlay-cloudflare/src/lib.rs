@@ -2889,6 +2889,8 @@ mod beef_door_replay;
 #[cfg(test)]
 mod door_item_tests;
 #[cfg(test)]
+mod general_topics_door_tests;
+#[cfg(test)]
 mod intake_bound_tests;
 
 // bsv-low #585 (E585-land): the stored-rows reader, a native test-only tool
