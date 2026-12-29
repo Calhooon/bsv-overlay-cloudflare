@@ -73,7 +73,7 @@ use bsv_rs::primitives::bsv::sighash::{TxInput, TxOutput};
 use bsv_rs::script::{LockingScript, Script, Spend, SpendParams, UnlockingScript};
 use bsv_rs::transaction::beef_stream::{display_hex, BeefStream, Element, Hash32};
 
-use crate::engine::{script_census, DoorBudget, DoorLimb, EngineError, WalkStats};
+use crate::engine::{script_census, DoorBudget, DoorEstimate, DoorLimb, EngineError, WalkStats};
 use crate::item_census::{digest_charge, item_charge, ItemCensus, WorkCounts};
 use crate::stream_sizing::{self, Admission, StreamCharges, StreamEstimate};
 
@@ -1001,7 +1001,7 @@ struct StaticPart {
     trusted: HashSet<Hash32>,
     /// Every limb's estimate over the inputs the walk can reach, each inside
     /// its limb.
-    estimate: WalkStats,
+    estimate: DoorEstimate,
 }
 
 /// The words of a FRAME past the memory limb; `None`: inside it.
@@ -1190,7 +1190,7 @@ pub(crate) fn estimate(
     beef_bytes: &[u8],
     subject_txid: &str,
     budget: DoorBudget,
-) -> Result<WalkStats, EngineError> {
+) -> Result<DoorEstimate, EngineError> {
     static_part(beef_bytes, subject_txid, budget, &HashSet::new(), None).map(|read| read.estimate)
 }
 
@@ -1211,7 +1211,7 @@ pub(crate) fn walk_trusting(
         index,
         subject,
         trusted: mut seen,
-        estimate,
+        ..
     } = static_part(
         beef_bytes,
         subject_txid,
@@ -1221,7 +1221,6 @@ pub(crate) fn walk_trusting(
     )?;
     let mut stats = WalkStats {
         memory_bytes: frame_bytes,
-        item_work: estimate.item_work,
         ..WalkStats::default()
     };
 
@@ -1822,7 +1821,7 @@ fn reachable_estimate(
     budget: DoorBudget,
     frame_bytes: u64,
     roots: bool,
-) -> Result<WalkStats, OverLimb> {
+) -> Result<DoorEstimate, OverLimb> {
     let mut work = 0u64;
     let mut estimate = Estimate {
         stats: WalkStats {
@@ -1951,8 +1950,10 @@ fn reachable_estimate(
             proven_sources,
         });
     }
-    estimate.stats.item_work = work;
-    Ok(estimate.stats)
+    Ok(DoorEstimate {
+        stats: estimate.stats,
+        item_work: work,
+    })
 }
 
 #[cfg(test)]
@@ -2156,7 +2157,7 @@ mod tests {
                 other => panic!("{name}: {other:?}"),
             };
             let budget = DoorBudget::DEFAULT;
-            let read = charged(|| past(estimate(&body, &subject, budget)));
+            let read = charged(|| past(estimate(&body, &subject, budget).map(|read| read.stats)));
             assert_eq!(read, (1, 1), "{name}: the estimate before a deferral");
             let read = charged(|| past(walk(&body, &subject, budget)));
             assert_eq!(read, (1, 1), "{name}: the gated door's walk");

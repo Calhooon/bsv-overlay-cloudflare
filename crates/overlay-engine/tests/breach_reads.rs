@@ -387,7 +387,8 @@ fn gated(body: &[u8]) -> [Option<&'static str>; 2] {
         .build()
         .expect("a runtime")
         .block_on(engine.verify_scripts_only(body, &subject));
-    [walked, engine.door_estimate(body, &subject)].map(|answer| match answer {
+    let estimated = engine.door_estimate(body, &subject).map(|read| read.stats);
+    [walked, estimated].map(|answer| match answer {
         Err(EngineError::ScriptWalkOverBudget { limb, .. }) => match limb {
             DoorLimb::Item => Some("over_item"),
             DoorLimb::Work => Some("over_work"),

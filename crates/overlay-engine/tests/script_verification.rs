@@ -1409,7 +1409,7 @@ async fn emit_lane_script_fixtures() {
 // whether the SUBJECT was judged before it.
 // ============================================================================
 
-use bsv_overlay_engine::engine::{DoorBudget, WalkStats};
+use bsv_overlay_engine::engine::{DoorBudget, DoorEstimate, WalkStats};
 
 /// `<n × OP_SHA256> OP_DROP OP_TRUE`, unlocked by any push: VALID under the
 /// reference walk, and its static work estimate is n × the element limit.
@@ -1901,7 +1901,7 @@ async fn door_low_shapes_sit_under_a_quarter_of_the_work_budget() {
 /// covenant need not re-verify against the JOIN's outpoint; the item census
 /// reads the same real scripts either way. What
 /// each is held to is the pins' below.
-async fn low_second_acts() -> Vec<(&'static str, WalkStats)> {
+async fn low_second_acts() -> Vec<(&'static str, DoorEstimate)> {
     const HOPS: usize = 40;
     let engine = engine(None);
     let key = PrivateKey::from_hex(&"11".repeat(32)).expect("a fixed key");
@@ -1959,7 +1959,7 @@ async fn low_second_acts() -> Vec<(&'static str, WalkStats)> {
             spend.outputs.push(out.clone());
         }
         let beef = spend.to_beef(false).expect("the second act's BEEF");
-        let stats = engine
+        let read = engine
             .door_estimate(&beef, &spend.id())
             .expect("the static pass runs over the second act");
         println!(
@@ -1967,14 +1967,14 @@ async fn low_second_acts() -> Vec<(&'static str, WalkStats)> {
              budget, work {} = {:.2} % of its budget, memory {} = {:.2} % of its limb (two seats, \
              {HOPS} hops each)",
             beef.len(),
-            stats.item_work,
-            stats.item_work as f64 * 100.0 / DoorBudget::DEFAULT.max_item_work as f64,
-            stats.work_bytes,
-            stats.work_bytes as f64 * 100.0 / DoorBudget::DEFAULT.max_work_bytes as f64,
-            stats.memory_bytes,
-            stats.memory_bytes as f64 * 100.0 / DoorBudget::DEFAULT.max_memory_bytes as f64,
+            read.item_work,
+            read.item_work as f64 * 100.0 / DoorBudget::DEFAULT.max_item_work as f64,
+            read.stats.work_bytes,
+            read.stats.work_bytes as f64 * 100.0 / DoorBudget::DEFAULT.max_work_bytes as f64,
+            read.stats.memory_bytes,
+            read.stats.memory_bytes as f64 * 100.0 / DoorBudget::DEFAULT.max_memory_bytes as f64,
         );
-        rows.push((name, stats));
+        rows.push((name, read));
     }
     rows
 }
@@ -1984,12 +1984,12 @@ async fn low_second_acts() -> Vec<(&'static str, WalkStats)> {
 #[tokio::test]
 async fn door_low_second_acts_sit_under_a_quarter_of_the_item_budget() {
     let limit = DoorBudget::DEFAULT.max_item_work;
-    for (name, stats) in low_second_acts().await {
+    for (name, read) in low_second_acts().await {
         assert!(
-            stats.item_work < limit / 4,
+            read.item_work < limit / 4,
             "{name} is charged {} of an item budget of {limit}: STOP and report the figure, do \
              not widen the margin",
-            stats.item_work,
+            read.item_work,
         );
     }
 }
@@ -2000,12 +2000,12 @@ async fn door_low_second_acts_sit_under_a_quarter_of_the_item_budget() {
 #[tokio::test]
 async fn door_low_second_acts_sit_under_half_of_the_work_budget() {
     let limit = DoorBudget::DEFAULT.max_work_bytes;
-    for (name, stats) in low_second_acts().await {
+    for (name, read) in low_second_acts().await {
         assert!(
-            stats.work_bytes < limit / 2,
+            read.stats.work_bytes < limit / 2,
             "{name} is charged {} of a work budget of {limit}: STOP and report the figure, do \
              not widen the margin",
-            stats.work_bytes,
+            read.stats.work_bytes,
         );
     }
 }

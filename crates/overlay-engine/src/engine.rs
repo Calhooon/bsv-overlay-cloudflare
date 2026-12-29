@@ -1152,13 +1152,24 @@ pub struct WalkStats {
     /// before the stream was opened, plus the largest charge of one walked
     /// input's scripts, made before they were parsed.
     pub memory_bytes: u64,
-    /// The item estimate charged against the budget
-    /// ([`DoorBudget::max_item_work`]), made over every reachable input
-    /// before the walk.
-    pub item_work: u64,
     /// Whether the SUBJECT's own inputs were all executed (an ancestor may
     /// still have faulted afterwards).
     pub subject_judged: bool,
+}
+
+/// What [`Engine::door_estimate`] answers for a body inside every limb: what
+/// a walk of it would be charged, read from its bytes with no script run.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DoorEstimate {
+    /// The counts and the charges under the work and the memory limb, as a
+    /// walk to the end would report them. Nothing was executed, so
+    /// `unproven_txs` and `inputs_executed` are 0 and `subject_judged` is
+    /// `false`.
+    pub stats: WalkStats,
+    /// The item estimate charged against the budget
+    /// ([`DoorBudget::max_item_work`]), made over every reachable input.
+    pub item_work: u64,
 }
 
 /// Static opcode census of one input's scripts: (bytes, hash ops, sig ops).
@@ -1694,8 +1705,9 @@ impl Engine {
     }
 
     /// The STATIC part of [`Engine::verify_scripts_only`], no script run: what
-    /// the walk would be charged under every limb of the budget (its counts,
-    /// `work_bytes`, `memory_bytes`, `item_work`; nothing executed), or the
+    /// the walk would be charged under every limb of the budget
+    /// ([`DoorEstimate`]: its counts, `work_bytes` and `memory_bytes` in
+    /// `stats`, and `item_work`; nothing executed), or the
     /// answer the bytes alone give ([`EngineError::ScriptWalkOverBudget`] with
     /// the limb passed). For a caller about to put a body at rest for a later
     /// walk: past a limb the walk does not run, so it is answered now.
@@ -1712,7 +1724,7 @@ impl Engine {
         &self,
         beef_bytes: &[u8],
         subject_txid: &str,
-    ) -> Result<WalkStats, EngineError> {
+    ) -> Result<DoorEstimate, EngineError> {
         crate::script_door::estimate(beef_bytes, subject_txid, self.walk_budget)
     }
 
