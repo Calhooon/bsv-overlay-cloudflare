@@ -284,6 +284,12 @@ fn item_w_the_route_returns_before_any_deferral_or_broadcast() {
     for arm in [&parts[first..early], &parts[door..late]] {
         assert!(arm.contains("counters.reason(SubmitReason::WalkCouldNotRun);"));
     }
+    // A walk that passed prints the item figure of the estimate over the same
+    // bytes, its own statistics naming none.
+    let passed = &parts[late..at("door walk PASSED for {subject_txid}")];
+    assert!(passed.contains(".door_estimate(&gated_beef, &subject_txid)"));
+    assert!(passed.contains("read.item_work.to_string()"));
+    assert!(passed.contains("sig={} work={} item={item}\","));
     // The first is asked of a body about to be deferred, where the door runs.
     let budget = at("WorkBudget::InRequest && !work.fits_request() {");
     assert!(budget < first && first - budget < 900);
@@ -390,7 +396,10 @@ fn item_w_nothing_hides_the_work_or_the_memory_limb_on_either_road() {
                 .unwrap()
                 .block_on(engine.verify_scripts_only(&body, &txid));
             for (road, verdict) in [
-                ("deferred", engine.door_estimate(&body, &txid)),
+                (
+                    "deferred",
+                    engine.door_estimate(&body, &txid).map(|read| read.stats),
+                ),
                 ("in the request", walk),
             ] {
                 let stop = crate::routes::gated_not_yet(&verdict, &txid)

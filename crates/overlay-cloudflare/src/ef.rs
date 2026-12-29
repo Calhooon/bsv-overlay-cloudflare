@@ -384,12 +384,12 @@ fn missing_sources(subject: &Transaction, beef: &Beef, txids: &[String]) -> Vec<
 
 /// PURE (F-D): merge courier-served raw transactions into the BEEF, each
 /// VERIFIED by hash against the txid it was fetched for (a courier byte that
-/// does not hash to its txid is dropped, never merged). `paths`: the merkle
-/// path (hex) of each of them that has one, by the same txid, its root already
-/// accepted by the caller's header source; every other is merged with none.
-/// Returns the re-serialized BEEF; a BEEF that does not parse, or a batch with
-/// nothing verified, comes back byte-identical.
-pub fn merge_raw_sources(
+/// does not hash to its txid is dropped, never merged), with their merkle
+/// paths. `paths`: the path (hex) of each source that has one, by the same
+/// txid, its root already accepted by the caller's header source; every other
+/// is merged with none. Returns the re-serialized BEEF; a BEEF that does not
+/// parse, or a batch with nothing verified, comes back byte-identical.
+pub fn merge_raw_sources_with_paths(
     beef_bytes: &[u8],
     raws: &[(String, String)],
     paths: &[(String, String)],
@@ -427,6 +427,12 @@ pub fn merge_raw_sources(
         return beef_bytes.to_vec();
     }
     beef.to_binary()
+}
+
+/// PURE (F-D): [`merge_raw_sources_with_paths`] given no path: every source it
+/// merges is a proofless ancestor.
+pub fn merge_raw_sources(beef_bytes: &[u8], raws: &[(String, String)]) -> Vec<u8> {
+    merge_raw_sources_with_paths(beef_bytes, raws, &[])
 }
 
 /// Strip the SUBJECT's (submitter-supplied, NEVER-validated) bump from a
@@ -562,16 +568,16 @@ mod tests {
             .find(|(id, _)| missing.contains(id))
             .expect("the parent fixture covers one of the missing sources");
         // an impostor raw under the parent's txid is dropped: byte-identical, still missing
-        let untouched = merge_raw_sources(&bytes, &[(parent_txid.clone(), subject.to_hex())], &[]);
+        let untouched = merge_raw_sources(&bytes, &[(parent_txid.clone(), subject.to_hex())]);
         assert_eq!(untouched, bytes);
         assert!(missing_source_txids(&untouched).contains(&parent_txid));
         // the real raw completes that parent
-        let completed = merge_raw_sources(&bytes, &[(parent_txid.clone(), parent_raw_hex)], &[]);
+        let completed = merge_raw_sources(&bytes, &[(parent_txid.clone(), parent_raw_hex)]);
         assert!(completed.len() > bytes.len());
         assert!(!missing_source_txids(&completed).contains(&parent_txid));
         // a garbage BEEF lists nothing and merges nothing
         assert!(missing_source_txids(b"nope").is_empty());
-        assert_eq!(merge_raw_sources(b"nope", &[], &[]), b"nope".to_vec());
+        assert_eq!(merge_raw_sources(b"nope", &[]), b"nope".to_vec());
     }
 
     // Real mainnet transaction pair (subject + funding parent), committed raw
