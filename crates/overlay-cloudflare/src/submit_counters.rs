@@ -170,6 +170,14 @@ impl SubmitCounters {
         }
     }
 
+    /// The request or run is answered with this engine error: one of the unlisted form's two answers counts in its own
+    /// row (`ops::unlisted_form_counter`), any other error in none. The reason is named beside it, as for every error.
+    pub(crate) fn unlisted_form(&self, error: &overlay_engine::engine::EngineError) {
+        if let Some(name) = crate::ops::unlisted_form_counter(error) {
+            self.bump(name, 1);
+        }
+    }
+
     /// The gated ladder's outcome, and whether a second broadcaster's answer in it was a receipt. An accept, pending
     /// or not, clears the note: a later fault of that request is not the receipt's.
     pub(crate) fn ladder_ended(

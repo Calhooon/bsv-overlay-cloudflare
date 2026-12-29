@@ -741,3 +741,195 @@ fn form_w1_e_the_route_asks_before_each_read() {
     assert!(!parts.contains("strip_subject_bump("));
     assert_eq!(parts.matches("mined_claim_body(").count(), 1);
 }
+
+const REFUSED_TOTAL: &str = "submit_unlisted_form_refused_total";
+const NOT_NOW_TOTAL: &str = "submit_unlisted_form_not_now_total";
+
+/// What one request (or a deferred job's `run`) that is answered with `error` counts, by the calls the route makes: at
+/// the gated arm's stop, or (`engine`) where the engine's own submit ended in it; and its end.
+fn counted(
+    error: &EngineError,
+    engine: bool,
+    run: bool,
+) -> std::collections::BTreeMap<String, u64> {
+    let counters = SubmitCounters::new();
+    counters.reason(SubmitReason::engine(error));
+    if engine {
+        counted_failure(error, &counters);
+    } else {
+        counters.unlisted_form(error);
+    }
+    let status = engine_error_answer(error, "words").status;
+    if run {
+        counters.finish_run(status)
+    } else {
+        counters.finish_answer(status)
+    }
+    .take_deltas()
+}
+
+/// Each answer of the form moves its own counter by exactly one, at the gated arm's question (the submitted body and
+/// the completed one) and at the engine's own submit (the ungated arm), in a request and in a deferred job's run,
+/// beside the status and reason rows a request counted before.
+#[tokio::test]
+async fn form_w5_a_each_answer_moves_its_own_counter_by_one() {
+    async fn ungated(h: &Host, tagged: &TaggedBEEF, mode: SubmitMode) -> EngineError {
+        let answer = h.engine.submit_with_report(tagged, mode).await;
+        answer.expect_err("stopped by the engine")
+    }
+    let of_each = |errors: &[EngineError], own: &str, status: &str, reason: &str| {
+        for e in errors {
+            let expected = [own, status, reason].map(|name| (name.to_string(), 1));
+            for engine in [false, true] {
+                assert_eq!(counted(e, engine, false), expected.clone().into(), "{e}");
+                let run = counted(e, engine, true);
+                assert_eq!(run, [(own.to_string(), 1)].into(), "{e}");
+            }
+        }
+    };
+    const UNGATED: [SubmitMode; 2] = [SubmitMode::CurrentTx, SubmitMode::HistoricalTx];
+
+    let mut refused = Vec::new();
+    for (tagged, _) in refused_bodies(&[0x51]) {
+        let h = host(false);
+        let stop = form_first(&h.engine, &tagged.beef, || ()).await;
+        refused.push(stop.expect_err("stopped at the gated arm").error);
+        for mode in UNGATED {
+            refused.push(ungated(&h, &tagged, mode).await);
+        }
+    }
+    let source = spend(&funding().id(), &[&UNLISTED_FORM_PREFIX, &[0x51]]);
+    let fetched = [(source.id(), hex::encode(source.to_binary()))];
+    let child = body(&[(&spend(&source.id(), &[&[0x51]]), None)]);
+    let h = host(false);
+    let none = SourcePaths::default();
+    let stop = completed_first(&h.engine, &child.beef, &fetched, &none).await;
+    refused.push(stop.err().expect("the completed body").error);
+    of_each(
+        &refused,
+        REFUSED_TOTAL,
+        "submit_answer_400_total",
+        "submit_answer_reason_invalid_proof_total",
+    );
+
+    // The chain tracker does not answer, or the ladder does not for a fetched source.
+    let mut not_now = Vec::new();
+    let form = spend(&funding().id(), &[&UNLISTED_FORM_PREFIX]);
+    let (h, tagged) = (host(true), body(&[(&form, Some(H))]));
+    let stop = form_first(&h.engine, &tagged.beef, || ()).await;
+    not_now.push(stop.expect_err("stopped at the gated arm").error);
+    for mode in UNGATED {
+        not_now.push(ungated(&h, &tagged, mode).await);
+    }
+    let silent = SourcePaths {
+        silent: vec![(source.id(), "no answer".into())],
+        ..SourcePaths::default()
+    };
+    let stop = completed_first(&host(false).engine, &child.beef, &fetched, &silent).await;
+    not_now.push(stop.err().expect("the completed body").error);
+    of_each(
+        &not_now,
+        NOT_NOW_TOTAL,
+        "submit_answer_503_total",
+        "submit_answer_reason_walk_could_not_run_total",
+    );
+}
+
+/// An ordinary body moves neither, whether it goes on, its root is refused or the chain tracker is silent.
+#[tokio::test]
+async fn form_w5_b_an_ordinary_body_moves_neither() {
+    let plain = spend(&funding().id(), &[&[0x51]]);
+    let mut stopped = 0;
+    for (silent, height) in [(false, H), (false, REFUSED), (true, H)] {
+        let (h, tagged) = (host(silent), body(&[(&plain, Some(height))]));
+        assert!(form_first(&h.engine, &tagged.beef, || ()).await.is_ok());
+        let answer = h
+            .engine
+            .submit_with_report(&tagged, SubmitMode::HistoricalTx);
+        if let Err(e) = answer.await {
+            stopped += 1;
+            for (engine, run) in [(false, false), (false, true), (true, false), (true, true)] {
+                let counts = counted(&e, engine, run);
+                assert!(!counts.keys().any(|name| name.contains("unlisted_form")));
+            }
+            let line = counted_failure(&e, &SubmitCounters::new());
+            assert_eq!(line, engine_error_status(&e).to_string());
+        }
+    }
+    assert_eq!(stopped, 2, "the refused root and the silent tracker");
+}
+
+/// The "(submit failed)" line carries the engine's words for the form, bounded.
+#[tokio::test]
+async fn form_w5_c_the_submit_failed_line_says_what_stopped_it() {
+    let h = host(false);
+    for (tagged, txid) in refused_bodies(&[0x51]) {
+        let answer = h
+            .engine
+            .submit_with_report(&tagged, SubmitMode::HistoricalTx);
+        let e = answer.await.expect_err("refused");
+        let line = counted_failure(&e, &SubmitCounters::new());
+        assert_eq!(line, format!("400: {e}"));
+        assert!(line.contains(&txid) && line.contains("not proven here"));
+    }
+    let why = "x".repeat(2 * FAILED_WORDS_MAX);
+    let txid = "ab".repeat(32);
+    let long = overlay_engine::unlisted_form::FormAnswer::TrackerFault { txid, why };
+    let long = long.into_submit().expect_err("not now");
+    let line = counted_failure(&long, &SubmitCounters::new());
+    assert_eq!(line.chars().count(), "503: ".len() + FAILED_WORDS_MAX);
+}
+
+/// The wiring, from the source: every place that answers one counts it once (the gated arm's stop, the engine's
+/// refusal in `submit_parts`, `/admin/readmit`), the engine arm's line carries its words, and both names are served
+/// at 0.
+#[test]
+fn form_w5_d_every_answer_of_the_form_is_counted_where_it_is_made() {
+    let src = include_str!("routes.rs");
+    let prod = &src[..src.find("#[cfg(test)]").unwrap()];
+    let function = |head: &str| {
+        let body = &prod[prod.find(head).unwrap()..];
+        &body[..body.find("\n}\n").unwrap()]
+    };
+    let stop = function("fn form_stop_answer(");
+    let parts = function("async fn submit_parts(");
+    let failed = &parts[..parts.find("return engine_error_answer(&e,").unwrap()];
+    let failed = &failed[failed.rfind("Err(e) => {").unwrap()..];
+    let readmit = &prod[..prod.find("(resubmit: {e})").unwrap()];
+    let readmit = &readmit[readmit.rfind("Err(e) => {").unwrap()..];
+    for (arm, count) in [
+        (stop, "counters.unlisted_form(&stop.error);"),
+        (failed, "let status = counted_failure(&e, counters);"),
+        (readmit, "crate::ops::unlisted_form_counter(&e), env.d1("),
+        (readmit, "crate::ops::bump_counter(&db, name, 1).await;"),
+        (failed, "(submit failed)\", status);"),
+    ] {
+        assert_eq!(arm.matches(count).count(), 1, "{count}");
+    }
+    assert_eq!(prod.matches("counters.unlisted_form(").count(), 2);
+    assert_eq!(prod.matches("counted_failure(&").count(), 1);
+    assert_eq!(
+        prod.matches("engine_error_answer(&").count(),
+        3,
+        "the three places above"
+    );
+
+    let ops = include_str!("ops.rs");
+    let read = &ops[ops.find("async fn read_counters(").unwrap()..];
+    let seeded = &read[..read.find("obj[name] = json!(0);").unwrap()];
+    for (name, constant, served) in [
+        (
+            REFUSED_TOTAL,
+            "COUNTER_SUBMIT_UNLISTED_FORM_REFUSED,",
+            crate::ops::COUNTER_SUBMIT_UNLISTED_FORM_REFUSED,
+        ),
+        (
+            NOT_NOW_TOTAL,
+            "COUNTER_SUBMIT_UNLISTED_FORM_NOT_NOW,",
+            crate::ops::COUNTER_SUBMIT_UNLISTED_FORM_NOT_NOW,
+        ),
+    ] {
+        assert!(seeded.contains(constant), "{constant}");
+        assert_eq!(served, name);
+    }
+}
