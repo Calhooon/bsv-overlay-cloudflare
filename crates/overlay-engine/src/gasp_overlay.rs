@@ -37,13 +37,13 @@ use crate::beef_limits;
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use bsv_rs::transaction::{Beef, ChainTracker, ChainTrackerError, MerklePath, Transaction};
+use bsv_rs::transaction::{Beef, ChainTracker, MerklePath, Transaction};
 use tracing::{debug, error, warn};
 
+use crate::engine::FaultNotingTracker;
 use crate::gasp::{GASPError, GASPStorage};
 use crate::storage::Storage;
 use crate::topic_manager::TopicManager;
@@ -126,7 +126,7 @@ pub struct OverlayGASPStorage<'a> {
     /// anchor check obeys the same switch as `Engine::submit`. Default `true`.
     verify_scripts: bool,
     /// [`crate::engine::Engine::set_walk_budget`], handed over so the anchor
-    /// check's script walk runs under the same two limbs as `Engine::submit`
+    /// check's script walk runs under the same limbs as `Engine::submit`
     /// (bsv-low #592). Default [`crate::engine::DoorBudget::DEFAULT`].
     walk_budget: crate::engine::DoorBudget,
     /// The peer this instance syncs from: the key of its deferred graphs
@@ -147,40 +147,6 @@ struct AnchoredGraph {
     strict_beef: bool,
     order: Vec<String>,
     assembly: GraphAssembly,
-}
-
-/// Lends the engine's tracker to the anchor check and notes whether it
-/// FAULTED: a tracker that could not answer is a fault of the moment, not a
-/// verdict on the graph (see `validate_graph_anchor`). Noted here, on the
-/// call, so no error text is matched.
-struct FaultNotingTracker<'a> {
-    inner: &'a dyn ChainTracker,
-    faulted: AtomicBool,
-}
-
-#[async_trait]
-impl ChainTracker for FaultNotingTracker<'_> {
-    async fn is_valid_root_for_height(
-        &self,
-        root: &str,
-        height: u32,
-    ) -> Result<bool, ChainTrackerError> {
-        let answer = self.inner.is_valid_root_for_height(root, height).await;
-        if answer.is_err() {
-            self.faulted.store(true, Ordering::Relaxed);
-        }
-        answer
-    }
-
-    async fn current_height(&self) -> Result<u32, ChainTrackerError> {
-        // A fault of the tip read (the coinbase-maturity question) is a fault
-        // of the moment too, never a verdict on the graph.
-        let answer = self.inner.current_height().await;
-        if answer.is_err() {
-            self.faulted.store(true, Ordering::Relaxed);
-        }
-        answer
-    }
 }
 
 /// What the anchor check needs of a pending graph, assembled under the lock.
@@ -1381,7 +1347,7 @@ impl GASPStorage for OverlayGASPStorage<'_> {
     /// of the set, which is what the finalize submits cost again.
     ///
     /// Since bsv-low #592 the walk runs under the engine's walk budget
-    /// (`DoorBudget`, the door's two limbs, estimated from the bytes before
+    /// (`DoorBudget`, the door's limbs, estimated from the bytes before
     /// anything runs). A breach is no verdict on the graph, and nothing
     /// stands behind this check (no network accepted these bytes, and the
     /// finalize submits them `historical-tx-no-spv`), so a breach is never
@@ -1391,7 +1357,13 @@ impl GASPStorage for OverlayGASPStorage<'_> {
     /// the graph not finalized, the UTXO failed (or, under a per-graph
     /// budget, its record kept with nothing pending), the cursor below it,
     /// counted (`GASPSync::anchor_walk_held`). The roots the walk reached are
-    /// checked first, so a bad proof is still the refusal it is. The hold
+    /// checked first, so a bad proof is still the refusal it is; a header the
+    /// tracker CANNOT read at one of those roots is held, not refused
+    /// (`AnchorUnavailable`, the `FaultNotingTracker` noting the fault; the
+    /// keeper's 2026-12-28 condition), where the reference refused it; but a
+    /// body past a static limb that ALSO holds a false proof claim or lacks a
+    /// source is held, where before the limbs were judged ahead of every
+    /// fault it was refused and the cursor moved past it. The hold
     /// ends when the peer serves the root PROVEN: #555's resume re-asks an
     /// unproven root, a proven one restarts the walk (`root_proven`), and a
     /// proven root is trusted without a script run. So an honest 0-conf graph
@@ -1462,10 +1434,7 @@ impl GASPStorage for OverlayGASPStorage<'_> {
             }
             root_beef = merged.to_binary();
         }
-        let tracker = self.chain_tracker.map(|inner| FaultNotingTracker {
-            inner,
-            faulted: AtomicBool::new(false),
-        });
+        let tracker = self.chain_tracker.map(FaultNotingTracker::new);
         let verdict = crate::engine::verify_spv_like_the_reference(
             tracker.as_ref().map(|t| t as &dyn ChainTracker),
             self.verify_scripts,
@@ -1500,10 +1469,7 @@ impl GASPStorage for OverlayGASPStorage<'_> {
             Err(e) => Err(e),
         };
         if let Err(e) = verdict {
-            if tracker
-                .as_ref()
-                .is_some_and(|t| t.faulted.load(Ordering::Relaxed))
-            {
+            if tracker.as_ref().is_some_and(FaultNotingTracker::faulted) {
                 return Err(unavailable(format!("the chain tracker faulted: {e}")));
             }
             // A proof that is only too young (the coinbase's maturity) is

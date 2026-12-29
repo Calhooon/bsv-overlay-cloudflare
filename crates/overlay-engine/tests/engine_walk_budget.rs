@@ -225,7 +225,10 @@ fn e592_a_the_witness_under_historical_tx_is_walked_within_the_limbs() {
             .expect("the report says the walk could not run");
         assert_eq!(stop.subject_txid, subject);
         assert_eq!(stop.limb, WalkLimb::OverMemory);
-        assert!(stop.subject_judged, "the subject's own input ran first");
+        assert!(
+            !stop.subject_judged,
+            "the memory is judged before any script runs"
+        );
         assert!(
             report.is_durable(),
             "a breach never makes a report undurable"
@@ -1056,8 +1059,8 @@ fn e592_q8_6_a_breached_landing_walks_its_predecessor_and_never_trusts_it() {
                     "the breach is at the predecessor's input 0"
                 );
                 assert!(
-                    stop.subject_judged,
-                    "the subject's own input finished first"
+                    !stop.subject_judged,
+                    "the work is judged before any script runs"
                 );
                 assert_eq!(stop.limb, WalkLimb::OverWork);
             }

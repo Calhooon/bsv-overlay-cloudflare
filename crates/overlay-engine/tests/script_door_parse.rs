@@ -241,8 +241,9 @@ fn e585f2_m1_an_8mb_nop_lock_is_never_parsed() {
 /// THE PIN (DELTA-M1), the route's shape: the subject's EF is capped at 256
 /// KB and the batch's at 2 MB, so what reaches the door is a small subject
 /// over an unproven PARENT whose unlocking script is 1.9 MB of `OP_1`
-/// (push-only, as an unlocking script must be). The subject is judged, then
-/// the parent's input is charged 996 MB parsed and is never parsed. RED on
+/// (push-only, as an unlocking script must be). The parent's input is charged
+/// 996 MB parsed before any script runs, the subject's included, and is never
+/// parsed. RED on
 /// `74c2c15`: "the door held 136364598 bytes before its answer (the frame
 /// is at most 8649544): Err(ScriptWalkOverBudget { .., subject_judged: true,
 /// limb: Work, .. })": the interpreter's own stack limit tripped, AFTER the
@@ -266,11 +267,11 @@ fn e585f2_m1_a_19mb_push_only_unproven_parent_is_never_parsed() {
             matches!(
                 verdict,
                 Err(EngineError::ScriptWalkOverBudget {
-                    subject_judged: true,
+                    subject_judged: false,
                     ..
                 })
             ),
-            "the subject was judged first: {verdict:?}"
+            "judged before any script runs: {verdict:?}"
         );
     });
 }

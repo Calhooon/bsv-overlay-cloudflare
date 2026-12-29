@@ -763,8 +763,8 @@ mod tests {
         let first = routes.find(call).unwrap();
         let second = first + 1 + routes[first + 1..].find(call).unwrap();
         let arm_400 = routes
-            .find("count(crate::ops::COUNTER_SUBMIT_SCRIPT_REFUSED);")
-            .expect("the 400 arm");
+            .find("counters.bump(crate::ops::COUNTER_SUBMIT_SCRIPT_REFUSED,1);")
+            .expect("the 400's one answer (`script_refused_answer`)");
         assert!(
             arm_400 < first && first - arm_400 < 200,
             "the first hook sits in the script-refused arm"

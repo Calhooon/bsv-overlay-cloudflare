@@ -119,7 +119,7 @@ pub struct Engine {
     /// invalid spend on structure alone. See
     /// [`Engine::set_script_verification`].
     verify_scripts: bool,
-    /// The two limbs of the submit's own script walk (bsv-low #592): the
+    /// The limbs of the submit's own script walk (bsv-low #592): the
     /// door's [`DoorBudget`], [`DoorBudget::DEFAULT`] unless set. See
     /// [`Engine::set_walk_budget`].
     walk_budget: DoorBudget,
@@ -567,18 +567,18 @@ impl MutationReport {
 /// hashes the prevouts and the outputs; the EC verification costs the same
 /// whatever the transaction weighs). The estimate is computed from the bytes;
 /// nothing executes past the budget, and a budget breach is the DOOR's
-/// verdict (inconclusive: the network judges), never the interpreter's.
+/// verdict, never the interpreter's and never the network's.
 ///
 /// THE BODY IS NOT COUNTED (bsv-low #585, door 1). Until #585 the budget also
 /// counted the BODY: 64 unproven transactions, 256 inputs per transaction,
 /// 512 KB per transaction, and the parse's own size and counts. A valid BEEF
-/// is never left unjudged for its size or its counts, so those are gone: the
-/// walk reads the body through the streaming reader (`crate::script_door`).
+/// is never refused for its size or its counts, so those are gone: the walk reads the body through the streaming reader (`crate::script_door`).
 ///
-/// TWO LIMBS, both a budget whose breach is "the network judges" and never a
-/// refusal: the WORK the interpreter will do, and the MEMORY the door will
-/// hold beside the caller's body. Each is estimated from the bytes before it
-/// is spent.
+/// THREE LIMBS over the scripts, each estimated from the bytes before it is
+/// spent: the WORK the interpreter will do, the MEMORY the door will hold
+/// beside the caller's body, and the ITEM work
+/// ([`DoorBudget::max_item_work`], which says what the gated door answers
+/// past any of them: "not yet", never a refusal and never a pass).
 /// NON-EXHAUSTIVE: a later release may add a limb's field, so outside this
 /// crate a budget is never a struct literal (nor `..DoorBudget::DEFAULT`): it
 /// is [`DoorBudget::DEFAULT`] and the `with_*` setters, one per field.
@@ -587,8 +587,8 @@ impl MutationReport {
 pub struct DoorBudget {
     /// The interpreter's stack memory limit: bounds every element, and is the
     /// unit of the work estimate (a hash-class opcode is charged one element).
-    /// Not a bound on the BEEF: a script that trips it is "the network
-    /// judges", as a breach of the work is.
+    /// Not a bound on the BEEF: a script that trips it is answered as a
+    /// breach of the work is.
     pub memory_limit: usize,
     /// The whole walk's estimated work, in bytes hashed or pushed.
     pub max_work_bytes: u64,
@@ -631,6 +631,107 @@ pub struct DoorBudget {
     /// an ancestry the engine's link estimate admits can carry, so no ancestry
     /// linked today is stopped by it.
     pub max_proof_nodes: u64,
+    /// THE ITEM LIMB (lane DOOR-ITEM-LIMB): the most the walk's opcodes may
+    /// cost by the BYTES of the items they touch and by the DEPTH of the
+    /// stack they shift, summed over every input the walk can reach and
+    /// estimated from the scripts' bytes before anything runs
+    /// (`item_census::item_charge`, which states each class's rate and the
+    /// unit). The work limb charges such an opcode its one script byte.
+    ///
+    /// Past it the walk does not run.
+    ///
+    /// THE RULE OF EVERY LIMB: past any limb of the door's estimate, the gated
+    /// door answers "not yet" and the request forwards nothing (the owner's
+    /// ruling of 2026-11-17, applied to every limb of this door on 2026-12-28:
+    /// an unconfirmed transaction is admitted only on our own full check): past
+    /// the work, the memory (the frame's or an input's scripts'), the item or
+    /// the proof limb nothing of that request is broadcast, admitted, put at
+    /// rest or queued.
+    ///
+    /// AS SERVED by the gated route (`routes::gated_not_yet_answer`): the work,
+    /// the memory and the item limbs answer HTTP 503, code
+    /// `walk-could-not-run`, the limb named (`over_work`, `over_memory`,
+    /// `over_item`), `retryAfterSecs` 600 and the header `Retry-After: 600`
+    /// (present it again proven, after its block; a proven transaction is not
+    /// walked). The rows it writes are three counters: the status
+    /// (`submit_answer_503_total`), the reason
+    /// (`submit_answer_reason_walk_could_not_run_total`) and the limb's
+    /// (`submit_script_walk_over_budget_total` for the work,
+    /// `submit_script_walk_over_memory_total`,
+    /// `submit_script_walk_over_item_total`). The proof limb answers 413 at the
+    /// route's entry, with no `Retry-After` (no block lifts it).
+    ///
+    /// THE ROOTS, where a submit walks (this door asks no tracker): a breach of
+    /// a static limb asks the chain tracker for exactly the roots a walk in
+    /// order would up to its stop, a coin's era among the stops
+    /// (`verify_beef_linear`), and a header the tracker cannot read there holds
+    /// the submit "not now" under either policy, never a 400 (the keeper's
+    /// 2026-12-28 condition). ONE EXCEPTION to "exactly": a body past a static
+    /// limb that such a walk would have refused before it asked any root (a
+    /// missing source, a false proof claim, the value rule, a script the
+    /// interpreter refuses), or stopped at the
+    /// interpreter's own memory limit, is answered by the limb, and its
+    /// breach's roots are asked all the same: with none asked, a submit under
+    /// the network's word would go on over proofs nobody checked.
+    ///
+    /// THE LIMBS
+    /// COUNT WHAT THE DOOR WALKS: a transaction that a merkle path carried in
+    /// the body names is not walked at this door ("scripts only": proofs are
+    /// taken as they stand, the reference's rule, as before this limb). A
+    /// charge, never a cap: no body is refused for its size or its counts. A walk
+    /// that is INCONCLUSIVE for a structural fault (a source the bundle
+    /// lacks, the value rule) is no limb: the network judges it, as before;
+    /// and so is a coin of an era the door does not judge
+    /// ([`DoorLimb::Era`]).
+    ///
+    /// ONE JUDGE, ONE NAME: every static limb is judged at one place, over
+    /// every input the walk can reach, before any script runs: this limb, the
+    /// work and each input's script memory. The limb NAMED is the first one
+    /// passed in the walk's order, at this door, in a submit and at the GASP
+    /// anchor alike. The gated door stops reading at that first breach; the pass
+    /// that learns which roots a walk in order asks runs on past this limb only
+    /// where roots are asked or computed. So a body past one of them is
+    /// "not yet" whatever else is wrong with it, a false proof claim, a
+    /// missing source, the coin's era and an input that is dear to run
+    /// included. What remains before it, by name, and nothing is walked at any of them: (1) the
+    /// memory limb's estimate of the FRAME and (2) the proof limb, both read
+    /// before an index exists to find a script by (the gated route answers
+    /// the first "not yet" too, and stops a body past the proof limb at its
+    /// entry, 413: no block lifts that one); (3) bytes the stream
+    /// refuses, which hold no transaction to count (the route's own parse
+    /// refuses them first, 400); and (4) an unlocking script that is not
+    /// push-only, which the interpreter refuses at any cost (400).
+    ///
+    /// What is found only by RUNNING, inside every limb: the interpreter's own
+    /// memory limit tripping, which the gated door answers "not yet" as the
+    /// work limb; a coin of an era the door does not judge, which goes on to
+    /// the network; and a structural fault, which goes on to the network.
+    ///
+    /// The gated route reads the limbs BEFORE it defers a body for its size
+    /// ([`Engine::door_estimate`]), so a body answered there leaves no replay
+    /// message marked as accepted by the network (which goes on past every
+    /// limb).
+    ///
+    /// THE DEFAULT, 2^30, against the honest scripts of this repository's
+    /// fixtures (`tests/script_door_item.rs`), each charged as one that can
+    /// grow an item to [`DoorBudget::memory_limit`]:
+    ///
+    /// | honest spend | item work | share |
+    /// |---|---|---|
+    /// | one Zanaadu picture head (7,792 chunks; past the WORK limb by itself) | 377,516,473 | 35.2 % |
+    /// | LOW's covenant settle, tie or refund (2,369 chunks) | 166,339,804 | 15.5 % |
+    /// | the 2,849-byte covenant spend of `subject_e98cdd1f` | 69,635,114 | 6.5 % |
+    /// | a P2PKH input of a small transaction | under 6,000 | under 0.001 % |
+    ///
+    /// So it is more than twice the nearest, and one unproven body holds six of
+    /// LOW's covenant spends, or one with its JOIN and hops beside it. Of the other limbs the same fixtures take at
+    /// most 2.3 % of the work and 2.6 % of the memory, but for that Zanaadu
+    /// head: 103 % of the work, so an unconfirmed one is "not yet" at this
+    /// default, and 8.5 % of the memory. WHAT IT BOUNDS: the
+    /// walk's work. The request's other reads (the gated route's one read of the
+    /// body and its Extended Format conversion) are linear in the body and are
+    /// not bounded by it.
+    pub max_item_work: u64,
 }
 
 impl DoorBudget {
@@ -682,40 +783,28 @@ impl DoorBudget {
     /// whose walked inputs' scripts are few chunks (a script is charged 520
     /// bytes a one-byte opcode and 8 a pushed byte: an input whose two
     /// scripts are about 96,000 opcodes, or a 1 MB `OP_NOP` lock, is past
-    /// the limb before it is parsed, the network judges; LOW's covenant leg,
+    /// the limb before it is parsed; LOW's covenant leg,
     /// 6,608 script bytes, is charged 1.3 MB); a 10 MB body of one-input,
     /// one-output P2PKH transactions (191 bytes, charged 570: 30 MB). What it
     /// stops: 111,848 transactions of no input and no output, whatever
     /// follows them.
     ///
-    /// THE OPEN RESIDUAL (the W-A gate's delta-verify, 2026-09-09, measured):
-    /// the interpreter itself meters nothing, so two classes stay charged
-    /// only by their script bytes — bignum arithmetic (`OP_MUL`/`OP_DIV`/
-    /// `OP_MOD` on operands up to the element limit: ~1.3 ms per 30 KB×30 KB
-    /// round, linear in rounds) and `OP_NUM2BIN`, which
-    /// allocates its size operand BEFORE the memory limit is consulted (up to
-    /// bsv-rs's 1 GB element size: an isolate kill, not a refusal). None of
-    /// them can refuse a spend (a breach and a trip are the door's bound and
-    /// the request proceeds); all of them cost the beta overlay CPU until
-    /// bsv-rs meters work dynamically (a `work_limit` charged per op with the
-    /// real operand sizes, and a pre-allocation check in NUM2BIN) — OWED
-    /// before any PROD flip of `SCRIPT_VERIFY_NETWORK_GATED`. Since #585 the
-    /// count of such rounds is bounded by the body alone (the script bytes
-    /// are charged, the transactions and inputs are not counted). A third,
-    /// as before #585 (the doors lens N7): an opcode that copies an element
-    /// (`OP_DUP`, `OP_CAT`, `OP_PICK`) is charged its one script byte and can
-    /// copy up to the element limit. The class the floor CLOSED: a
-    /// CHECKMULTISIG whose key count is a computed value was charged the most
-    /// keys the element limit admits (3,971) at its transaction's bytes and
-    /// run (~80 µs per key tried); at the floor those are 260 MB, past the
-    /// budget, so such an input is never run at the door (the network
-    /// judges). LOW's covenant states its count (`OP_3`).
+    /// THE RESIDUAL THIS LIMB LEAVES, and what holds it now. The work limb
+    /// charges bignum arithmetic (`OP_MUL`, `OP_DIV`, `OP_MOD`) and every
+    /// opcode that copies an element (`OP_DUP`, `OP_CAT`, `OP_PICK`) its one
+    /// script byte (the W-A gate's delta-verify of 2026-09-09, the doors lens
+    /// N7). Those are the item limb's ([`DoorBudget::max_item_work`]).
+    /// `OP_NUM2BIN` past the element limit is refused by bsv-rs before it
+    /// allocates. A CHECKMULTISIG whose key count is a computed value is
+    /// charged the most keys the element limit admits (3,971) at the floor,
+    /// 260 MB, past the budget, so such an input is never run at the door. LOW's covenant states its count (`OP_3`).
     pub const DEFAULT: DoorBudget = DoorBudget {
         memory_limit: 128 * 1024,
         max_work_bytes: 64 * 1024 * 1024,
         sig_check_floor: 64 * 1024,
         max_memory_bytes: 48 * 1024 * 1024,
         max_proof_nodes: crate::beef_limits::LINK_ANCESTRY_PROOF_NODES_MAX,
+        max_item_work: 1 << 30,
     };
 
     /// This budget with the interpreter's element limit
@@ -758,6 +847,14 @@ impl DoorBudget {
         self
     }
 
+    /// This budget with the item limb ([`DoorBudget::max_item_work`]) set to
+    /// `max_item_work`.
+    #[must_use]
+    pub const fn with_max_item_work(mut self, max_item_work: u64) -> Self {
+        self.max_item_work = max_item_work;
+        self
+    }
+
     /// The proof limb over `body` ([`crate::stream_sizing::proof_limb`] at
     /// [`DoorBudget::max_proof_nodes`]): the frame's count, or the stop.
     pub fn proof_limb(
@@ -765,6 +862,16 @@ impl DoorBudget {
         body: &[u8],
     ) -> Result<crate::stream_sizing::ProofFrame, crate::stream_sizing::ProofLimbStop> {
         crate::stream_sizing::proof_limb(body, self.max_proof_nodes)
+    }
+
+    /// The memory limb over a body's FRAME alone (step 1 of the door's static
+    /// part, [`DoorBudget::max_memory_bytes`]), as the stop a door answers;
+    /// `None`: inside it. Read from the frame's lengths and counts, with no
+    /// allocation and no hash, so a route asks it before its first parse: the
+    /// door itself would give the same answer after every one of them.
+    #[must_use]
+    pub fn frame_memory_stop(&self, body: &[u8]) -> Option<WalkCouldNotRun> {
+        crate::script_door::frame_memory_stop(body, *self)
     }
 
     /// A stranger's merkle path field read under this budget's proof limb
@@ -778,7 +885,7 @@ impl DoorBudget {
 /// Which limb of the [`DoorBudget`] a walk went past.
 /// NON-EXHAUSTIVE: a later release may add a limb, so a `match` outside this
 /// crate carries a wildcard arm. A limb a caller does not know is still "the
-/// door's own bound": the network judges, never a refusal and never a pass.
+/// door's own bound": never a refusal and never a pass.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DoorLimb {
@@ -798,6 +905,10 @@ pub enum DoorLimb {
     /// the body's merkle paths carry more nodes than the limb, read from the
     /// frame before anything was parsed. Nothing was read.
     Proof,
+    /// The item limb ([`DoorBudget::max_item_work`], lane DOOR-ITEM-LIMB):
+    /// opcodes whose cost follows an item's bytes or the stack's depth.
+    /// Nothing was walked.
+    Item,
 }
 
 /// What [`Engine::run_validation`] answers: the topics' validations, the
@@ -859,6 +970,9 @@ pub enum WalkLimb {
     /// past the count, asked no manager, wrote nothing), never what happened
     /// to the same bytes elsewhere, which the engine does not know.
     OverProof,
+    /// The item limb ([`DoorLimb::Item`]): nothing was walked. A block lifts
+    /// it: a proven transaction is not walked.
+    OverItem,
 }
 
 impl WalkLimb {
@@ -871,6 +985,7 @@ impl WalkLimb {
             WalkLimb::OverMemory | WalkLimb::OverLink => DoorLimb::Memory,
             WalkLimb::CoinEra => DoorLimb::Era,
             WalkLimb::OverProof => DoorLimb::Proof,
+            WalkLimb::OverItem => DoorLimb::Item,
         }
     }
 
@@ -884,6 +999,7 @@ impl WalkLimb {
             WalkLimb::OverLink => "over_link",
             WalkLimb::CoinEra => "coin_era",
             WalkLimb::OverProof => "over_proof",
+            WalkLimb::OverItem => "over_item",
         }
     }
 
@@ -900,7 +1016,8 @@ impl WalkLimb {
             | WalkLimb::OverMemory
             | WalkLimb::InterpreterMemory
             | WalkLimb::CoinEra
-            | WalkLimb::OverLink => false,
+            | WalkLimb::OverLink
+            | WalkLimb::OverItem => false,
         }
     }
 }
@@ -945,6 +1062,12 @@ pub enum WalkBreachPolicy {
     /// message): the submit goes on exactly as under `HistoricalTxNoSpv`,
     /// reported on [`MutationReport::walk_could_not_run`]. The roots the walk
     /// reached are still checked, and a bad one is still the `SpvError` it is.
+    /// A header the tracker CANNOT read at one of those roots, however, holds
+    /// the submit "not now" ([`EngineError::WalkCouldNotRun`]) even here,
+    /// never admitted on the network's word alone (the keeper's 2026-12-28
+    /// condition: a tracker that cannot answer is never a verdict on a body).
+    /// A CHANGE OF THIS ANSWER: until then such a header, asked at this same
+    /// place after the walk, was the [`EngineError::SpvError`] a false root is.
     NetworkAccepted,
 }
 
@@ -986,6 +1109,14 @@ impl WalkWentOn {
 /// `HistoricalTxNoSpv` and this says so on its [`MutationReport`]. The
 /// reference (`Engine.submit`, `tx.verify`) has no budget; this is the
 /// platform's addition, on the door's lineage (D8).
+///
+/// Since 2026-12-28 it also carries a breach whose ROOTS a tracker could not
+/// read: a header the walk relied on that the tracker cannot answer holds the
+/// submit "not now" under either policy (never admitted; `verify_beef_linear`'s
+/// breach arm), where a root the tracker answers FALSE stays the `SpvError`
+/// refusal it is. The `limb` is the one the body breached; the stop's words
+/// name the limb, and the tracker fault is the reason it is held even past the
+/// network's word.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WalkCouldNotRun {
     /// The submitted transaction.
@@ -1021,6 +1152,10 @@ pub struct WalkStats {
     /// before the stream was opened, plus the largest charge of one walked
     /// input's scripts, made before they were parsed.
     pub memory_bytes: u64,
+    /// The item estimate charged against the budget
+    /// ([`DoorBudget::max_item_work`]), made over every reachable input
+    /// before the walk.
+    pub item_work: u64,
     /// Whether the SUBJECT's own inputs were all executed (an ancestor may
     /// still have faulted afterwards).
     pub subject_judged: bool,
@@ -1479,12 +1614,17 @@ impl Engine {
     /// ruling 3a of 2026-10-10). Every submit that walks (every mode but
     /// `HistoricalTxNoSpv`), and the GASP anchor check, read the BEEF through
     /// the door's stream walk (`crate::script_door`) under this budget's
-    /// two limbs, the work and the memory, each estimated from the bytes
-    /// before it is spent. A breach is "the walk could not run"
-    /// ([`WalkCouldNotRun`], on [`MutationReport::walk_could_not_run`]),
-    /// never a refusal: the submit goes on as under `HistoricalTxNoSpv`.
+    /// limbs, the work, the memory and the item work, each estimated from the
+    /// bytes before it is spent (and its proof limb, read from the frame in
+    /// every mode). A breach is "the walk could not run"
+    /// ([`WalkCouldNotRun`]), never a refusal: "not now"
+    /// ([`EngineError::WalkCouldNotRun`], the default), or, for a caller that
+    /// names [`WalkBreachPolicy::NetworkAccepted`], the submit goes on as under
+    /// `HistoricalTxNoSpv` once the roots it relied on are checked, reported on
+    /// [`MutationReport::walk_could_not_run`].
     /// A library consumer that sets nothing gets [`DoorBudget::DEFAULT`]
-    /// (64 MiB of work, 48 MiB of memory). Prefer
+    /// (64 MiB of work, 48 MiB of memory, 2^30 of item work, 65,536 merkle
+    /// path nodes). Prefer
     /// [`crate::builder::EngineBuilder::with_walk_budget`].
     pub fn set_walk_budget(&mut self, budget: DoorBudget) {
         self.walk_budget = budget;
@@ -1540,6 +1680,29 @@ impl Engine {
         subject_txid: &str,
     ) -> Result<WalkStats, EngineError> {
         crate::script_door::walk(beef_bytes, subject_txid, self.walk_budget)
+    }
+
+    /// The STATIC part of [`Engine::verify_scripts_only`], no script run: what
+    /// the walk would be charged under every limb of the budget (its counts,
+    /// `work_bytes`, `memory_bytes`, `item_work`; nothing executed), or the
+    /// answer the bytes alone give ([`EngineError::ScriptWalkOverBudget`] with
+    /// the limb passed). For a caller about to put a body at rest for a later
+    /// walk: past a limb the walk does not run, so it is answered now.
+    ///
+    /// What it cannot judge is found by the walk alone: the interpreter's own
+    /// memory limit tripping while a script runs ([`DoorLimb::Work`]), the
+    /// coin's era ([`DoorLimb::Era`]), and a structural fault, before which
+    /// the walk stops and past which this estimate still counts.
+    ///
+    /// Its cost is the walk's own reads of the bytes: one hash of every
+    /// transaction, two passes over the reachable scripts, the second ending at
+    /// the first limb passed.
+    pub fn door_estimate(
+        &self,
+        beef_bytes: &[u8],
+        subject_txid: &str,
+    ) -> Result<WalkStats, EngineError> {
+        crate::script_door::estimate(beef_bytes, subject_txid, self.walk_budget)
     }
 
     /// [`Engine::verify_scripts_only`] under a budget the caller names (the
@@ -3422,7 +3585,7 @@ impl Engine {
             subject_txid,
             budget,
             trusted,
-            &mut trace,
+            Some(&mut trace),
         ) {
             Ok(_) => {}
             // The interpreter's verdict, the reference's refusal: unchanged.
@@ -3450,6 +3613,7 @@ impl Engine {
                     DoorLimb::Work if trace.interpreter_tripped => WalkLimb::InterpreterMemory,
                     DoorLimb::Work => WalkLimb::OverWork,
                     DoorLimb::Proof => WalkLimb::OverProof,
+                    DoorLimb::Item => WalkLimb::OverItem,
                 };
                 if limb == WalkLimb::OverProof {
                     // Nothing was read: no root to check (its check parses
@@ -3462,27 +3626,51 @@ impl Engine {
                         what,
                     }));
                 }
-                // THE ROOTS OF A BREACHED WALK (the E592 lens fold, H1): every
-                // proven transaction it reached, and every proven source an
-                // input read, whatever the scripts' verdict. A bad root is
-                // the `SpvError` it is on a walk that ran: a breach never
-                // skips a proof the walk relied on. Their cost is a tracker
-                // question per BUMP, which the budget does not bound and
-                // does not need to (the clean walk asks the same).
+                // THE ROOTS OF A BREACHED WALK (the E592 lens fold, H1, read
+                // with the keeper's 2026-12-28 condition): every proven
+                // transaction a walk IN ORDER reached, and every proven source
+                // an input read, up to its stop: no more than the base asked
+                // for these bytes, and no fewer ([`script_door::OverLimb`] fills
+                // the trace, and states the one exception). A root the tracker
+                // answers FALSE is the `SpvError` it is on a walk that ran: a
+                // breach never skips a proof the walk relied on.
+                //
+                // A header the tracker CANNOT read is "not now" at EVERY read
+                // of this arm, under EITHER policy
+                // ([`EngineError::WalkCouldNotRun`], retryable, a route's 503;
+                // the GASP anchor holds, `AnchorUnavailable`), never the final
+                // `SpvError` a route maps to 400. For the headers the base
+                // asked too, in this same arm after the walk, that is a CHANGE
+                // OF ITS ANSWER, kept on purpose: a tracker that cannot answer
+                // is never a verdict on a body; the answer admits nothing under
+                // either policy; and one arm must not answer the same outage
+                // two ways by which input it happened to reach. The clean
+                // walk's own roots check below keeps its fault's `SpvError`
+                // (the repository's issue 375, open, not closed by this).
                 let reached: Vec<String> = trace
                     .proven
                     .iter()
                     .chain(&trace.proven_sources)
                     .cloned()
                     .collect();
-                Self::check_reached_roots(chain_tracker, beef_bytes, &reached).await?;
-                return Ok(Some(WalkCouldNotRun {
+                let stop = WalkCouldNotRun {
                     subject_txid: subject_txid.to_string(),
                     at_txid,
                     subject_judged,
                     limb,
                     what,
-                }));
+                };
+                let noting = chain_tracker.map(FaultNotingTracker::new);
+                let tracker = noting
+                    .as_ref()
+                    .map(|t| t as &dyn bsv_rs::transaction::ChainTracker);
+                let answer = Self::check_reached_roots(tracker, beef_bytes, &reached).await;
+                let faulted = noting.is_some_and(|t| t.faulted());
+                return match answer {
+                    Ok(()) => Ok(Some(stop)),
+                    Err(_) if faulted => Err(EngineError::WalkCouldNotRun(stop)),
+                    Err(e) => Err(e),
+                };
             }
             Err(other) => return Err(other),
         }
@@ -3513,6 +3701,7 @@ impl Engine {
         let beef = beef_limits::parse_beef(beef_bytes, &beef_limits::ENGINE_BEEF_LIMITS)
             .map_err(|e| EngineError::BeefParseError(e.to_string()))?;
         let proven_in = proven_index(&beef);
+        let level0 = level_zero(&beef);
         // THE 64-BYTE RULE at the roots (CVE-2017-12842; bsv-rs 0.8.15,
         // GHSA-jjhc-7hvh-c3hm): a transaction of exactly 64 bytes is never
         // trusted by a path, whatever root that path computes. The walk
@@ -3535,7 +3724,7 @@ impl Engine {
             // A FALSE PROOF CLAIM, before the length rule: an entry that names
             // a BUMP which does not carry its txid (another BUMP of the BEEF
             // carries it) is the bad-proof refusal, whatever its length.
-            if let Some(named) = misnamed_bump(&beef, txid) {
+            if let Some(named) = misnamed_bump(&beef, &level0, txid) {
                 return Err(spv(crate::script_door::false_proof_claim_words(
                     txid, named,
                 )));
@@ -3579,7 +3768,9 @@ impl Engine {
                 // After the root's acceptance; per transaction, not per
                 // BUMP: two transactions of one BUMP share its root, never
                 // its offset.
-                coinbase_maturity(tracker, &mut tip, txid, mp).await?;
+                if level0.get(&(at, txid.as_str())) == Some(&true) {
+                    coinbase_maturity(tracker, &mut tip, txid, mp.block_height).await?;
+                }
             }
         }
         Ok(())
@@ -3655,6 +3846,7 @@ impl Engine {
             // "unproven" here. An input naming no earlier element is the
             // bad-proof refusal.
             let ambiguous = ambiguous_leaves(&beef);
+            let level0 = level_zero(&beef);
             let mut earlier: HashSet<String> = HashSet::new();
             let mut tip: Option<u32> = None;
             for tx in &beef.txs {
@@ -3681,7 +3873,15 @@ impl Engine {
                         }
                     }
                 } else if let Some(&at) = proven_in.get(txid.as_str()) {
-                    coinbase_maturity(chain_tracker, &mut tip, &txid, &beef.bumps[at]).await?;
+                    if level0.get(&(at, txid.as_str())) == Some(&true) {
+                        coinbase_maturity(
+                            chain_tracker,
+                            &mut tip,
+                            &txid,
+                            beef.bumps[at].block_height,
+                        )
+                        .await?;
+                    }
                 }
                 earlier.insert(txid);
             }
@@ -7002,6 +7202,50 @@ impl Engine {
     }
 }
 
+/// Lends a tracker and notes whether it FAULTED: a header the tracker could not
+/// read is a fault of the moment, "not now", never the verdict on a body that a
+/// false root is. Noted here, on the call, so no error text is matched. Lent by
+/// the breach's roots check ([`Engine::verify_beef_linear`]) and by the GASP
+/// anchor check (`OverlayGASPStorage::validate_graph_anchor`).
+pub(crate) struct FaultNotingTracker<'a> {
+    inner: &'a dyn bsv_rs::transaction::ChainTracker,
+    faulted: std::sync::atomic::AtomicBool,
+}
+
+impl<'a> FaultNotingTracker<'a> {
+    pub(crate) fn new(inner: &'a dyn bsv_rs::transaction::ChainTracker) -> Self {
+        FaultNotingTracker {
+            inner,
+            faulted: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+    pub(crate) fn faulted(&self) -> bool {
+        self.faulted.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    fn note<T, E>(&self, answer: Result<T, E>) -> Result<T, E> {
+        if answer.is_err() {
+            self.faulted
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        answer
+    }
+}
+
+#[async_trait::async_trait]
+impl bsv_rs::transaction::ChainTracker for FaultNotingTracker<'_> {
+    async fn is_valid_root_for_height(
+        &self,
+        root: &str,
+        height: u32,
+    ) -> Result<bool, bsv_rs::transaction::ChainTrackerError> {
+        self.note(self.inner.is_valid_root_for_height(root, height).await)
+    }
+    // The tip (the coinbase's maturity) is a read like the others.
+    async fn current_height(&self) -> Result<u32, bsv_rs::transaction::ChainTrackerError> {
+        self.note(self.inner.current_height().await)
+    }
+}
+
 /// The SPV check of [`Engine::submit`], as one function over a BORROWED
 /// tracker: the reference's `tx.verify(chainTracker)` (roots against the
 /// tracker, every unproven input's script executed, the value rule), its
@@ -7088,7 +7332,8 @@ pub(crate) fn is_coinbase_immature(e: &EngineError) -> bool {
 /// THE COINBASE'S MATURITY (GHSA-grrj-gwrr-v7r3), the reference's rule at
 /// its head (ts-stack `57c5f130`, `MerklePath.ts:510-520`; bsv-rs 0.8.14,
 /// the advisory's patched version): a proof that holds `txid` at level-0
-/// offset 0 (a coinbase's place) is valid only when
+/// offset 0 (a coinbase's place; the caller calls this for no other, by
+/// [`level_zero`]) is valid only when
 /// `block_height + 100 <= current_height`; at `block_height + 99` it is
 /// refused, at `block_height + 100` it passes. Any other offset asks
 /// nothing. The tip is asked of the tracker at most once per walk (`tip`
@@ -7103,30 +7348,20 @@ async fn coinbase_maturity(
     tracker: &dyn bsv_rs::transaction::ChainTracker,
     tip: &mut Option<u32>,
     txid: &str,
-    mp: &bsv_rs::transaction::MerklePath,
+    block_height: u32,
 ) -> Result<(), EngineError> {
-    let at_zero = mp
-        .path
-        .first()
-        .into_iter()
-        .flatten()
-        .any(|leaf| leaf.offset == 0 && leaf.hash.as_deref() == Some(txid));
-    if !at_zero {
-        return Ok(());
-    }
     let height = if let Some(h) = *tip {
         h
     } else {
         let h = tracker.current_height().await.map_err(|e| {
             EngineError::SpvError(format!(
-                "Chain tracker error reading the current height (transaction {txid} is proven at offset 0 of block {}): {e}",
-                mp.block_height
+                "Chain tracker error reading the current height (transaction {txid} is proven at offset 0 of block {block_height}): {e}"
             ))
         })?;
         *tip = Some(h);
         h
     };
-    let block = u64::from(mp.block_height);
+    let block = u64::from(block_height);
     if block + COINBASE_MATURITY_BLOCKS > u64::from(height) {
         return Err(EngineError::SpvError(format!(
             "{COINBASE_IMMATURE_WORDS} transaction {txid} is proven at offset 0 of block {block}, \
@@ -7142,6 +7377,7 @@ async fn coinbase_maturity(
 /// carries it, as `Beef::find_bump` picks, built in one pass over the BUMPs'
 /// leaves (NL-6e; `find_bump` per transaction scans them all each time).
 fn proven_index(beef: &Beef) -> HashMap<&str, usize> {
+    note_leaf_pass();
     let mut proven: HashMap<&str, usize> = HashMap::new();
     for (at, bump) in beef.bumps.iter().enumerate() {
         for leaf in bump.path.first().into_iter().flatten() {
@@ -7153,19 +7389,41 @@ fn proven_index(beef: &Beef) -> HashMap<&str, usize> {
     proven
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The passes this thread's roots checks made over a body's level-0 leaves.
+    static LEAF_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// One pass over every level-0 leaf of a body starts (counted for the pins
+/// alone).
+fn note_leaf_pass() {
+    #[cfg(test)]
+    LEAF_PASSES.with(|n| n.set(n.get() + 1));
+}
+
+/// Every hash a BUMP of `beef` carries at level 0, by the BUMP's place, and
+/// whether it stands there at offset 0 (a coinbase's place): one pass over the
+/// leaves, so that a check made for each transaction scans no BUMP.
+fn level_zero(beef: &Beef) -> HashMap<(usize, &str), bool> {
+    note_leaf_pass();
+    let mut carried: HashMap<(usize, &str), bool> = HashMap::new();
+    for (at, bump) in beef.bumps.iter().enumerate() {
+        for leaf in bump.path.first().into_iter().flatten() {
+            if let Some(hash) = leaf.hash.as_deref() {
+                *carried.entry((at, hash)).or_default() |= leaf.offset == 0;
+            }
+        }
+    }
+    carried
+}
+
 /// The BUMP `txid`'s own entry names, as the bytes carry it, when that BUMP
-/// does not carry `txid` at level 0 (`None`: no entry, a txid-only entry, an
-/// entry naming none, or one whose named BUMP carries it).
-fn misnamed_bump(beef: &Beef, txid: &str) -> Option<u64> {
+/// does not carry `txid` at level 0 ([`level_zero`]; `None`: no entry, a
+/// txid-only entry, an entry naming none, or one whose named BUMP carries it).
+fn misnamed_bump(beef: &Beef, level0: &HashMap<(usize, &str), bool>, txid: &str) -> Option<u64> {
     let named = beef.find_txid(txid)?.bump_index_as_written()?;
-    let carries = beef.bumps.get(named).is_some_and(|bump| {
-        bump.path
-            .first()
-            .into_iter()
-            .flatten()
-            .any(|leaf| leaf.hash.as_deref() == Some(txid))
-    });
-    (!carries).then_some(named as u64)
+    (!level0.contains_key(&(named, txid))).then_some(named as u64)
 }
 
 /// The txids of `beef` whose transaction serializes to exactly 64 bytes
@@ -7634,12 +7892,18 @@ pub enum EngineError {
     /// The DOOR walk exceeded its own bound ([`DoorBudget`]: the static work
     /// estimate, the interpreter's memory limit tripping, or the estimate of
     /// the door's own memory; `limb` says which): the door's verdict, never
-    /// the network's — the request proceeds to the network.
+    /// the network's and never a refusal. Past any limb the gated door answers
+    /// "not yet": nothing broadcast, admitted or queued
+    /// ([`DoorBudget::max_item_work`] states the rule). A coin of an era the
+    /// door does not judge ([`DoorLimb::Era`]) is no limb: the network judges
+    /// that one.
     #[error("script walk over budget at {at_txid} (subject judged: {subject_judged}): {what}")]
     ScriptWalkOverBudget {
         /// The transaction the walk stopped at.
         at_txid: String,
-        /// Whether the subject's own inputs had all executed before the bound tripped.
+        /// Whether the subject's own inputs had all executed before the bound
+        /// tripped: `false` for every static limb, which is judged before any
+        /// script runs.
         subject_judged: bool,
         /// Which bound tripped.
         limb: DoorLimb,
@@ -15118,6 +15382,94 @@ mod tests {
                 assert!(matches!(beef_limits::own_proof(&bytes, &txid), Ok(Some(_))));
                 assert!(subject.merkle_path.is_some());
             }
+        }
+    }
+
+    /// THE ROOTS CHECK SCANS NO BUMP FOR EACH TRANSACTION (lane
+    /// DOOR-ITEM-LIMB-FOLD-2): one BUMP of 16,384 proven transactions, each
+    /// reached, was read whole twice for each of them (its claim, its place).
+    /// The first alone stands at offset 0 and alone asks the tip; an entry that
+    /// names the other BUMP is still the bad proof claim, at any place.
+    #[tokio::test]
+    async fn item_the_roots_check_is_linear_in_one_wide_bump() {
+        use bsv_rs::primitives::{sha256d, to_var_int};
+        const N: u32 = 16_384;
+        let raw = |i: u32| {
+            let mut raw = 2u32.to_le_bytes().to_vec();
+            raw.push(1);
+            raw.extend_from_slice(&[0xaa; 32]);
+            raw.extend_from_slice(&i.to_le_bytes());
+            raw.extend_from_slice(&[0, 0xff, 0xff, 0xff, 0xff, 1]);
+            raw.extend_from_slice(&1_000u64.to_le_bytes());
+            raw.extend_from_slice(&[1, 0x51, 0, 0, 0, 0]);
+            raw
+        };
+        let body = |false_at: Option<u32>| {
+            let mut body = vec![0x01, 0x00, 0xbe, 0xef, 2];
+            body.extend(to_var_int(800_000));
+            body.push(14);
+            body.extend(to_var_int(u64::from(N)));
+            for i in 0..N {
+                body.extend(to_var_int(u64::from(i)));
+                body.push(2);
+                body.extend_from_slice(&sha256d(&raw(i)));
+            }
+            body.extend_from_slice(&[0; 13]);
+            body.extend(to_var_int(800_001));
+            body.extend_from_slice(&[1, 1, 0, 2]);
+            body.extend_from_slice(&[0x77; 32]);
+            body.extend(to_var_int(u64::from(N)));
+            for i in 0..N {
+                body.extend(raw(i));
+                body.extend_from_slice(&[1, u8::from(false_at == Some(i))]);
+            }
+            body
+        };
+        let reached: Vec<String> = (0..N)
+            .map(|i| bsv_rs::transaction::beef_stream::display_hex(&sha256d(&raw(i))))
+            .collect();
+        let ask = |height: u32, body: Vec<u8>| {
+            let reached = &reached;
+            async move {
+                let tracker = bsv_rs::transaction::AlwaysValidChainTracker::new(height);
+                Engine::check_reached_roots(Some(&tracker), &body, reached).await
+            }
+        };
+        let deep = body(None);
+        // The PASSES over the BUMPs' leaves, never a clock: two, whatever the
+        // number of transactions reached ...
+        let passes = LEAF_PASSES.with(std::cell::Cell::get);
+        ask(900_000, deep.clone()).await.expect("every root stands");
+        assert_eq!(LEAF_PASSES.with(std::cell::Cell::get) - passes, 2);
+        // ... and none beside them: what the check asks of each transaction it
+        // asks of the two tables, not of a BUMP.
+        let src = include_str!("engine.rs");
+        let of = |name: &str, end: &str| {
+            let body = &src[src.find(name).unwrap_or_else(|| panic!("{name}"))..];
+            &body[..body.find(end).unwrap()]
+        };
+        let each = of("    async fn check_reached_roots(", "\n    }\n");
+        let each = &each[each.find("for txid in reached {").unwrap()..];
+        for scan in [
+            "find_bump(",
+            ".contains(txid)",
+            ".path",
+            "index_of(",
+            ".txids()",
+        ] {
+            assert!(!each.contains(scan), "the loop asks a BUMP: {scan}");
+            assert!(!of("\nfn misnamed_bump(", "\n}\n").contains(scan), "{scan}");
+        }
+        match ask(800_050, deep).await {
+            Err(e) => assert!(is_coinbase_immature(&e) && e.to_string().contains(&reached[0])),
+            Ok(()) => panic!("the one at offset 0 is a coinbase's"),
+        }
+        match ask(900_000, body(Some(N - 1))).await {
+            Err(EngineError::SpvError(m)) => assert!(
+                m.contains(&reached[N as usize - 1]) && m.contains("its entry names BUMP 1"),
+                "{m}"
+            ),
+            other => panic!("{other:?}"),
         }
     }
 

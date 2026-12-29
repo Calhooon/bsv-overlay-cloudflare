@@ -14,7 +14,7 @@
 //! 0. THE SIZING ([`crate::stream_sizing`], the doors lens E585-D12-L3). The
 //!    frame's lengths and counts, read with no allocation and no hash, give
 //!    what the two reads below will hold ([`DOOR_CHARGES`]). Past the
-//!    budget's memory limb the stream is not opened: "the network judges".
+//!    budget's memory limb the stream is not opened: the walk is not made.
 //! 1. THE INDEX. bsv-rs 0.4.0's `BeefStream` cuts the body into its elements
 //!    one at a time. Of each raw transaction the door keeps its txid, the
 //!    offset of its bytes and their length; of each BUMP, the txids its level
@@ -30,8 +30,10 @@
 //! EARLIER element, a transaction no later one spends). The door asks less:
 //! which bytes are a transaction, and which txids a BUMP carries.
 //!
-//! TWO LIMBS ([`crate::engine::DoorBudget`]), each a budget whose breach is
-//! the answer the door always gave, "the network judges", never a refusal.
+//! THREE LIMBS ([`crate::engine::DoorBudget`]) over the scripts, each a budget
+//! whose breach is never a refusal and never a pass: past any of them the
+//! gated door answers "not yet" and the request forwards nothing (lane
+//! DOOR-ITEM-LIMB-FOLD). They count what the door walks.
 //!
 //! THE WORK: the estimate of what the interpreter will hash, push and verify,
 //! charged per input before anything runs. A signature check is charged its
@@ -58,8 +60,13 @@
 //! 230 bytes of heap a byte. That is charged from the script's chunk count
 //! ([`script_parse_charge`]), beside the frame's estimate, BEFORE the input's
 //! scripts are parsed.
+//!
+//! THE ITEM WORK ([`crate::item_census`]): what the opcodes that touch an
+//! item's bytes whole, or shift the stack, can cost. Summed over every input
+//! the walk can reach before anything runs, up to the first limb passed
+//! ([`reachable_estimate`]).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::ops::Range;
 
 use bsv_rs::primitives::bsv::sighash::{TxInput, TxOutput};
@@ -67,7 +74,8 @@ use bsv_rs::script::{LockingScript, Script, Spend, SpendParams, UnlockingScript}
 use bsv_rs::transaction::beef_stream::{display_hex, BeefStream, Element, Hash32};
 
 use crate::engine::{script_census, DoorBudget, DoorLimb, EngineError, WalkStats};
-use crate::stream_sizing::{self, Admission, StreamCharges};
+use crate::item_census::{digest_charge, item_charge, ItemCensus, WorkCounts};
+use crate::stream_sizing::{self, Admission, StreamCharges, StreamEstimate};
 
 /// What the door holds per thing of a BEEF, for the sizing read: the stream's
 /// own element ([`StreamCharges::STREAM`]) and the door's.
@@ -148,28 +156,46 @@ pub(crate) const SCRIPT_CHARGE_PER_BYTE: u64 = 8;
 /// any other byte is one chunk. Pinned against the SDK's own parse
 /// (`e585f2_m1_the_chunk_count_is_the_sdks`): re-proven at every bsv-rs bump.
 pub(crate) fn chunk_count(script: &[u8]) -> u64 {
-    use bsv_rs::script::op::{
-        OP_ENDIF, OP_IF, OP_NOTIF, OP_PUSHDATA1, OP_PUSHDATA2, OP_PUSHDATA4, OP_RETURN, OP_VERIF,
-        OP_VERNOTIF,
-    };
-    let len = script.len();
-    let (mut at, mut chunks, mut depth) = (0usize, 0u64, 0usize);
-    let width = |at: usize, n: usize| {
-        (0..n).fold(0usize, |acc, i| {
-            acc | usize::from(script.get(at + i).copied().unwrap_or(0)) << (8 * i)
-        })
-    };
-    while at < len {
-        let op = script[at];
-        at += 1;
-        chunks += 1;
-        if op == OP_RETURN && depth == 0 {
-            break;
+    Chunks::new(script).count() as u64
+}
+
+/// The chunks [`chunk_count`] counts, one at a time: each chunk's opcode and
+/// the bytes it pushes (0 for one that pushes no data of its own).
+pub(crate) struct Chunks<'a> {
+    script: &'a [u8],
+    at: usize,
+    depth: usize,
+}
+
+impl<'a> Chunks<'a> {
+    pub(crate) fn new(script: &'a [u8]) -> Self {
+        Self {
+            script,
+            at: 0,
+            depth: 0,
+        }
+    }
+}
+
+impl Iterator for Chunks<'_> {
+    type Item = (u8, usize);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        use bsv_rs::script::op::{
+            OP_ENDIF, OP_IF, OP_NOTIF, OP_PUSHDATA1, OP_PUSHDATA2, OP_PUSHDATA4, OP_RETURN,
+            OP_VERIF, OP_VERNOTIF,
+        };
+        let len = self.script.len();
+        let op = *self.script.get(self.at)?;
+        self.at += 1;
+        if op == OP_RETURN && self.depth == 0 {
+            self.at = len;
+            return Some((op, 0));
         }
         if matches!(op, OP_IF | OP_NOTIF | OP_VERIF | OP_VERNOTIF) {
-            depth += 1;
+            self.depth += 1;
         } else if op == OP_ENDIF {
-            depth = depth.saturating_sub(1);
+            self.depth = self.depth.saturating_sub(1);
         }
         let header = match op {
             OP_PUSHDATA1 => 1,
@@ -179,16 +205,15 @@ pub(crate) fn chunk_count(script: &[u8]) -> u64 {
         };
         let pushed = if op > 0 && op < OP_PUSHDATA1 {
             usize::from(op)
-        } else if header > 0 {
-            let n = width(at, header);
-            at = (at + header).min(len);
-            n
         } else {
-            0
+            (0..header).fold(0usize, |acc, i| {
+                acc | usize::from(self.script.get(self.at + i).copied().unwrap_or(0)) << (8 * i)
+            })
         };
-        at = at.saturating_add(pushed).min(len);
+        let start = (self.at + header).min(len);
+        self.at = start.saturating_add(pushed).min(len);
+        Some((op, self.at - start))
     }
-    chunks
 }
 
 /// bsv-rs's own words for an unlocking script that is not push-only
@@ -578,36 +603,64 @@ fn placed_claim(
     }
 }
 
-/// The BUMP `txid`'s own entry names when that BUMP does NOT carry `txid`
-/// at level 0 (`None`: it names none, or the one it names carries it). One
-/// streaming pass that keeps the positions of the BUMPs carrying `txid` and
-/// nothing else; asked only for an entry the 64-byte rule meets, so the false
-/// claim is refused before the length rule. The walk read these bytes
-/// already, so the stream refuses none of them here.
-fn misnamed_bump(beef_bytes: &[u8], txid: &Hash32) -> Option<u64> {
-    let mut carrying: Vec<u64> = Vec::new();
-    let mut position: u64 = 0;
-    let mut named: Option<u64> = None;
-    let mut claims = ClaimAsWritten::new();
-    let mut stream = BeefStream::new(beef_bytes);
-    loop {
-        let before = stream.offset();
-        let Ok(Some(element)) = stream.next_element() else {
-            break;
-        };
-        let claim = claims.of(beef_bytes, stream.version(), before, &element);
-        match element {
-            Element::Bump(bump) => {
-                if bump.proven().any(|h| h == txid) {
-                    carrying.push(position);
+/// Takes out of `claims` (a txid, the BUMP its entry names) every claim that
+/// holds: the BUMP named carries the txid at level 0. ONE pass over the
+/// body's BUMPs, whatever the number of claims, and no root computed: the
+/// stream just read these BUMPs whole ([`DoorIndex::read`]), so what is asked
+/// here is only which BUMP holds which leaf. `None`: the frame was not
+/// followed (no body the stream reads does this), and every claim not yet
+/// taken out stays a false one (fail closed).
+fn take_true_claims(beef_bytes: &[u8], claims: &mut HashMap<Hash32, u64>) -> Option<()> {
+    note_pass();
+    let mut f = Fields {
+        raw: beef_bytes,
+        at: 0,
+    };
+    if f.u32()? == bsv_rs::transaction::ATOMIC_BEEF {
+        f.take(36)?;
+    }
+    for position in 0..f.varint()? {
+        f.varint()?;
+        for level in 0..*f.take(1)?.first()? {
+            for _ in 0..f.varint()? {
+                f.varint()?;
+                // Bit 0: a duplicate, no hash of its own.
+                if *f.take(1)?.first()? & 1 == 0 {
+                    let hash: Hash32 = f.take(32)?.try_into().ok()?;
+                    if level == 0 && claims.get(&hash) == Some(&position) {
+                        claims.remove(&hash);
+                    }
                 }
-                position += 1;
             }
-            Element::Tx { txid: id, .. } if id == *txid => named = claim,
-            _ => {}
         }
     }
-    named.filter(|n| !carrying.contains(n))
+    Some(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The passes over a body's elements this thread's walks made.
+    static PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The inputs this thread's static passes charged, and the locks they read.
+    static CHARGED: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// One pass over a body's elements starts (counted for the pins alone).
+fn note_pass() {
+    #[cfg(test)]
+    PASSES.with(|n| n.set(n.get() + 1));
+}
+
+/// The static pass charges an input (counted for the pins alone).
+fn note_input() {
+    #[cfg(test)]
+    CHARGED.with(|n| n.set((n.get().0 + 1, n.get().1)));
+}
+
+/// The static pass reads a lock whole (counted for the pins alone).
+fn note_lock() {
+    #[cfg(test)]
+    CHARGED.with(|n| n.set((n.get().0, n.get().1 + 1)));
 }
 
 /// The FALSE PROOF CLAIM the walk's own read of these bytes refuses the body
@@ -619,10 +672,8 @@ fn misnamed_bump(beef_bytes: &[u8], txid: &Hash32) -> Option<u64> {
 /// when it is replayed through a walking door.
 #[must_use]
 pub fn false_proof_claim_of(beef_bytes: &[u8]) -> Option<String> {
-    match DoorIndex::read(beef_bytes) {
-        Err(EngineError::ScriptWalkInconclusive { reason, .. }) => Some(reason),
-        _ => None,
-    }
+    let (id, named) = DoorIndex::read(beef_bytes).ok()?.false_claim?;
+    Some(false_proof_claim_words(&display_hex(&id), named))
 }
 
 /// The words a walk's fault carries when the transaction it stopped at
@@ -655,6 +706,17 @@ struct DoorIndex {
     /// ([`era_decline`]); charged by the sizing read as
     /// `kept_pre_genesis_proven`.
     pre_genesis: HashSet<Hash32>,
+    /// The first FALSE PROOF CLAIM of the body, the entry and the BUMP it
+    /// names. Kept, not returned: the walk refuses the body for it, but only
+    /// once the static limbs were read ([`static_part`]).
+    false_claim: Option<(Hash32, u64)>,
+    /// The 64-byte transactions whose own entry names a BUMP that does NOT
+    /// carry them, and that BUMP: the walk refuses one it reaches. Answered
+    /// for every entry at once, so the walk asks nothing of the body again.
+    /// Its memory is inside the frame's charge: while the index is read the
+    /// claims of the 64-byte entries stand where the walk's `seen` and
+    /// `sources` are not yet, and what stays are the false ones.
+    misnamed: HashMap<Hash32, u64>,
 }
 
 impl DoorIndex {
@@ -662,6 +724,7 @@ impl DoorIndex {
         let mut index = Self::default();
         let mut bumps: u64 = 0;
         let mut claims = ClaimAsWritten::new();
+        note_pass();
         let mut stream = BeefStream::new(beef_bytes);
         loop {
             let before = stream.offset();
@@ -695,16 +758,18 @@ impl DoorIndex {
                     // A BUMP index naming another BUMP than the one that
                     // carries the txid is refused where the path would be
                     // used: the roots check, and the walk for a 64-byte entry
-                    // ([`misnamed_bump`]).
+                    // ([`DoorIndex::misnamed`]).
                     if let Some(named) = claim {
                         if named >= bumps || !index.proven.contains(&txid) {
-                            let id = display_hex(&txid);
-                            return Err(EngineError::ScriptWalkInconclusive {
-                                at_txid: id.clone(),
-                                subject_judged: false,
-                                reason: false_proof_claim_words(&id, named),
-                            });
+                            index.false_claim.get_or_insert((txid, named));
                         }
+                    }
+                    if is_ambiguous_merkle_leaf(body.raw.len()) {
+                        // A txid entered twice is judged by its last entry.
+                        match claim {
+                            Some(named) => index.misnamed.insert(txid, named),
+                            None => index.misnamed.remove(&txid),
+                        };
                     }
                     if let Ok(offset) = usize::try_from(offset) {
                         index.txs.entry(txid).or_insert(Place {
@@ -715,6 +780,10 @@ impl DoorIndex {
                 }
                 Element::TxidOnly { .. } => {}
             }
+        }
+        if !index.misnamed.is_empty() {
+            let _ = take_true_claims(beef_bytes, &mut index.misnamed);
+            index.misnamed.shrink_to_fit();
         }
         Ok(index)
     }
@@ -882,19 +951,13 @@ fn output_at(raw: &[u8], at: usize) -> Option<(u64, &[u8])> {
 }
 
 /// The door's walk: `'scripts only'` from `subject_txid` over `beef_bytes`,
-/// under the budget.
+/// under the budget. It checks no root, so it takes no trace.
 pub(crate) fn walk(
     beef_bytes: &[u8],
     subject_txid: &str,
     budget: DoorBudget,
 ) -> Result<WalkStats, EngineError> {
-    walk_trusting(
-        beef_bytes,
-        subject_txid,
-        budget,
-        &HashSet::new(),
-        &mut WalkTrace::default(),
-    )
+    walk_trusting(beef_bytes, subject_txid, budget, &HashSet::new(), None)
 }
 
 /// What a walk saw beside its statistics, for the engine's submit (bsv-low
@@ -904,12 +967,23 @@ pub(crate) fn walk(
 /// the interpreter's own memory limit tripping (the door's error says `Work`
 /// for both).
 ///
+/// A CALLER TAKES ONE ONLY IF IT CHECKS ROOTS: the engine's own walk, for a
+/// submit under either policy and for the GASP anchor, with a tracker or with
+/// none (the roots are computed then). For it alone the static pass reads on
+/// past an item breach, to where a walk in order stops. [`walk`] and
+/// [`estimate`], the gated door's, take none: their pass ends at the first
+/// static breach.
+///
 /// `proven_sources` (the E592 lens fold, H1): every PROVEN source whose
 /// output an input read, in that order, recorded when it is read and before
 /// that input is charged. A walk that breaches at an input over a proven
 /// source has read its lock but not yet reached it as a transaction (it is
 /// queued only once the input ran); the submit checks its root all the same,
-/// so a breach never skips the root of a proof the walk relied on.
+/// so a breach never skips the root of a proof the walk relied on. After a
+/// STATIC limb, which is passed before the walk begins, both `proven` and
+/// `proven_sources` are what [`OverLimb`] leaves: a walk in order up to its
+/// stop (the work, the memory or a coin's era), and all of it when nothing but
+/// the item limb was passed.
 #[derive(Debug, Default)]
 pub(crate) struct WalkTrace {
     pub(crate) proven: Vec<String>,
@@ -917,9 +991,212 @@ pub(crate) struct WalkTrace {
     pub(crate) interpreter_tripped: bool,
 }
 
+/// What the door reads of a body before anything runs ([`static_part`]).
+struct StaticPart {
+    /// The frame's estimated memory ([`WalkStats::memory_bytes`]).
+    memory_bytes: u64,
+    index: DoorIndex,
+    subject: Hash32,
+    /// The trusted txids, as the walk's `seen` starts.
+    trusted: HashSet<Hash32>,
+    /// Every limb's estimate over the inputs the walk can reach, each inside
+    /// its limb.
+    estimate: WalkStats,
+}
+
+/// The words of a FRAME past the memory limb; `None`: inside it.
+fn frame_past_memory(sized: &StreamEstimate, budget: DoorBudget) -> Option<String> {
+    (sized.admission() == Admission::Over).then(|| {
+        format!(
+            "estimated memory {} bytes exceeds the door memory budget of {} (the element at \
+             byte {} of the BEEF)",
+            sized.bytes,
+            budget.max_memory_bytes,
+            sized.over_at.unwrap_or_default()
+        )
+    })
+}
+
+/// The memory limb over the FRAME alone, step 1 of [`static_part`], for a
+/// caller that has not parsed the body yet: no allocation and no hash. The
+/// stop names the subject an atomic prefix names, else none.
+pub(crate) fn frame_memory_stop(
+    beef_bytes: &[u8],
+    budget: DoorBudget,
+) -> Option<crate::engine::WalkCouldNotRun> {
+    let sized = stream_sizing::estimate(beef_bytes, &DOOR_CHARGES, budget.max_memory_bytes);
+    let what = frame_past_memory(&sized, budget)?;
+    let txid = stream_sizing::atomic_subject(beef_bytes).unwrap_or_default();
+    Some(crate::engine::WalkCouldNotRun {
+        subject_txid: txid.clone(),
+        at_txid: txid,
+        subject_judged: false,
+        limb: crate::engine::WalkLimb::OverMemory,
+        what,
+    })
+}
+
+/// THE STATIC PART of the walk: everything it reads from the bytes before a
+/// script runs, in the order whose first answer stands.
+///
+/// 1. The memory limb over the FRAME, then the proof limb: past either, no
+///    index is built, so no script can be found and none is counted.
+/// 2. The index. Bytes the stream refuses, and a subject that is not a txid,
+///    end here: there is nothing to walk.
+/// 3. An unlocking script that is not push-only, the interpreter's refusal.
+/// 4. THE STATIC LIMBS over every input the walk can reach, judged HERE and
+///    nowhere else: the item limb, the work and each input's script memory,
+///    the limb NAMED being the first one passed in the walk's order. Before
+///    every fault and before any script runs, so that nothing hides one: not a
+///    false proof claim, a missing source, a coin's era, nor an input that is
+///    dear to run.
+/// 5. What the index found wrong on the way: a false proof claim (which is
+///    answered before 3, as it always was, but not before 4), and a frame the
+///    sizing read did not follow.
+fn static_part(
+    beef_bytes: &[u8],
+    subject_txid: &str,
+    budget: DoorBudget,
+    trusted: &HashSet<String>,
+    trace: Option<&mut WalkTrace>,
+) -> Result<StaticPart, EngineError> {
+    // The memory limb, from the frame alone: nothing is allocated before it.
+    let sized = stream_sizing::estimate(beef_bytes, &DOOR_CHARGES, budget.max_memory_bytes);
+    let over = |limb: DoorLimb, what: String| EngineError::ScriptWalkOverBudget {
+        at_txid: subject_txid.to_string(),
+        subject_judged: false,
+        limb,
+        what,
+    };
+    let admission = sized.admission();
+    if let Some(what) = frame_past_memory(&sized, budget) {
+        return Err(over(DoorLimb::Memory, what));
+    }
+    // The proof limb, from the frame (lane INTAKE-BOUND), before the stream
+    // computes any merkle path's root. Read after the memory limb so a body
+    // past both names the memory limb, as it did before this limb existed;
+    // both are read from the frame and nothing is parsed before either.
+    if let Err(stop) = budget.proof_limb(beef_bytes) {
+        return Err(over(DoorLimb::Proof, stop.to_string()));
+    }
+    let index = DoorIndex::read(beef_bytes)?;
+    let subject: Option<Hash32> = bsv_rs::primitives::from_hex(subject_txid)
+        .ok()
+        .and_then(|bytes| Hash32::try_from(bytes).ok())
+        .map(|mut wire| {
+            wire.reverse();
+            wire
+        });
+    // A name that is no txid finds nothing to walk or to count.
+    let Some(subject) = subject else {
+        let (at_txid, reason) = index.false_claim.map_or_else(
+            || {
+                (
+                    subject_txid.to_string(),
+                    format!("transaction {subject_txid} is not in the BEEF"),
+                )
+            },
+            |(id, named)| {
+                let id = display_hex(&id);
+                (id.clone(), false_proof_claim_words(&id, named))
+            },
+        );
+        return Err(EngineError::ScriptWalkInconclusive {
+            at_txid,
+            subject_judged: false,
+            reason,
+        });
+    };
+    let trusted: HashSet<Hash32> = trusted
+        .iter()
+        .filter_map(|txid| {
+            let mut wire = Hash32::try_from(bsv_rs::primitives::from_hex(txid).ok()?).ok()?;
+            wire.reverse();
+            Some(wire)
+        })
+        .collect();
+    // THE STATIC PRE-PASS (the E592 delta lens, D1-L1): before any charge,
+    // every unlocking script of every transaction this walk can reach is read
+    // for push-only. The walk's per-input check made "a static refusal is a
+    // refusal, never a breach" true per input only: a non-push unlocking
+    // script on input 1 (or on an ancestor) was never read when input 0's
+    // lock breached the census first, and the answer was "the walk could not
+    // run". Now the interpreter's refusal is answered whatever a lock costs.
+    if index.false_claim.is_none() {
+        if let Some(refused) = first_not_push_only(beef_bytes, &index, subject, &trusted) {
+            return Err(refused);
+        }
+    }
+    // THE STATIC LIMBS, over every input this walk can reach, before any
+    // fault and before anything runs. What a walk IN ORDER had reached at its
+    // stop goes to the trace: a submit checks those roots and no other (the
+    // E592 fold's H1, read with the keeper's 2026-12-28 condition that a
+    // breach of a static limb asks no more of the tracker than the base did,
+    // and no fewer).
+    let estimate = reachable_estimate(
+        beef_bytes,
+        &index,
+        subject,
+        &trusted,
+        budget,
+        sized.bytes,
+        trace.is_some(),
+    )
+    .map_err(|passed| {
+        if let Some(trace) = trace {
+            trace.proven = passed.proven;
+            trace.proven_sources = passed.proven_sources;
+        }
+        EngineError::ScriptWalkOverBudget {
+            at_txid: display_hex(&passed.at),
+            subject_judged: false,
+            limb: passed.limb,
+            what: passed.what,
+        }
+    })?;
+    if let Some((id, named)) = index.false_claim {
+        let id = display_hex(&id);
+        return Err(EngineError::ScriptWalkInconclusive {
+            reason: false_proof_claim_words(&id, named),
+            at_txid: id,
+            subject_judged: false,
+        });
+    }
+    if admission == Admission::Unfollowed {
+        // The stream read a frame the sizing read did not follow, so what was
+        // just held was never estimated (`Admission::Unfollowed`, the rule
+        // the census follows too). No body is known to do this; if a later
+        // SDK reads a frame this reader does not, the walk stops here.
+        return Err(over(
+            DoorLimb::Memory,
+            "the sizing read did not follow a BEEF the stream read: memory not estimated".into(),
+        ));
+    }
+    Ok(StaticPart {
+        memory_bytes: sized.bytes,
+        index,
+        subject,
+        trusted,
+        estimate,
+    })
+}
+
+/// [`static_part`] alone, nothing run, and every static limb judged: what a
+/// walk of `subject_txid` would be charged (`script_bytes`, `hash_ops`,
+/// `sig_ops`, `work_bytes`, `memory_bytes`, `item_work`; nothing executed), or
+/// the answer it would give for its bytes alone. It checks no root, so it takes
+/// no trace.
+pub(crate) fn estimate(
+    beef_bytes: &[u8],
+    subject_txid: &str,
+    budget: DoorBudget,
+) -> Result<WalkStats, EngineError> {
+    static_part(beef_bytes, subject_txid, budget, &HashSet::new(), None).map(|read| read.estimate)
+}
+
 /// [`walk`] trusting `trusted` (display txids an earlier walk of the same
 /// submit passed over: neither checked nor descended), and recording what it
-/// reached in `trace`. The door trusts nothing; the engine's submit trusts
+/// reached in `trace` for a caller that checks roots. The door trusts nothing; the engine's submit trusts
 /// what a carried predecessor's landing already walked (the E1D delta fold,
 /// L4). One walker for both (bsv-low #592).
 pub(crate) fn walk_trusting(
@@ -927,50 +1204,26 @@ pub(crate) fn walk_trusting(
     subject_txid: &str,
     budget: DoorBudget,
     trusted: &HashSet<String>,
-    trace: &mut WalkTrace,
+    mut trace: Option<&mut WalkTrace>,
 ) -> Result<WalkStats, EngineError> {
-    let mut stats = WalkStats::default();
-    // The memory limb, from the frame alone: nothing is allocated before it.
-    let sized = stream_sizing::estimate(beef_bytes, &DOOR_CHARGES, budget.max_memory_bytes);
-    let over_memory = |what: String| EngineError::ScriptWalkOverBudget {
-        at_txid: subject_txid.to_string(),
-        subject_judged: false,
-        limb: DoorLimb::Memory,
-        what,
+    let StaticPart {
+        memory_bytes: frame_bytes,
+        index,
+        subject,
+        trusted: mut seen,
+        estimate,
+    } = static_part(
+        beef_bytes,
+        subject_txid,
+        budget,
+        trusted,
+        trace.as_deref_mut(),
+    )?;
+    let mut stats = WalkStats {
+        memory_bytes: frame_bytes,
+        item_work: estimate.item_work,
+        ..WalkStats::default()
     };
-    let admission = sized.admission();
-    if admission == Admission::Over {
-        return Err(over_memory(format!(
-            "estimated memory {} bytes exceeds the door memory budget of {} (the element at byte \
-             {} of the BEEF)",
-            sized.bytes,
-            budget.max_memory_bytes,
-            sized.over_at.unwrap_or_default()
-        )));
-    }
-    stats.memory_bytes = sized.bytes;
-    // The proof limb, from the frame (lane INTAKE-BOUND), before the stream
-    // computes any merkle path's root. Read after the memory limb so a body
-    // past both names the memory limb, as it did before this limb existed;
-    // both are read from the frame and nothing is parsed before either.
-    if let Err(stop) = budget.proof_limb(beef_bytes) {
-        return Err(EngineError::ScriptWalkOverBudget {
-            at_txid: subject_txid.to_string(),
-            subject_judged: false,
-            limb: DoorLimb::Proof,
-            what: stop.to_string(),
-        });
-    }
-    let index = DoorIndex::read(beef_bytes)?;
-    if admission == Admission::Unfollowed {
-        // The stream read a frame the sizing read did not follow, so what was
-        // just held was never estimated (`Admission::Unfollowed`, the rule
-        // the census follows too). No body is known to do this; if a later
-        // SDK reads a frame this reader does not, the walk stops here.
-        return Err(over_memory(
-            "the sizing read did not follow a BEEF the stream read: memory not estimated".into(),
-        ));
-    }
 
     let fault =
         |at_txid: &str, subject_judged: bool, reason: String| EngineError::ScriptWalkInconclusive {
@@ -986,41 +1239,8 @@ pub(crate) fn walk_trusting(
             what,
         };
 
-    let subject: Option<Hash32> = bsv_rs::primitives::from_hex(subject_txid)
-        .ok()
-        .and_then(|bytes| Hash32::try_from(bytes).ok())
-        .map(|mut wire| {
-            wire.reverse();
-            wire
-        });
-    let Some(subject) = subject else {
-        return Err(fault(
-            subject_txid,
-            false,
-            format!("transaction {subject_txid} is not in the BEEF"),
-        ));
-    };
-
     // The outputs of each source the walk spent from, by offset.
     let mut sources: HashMap<Hash32, Box<[usize]>> = HashMap::new();
-    let mut seen: HashSet<Hash32> = trusted
-        .iter()
-        .filter_map(|txid| {
-            let mut wire = Hash32::try_from(bsv_rs::primitives::from_hex(txid).ok()?).ok()?;
-            wire.reverse();
-            Some(wire)
-        })
-        .collect();
-    // THE STATIC PRE-PASS (the E592 delta lens, D1-L1): before any charge,
-    // every unlocking script of every transaction this walk can reach is read
-    // for push-only. The per-input check below made "a static refusal is a
-    // refusal, never a breach" true per input only: a non-push unlocking
-    // script on input 1 (or on an ancestor) was never read when input 0's
-    // lock breached the census first, and the answer was "the walk could not
-    // run". Now the interpreter's refusal is answered whatever a lock costs.
-    if let Some(refused) = first_not_push_only(beef_bytes, &index, subject, &seen) {
-        return Err(refused);
-    }
     let mut queue: Vec<Hash32> = vec![subject];
     while let Some(wire_txid) = queue.pop() {
         if !seen.insert(wire_txid) {
@@ -1040,7 +1260,9 @@ pub(crate) fn walk_trusting(
             // computed, no tracker asked. The caller's bar is the network's
             // acceptance, never this proof. The engine's submit asks the
             // tracker for its root once the walk passed (bsv-low #592).
-            trace.proven.push(txid);
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.proven.push(txid);
+            }
             continue;
         }
         // A transaction of exactly 64 bytes that a BUMP carries: its path is
@@ -1050,11 +1272,8 @@ pub(crate) fn walk_trusting(
         // The false proof claim before the length rule: a 64-byte entry
         // whose named BUMP does not carry it is the bad-proof refusal, not an
         // unproven transaction to be judged by its sources.
-        if let Some(named) = ambiguous
-            .then(|| misnamed_bump(beef_bytes, &wire_txid))
-            .flatten()
-        {
-            return Err(fault(&txid, judged, false_proof_claim_words(&txid, named)));
+        if let Some(named) = index.misnamed.get(&wire_txid).filter(|_| ambiguous) {
+            return Err(fault(&txid, judged, false_proof_claim_words(&txid, *named)));
         }
 
         // Unproven: the value rule and every input's script, sources by txid.
@@ -1112,8 +1331,10 @@ pub(crate) fn walk_trusting(
                     format!("satoshi total overflows in transaction {txid}"),
                 )
             })?;
-            if index.path_trusted(&input.prev) {
-                trace.proven_sources.push(display_hex(&input.prev));
+            if let Some(trace) = trace.as_deref_mut() {
+                if index.path_trusted(&input.prev) {
+                    trace.proven_sources.push(display_hex(&input.prev));
+                }
             }
             let unlocking_bytes = &raw[input.script.clone()];
             // A STATIC refusal is the interpreter's own, before any charge
@@ -1156,9 +1377,11 @@ pub(crate) fn walk_trusting(
             // The memory of this input's scripts once parsed and run, beside
             // the frame's estimate, charged BEFORE either is parsed (the
             // delta lens E585-D12-DELTA-M1). It is held for this input only.
-            let held = sized
-                .bytes
-                .saturating_add(script_parse_charge(unlocking_bytes, locking_bytes));
+            // This limb and the work's below were judged for every input
+            // before the walk began ([`static_part`]); here they are the
+            // belt over the walk's own sums.
+            let held =
+                frame_bytes.saturating_add(script_parse_charge(unlocking_bytes, locking_bytes));
             if held > budget.max_memory_bytes {
                 return Err(EngineError::ScriptWalkOverBudget {
                     at_txid: txid.clone(),
@@ -1183,12 +1406,16 @@ pub(crate) fn walk_trusting(
                         )
                     },
                 )?;
-            stats.script_bytes += bytes;
-            stats.hash_ops += hash_ops;
-            stats.sig_ops += sig_ops;
-            stats.work_bytes += bytes as u64
-                + (hash_ops as u64) * (budget.memory_limit as u64)
-                + (sig_ops as u64) * (tx_bytes as u64).max(budget.sig_check_floor);
+            stats.script_bytes = stats.script_bytes.saturating_add(bytes);
+            stats.hash_ops = stats.hash_ops.saturating_add(hash_ops);
+            stats.sig_ops = stats.sig_ops.saturating_add(sig_ops);
+            stats.work_bytes = stats
+                .work_bytes
+                .saturating_add(bytes as u64)
+                .saturating_add((hash_ops as u64).saturating_mul(budget.memory_limit as u64))
+                .saturating_add(
+                    (sig_ops as u64).saturating_mul((tx_bytes as u64).max(budget.sig_check_floor)),
+                );
             if stats.work_bytes > budget.max_work_bytes {
                 return Err(over(
                     &txid,
@@ -1281,7 +1508,9 @@ pub(crate) fn walk_trusting(
                 // the stack budget, the alt stack, NUM2BIN's element-size
                 // pre-check), so no wording is matched.
                 Err(e) if e.is_resource_limit() => {
-                    trace.interpreter_tripped = true;
+                    if let Some(trace) = trace {
+                        trace.interpreter_tripped = true;
+                    }
                     return Err(over(
                         &txid,
                         judged,
@@ -1372,6 +1601,360 @@ fn first_not_push_only(
     None
 }
 
+/// The shortest lock whose census the estimate keeps, up to a breach, for its
+/// next spender. A
+/// kept census is some 200 bytes, so what is kept is under half a byte for
+/// each byte of the body.
+const LONG_LOCK: usize = 1024;
+
+/// The first static limb passed in the walk's order ([`reachable_estimate`]).
+struct OverLimb {
+    limb: DoorLimb,
+    at: Hash32,
+    what: String,
+    /// [`WalkTrace::proven`] and [`WalkTrace::proven_sources`] as a walk with
+    /// no item limb leaves them for these bytes, their scripts taken as true:
+    /// the roots a submit checks after the breach, and no other (both empty for
+    /// a caller that checks none). Every proof
+    /// the base's walk reached before the input that stopped it, that input's
+    /// own source included: the first past the WORK or the MEMORY limb, or the
+    /// first whose coin's ERA the door does not judge ([`era_decline`]); and
+    /// every one it reached when none did, for a walk without the item limb ran
+    /// such a body to its end.
+    ///
+    /// THE STATED EXCEPTION, what no static limb waits for: that walk REFUSED
+    /// a body, no root asked, for a structural fault (a missing source, a false
+    /// proof claim, the value rule) or a script the interpreter refuses, and at the interpreter's own
+    /// memory limit it stopped with only the roots up to there. Such a body,
+    /// past a static limb too, is answered by its limb, and the roots above
+    /// ARE asked: were they not, a submit under the network's word would go on
+    /// over proofs nobody checked.
+    proven: Vec<String>,
+    proven_sources: Vec<String>,
+}
+
+/// A source the static pass reads outputs of.
+struct Source {
+    /// Where each output lies in the body; none for one that does not lay out.
+    outputs: Box<[usize]>,
+    /// Past the item limb, what each output's lock counts, in the same order;
+    /// not allocated before.
+    kept: Box<[LockCounts]>,
+    /// [`DoorIndex::path_trusted`], and whether that proof is below Genesis.
+    proven: bool,
+    pre_genesis: bool,
+    /// Its root is on the list already.
+    named: bool,
+}
+
+impl Source {
+    /// `None`: the body does not hold it.
+    fn read(beef_bytes: &[u8], index: &DoorIndex, txid: &Hash32) -> Option<Self> {
+        let raw = index.raw(beef_bytes, txid)?;
+        let start = index.txs.get(txid)?.offset;
+        let mut outputs = output_offsets(raw).unwrap_or_default();
+        for at in &mut outputs {
+            *at += start;
+        }
+        Some(Self {
+            outputs,
+            kept: Box::default(),
+            proven: index.path_trusted(txid),
+            pre_genesis: index.pre_genesis.contains(txid),
+            named: false,
+        })
+    }
+
+    /// What `lock`, that of output `vout`, counts for the work limb and the
+    /// script memory: read whole for its first spender past the item limb and
+    /// kept for the others, whatever its length. The place IS the lock's (one
+    /// array a source, one entry an output), so no lock is given another's.
+    fn counts(&mut self, vout: usize, lock: &[u8], memory_limit: usize) -> WorkCounts {
+        let bytes = lock.len() as u64;
+        if self.kept.is_empty() {
+            self.kept = vec![LockCounts::default(); self.outputs.len()].into();
+        }
+        if let Some(kept) = self.kept.get(vout).filter(|kept| kept.chunks > 0) {
+            return WorkCounts {
+                bytes,
+                chunks: u64::from(kept.chunks),
+                hashes: u64::from(kept.hashes),
+                checks: u64::from(kept.checks),
+            };
+        }
+        note_lock();
+        let read = ItemCensus::of(lock, memory_limit).work();
+        if let (Some(kept), Ok(chunks), Ok(hashes), Ok(checks)) = (
+            self.kept.get_mut(vout),
+            u32::try_from(read.chunks),
+            u32::try_from(read.hashes),
+            u32::try_from(read.checks),
+        ) {
+            *kept = LockCounts {
+                chunks,
+                hashes,
+                checks,
+            };
+        }
+        read
+    }
+}
+
+/// A lock's [`WorkCounts`] as [`Source::counts`] keeps them. No chunks: not
+/// read yet (or an empty lock, which costs nothing to read again). A count past
+/// a word is not kept, and such a lock is read for each spender.
+#[derive(Clone, Copy, Default)]
+struct LockCounts {
+    chunks: u32,
+    hashes: u32,
+    checks: u32,
+}
+
+/// What the kept counts hold is inside the frame's charge of an output, which
+/// is three words for one: the offset and the counts beside it.
+const _: () = assert!(
+    std::mem::size_of::<usize>() + std::mem::size_of::<LockCounts>()
+        <= DOOR_CHARGES.kept_output as usize
+);
+
+/// What the static pass has charged so far, over every reachable input.
+struct Estimate {
+    stats: WalkStats,
+    frame_bytes: u64,
+}
+
+impl Estimate {
+    /// One input's work and script memory, as the walk charges them before it
+    /// parses either script; and the limb of the two this input is past.
+    fn add(
+        &mut self,
+        unlocking: WorkCounts,
+        locking: WorkCounts,
+        tx_bytes: usize,
+        budget: DoorBudget,
+        input: impl Fn() -> String,
+    ) -> Option<(DoorLimb, String)> {
+        let stats = &mut self.stats;
+        let bytes = unlocking.bytes.saturating_add(locking.bytes);
+        let chunks = unlocking.chunks.saturating_add(locking.chunks);
+        let hashes = unlocking.hashes.saturating_add(locking.hashes);
+        let checks = unlocking.checks.saturating_add(locking.checks);
+        let count = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
+        stats.script_bytes = stats.script_bytes.saturating_add(count(bytes));
+        stats.hash_ops = stats.hash_ops.saturating_add(count(hashes));
+        stats.sig_ops = stats.sig_ops.saturating_add(count(checks));
+        stats.work_bytes = stats
+            .work_bytes
+            .saturating_add(bytes)
+            .saturating_add(hashes.saturating_mul(budget.memory_limit as u64))
+            .saturating_add(checks.saturating_mul((tx_bytes as u64).max(budget.sig_check_floor)));
+        let held = self
+            .frame_bytes
+            .saturating_add(chunks.saturating_mul(SCRIPT_CHARGE_PER_CHUNK))
+            .saturating_add(bytes.saturating_mul(SCRIPT_CHARGE_PER_BYTE));
+        stats.memory_bytes = stats.memory_bytes.max(held);
+        if held > budget.max_memory_bytes {
+            Some((
+                DoorLimb::Memory,
+                format!(
+                    "estimated memory {held} bytes exceeds the door memory budget of {} (the \
+                     scripts of {}, before their parse)",
+                    budget.max_memory_bytes,
+                    input()
+                ),
+            ))
+        } else if stats.work_bytes > budget.max_work_bytes {
+            Some((
+                DoorLimb::Work,
+                format!(
+                    "estimated work {} bytes exceeds the door budget of {} ({})",
+                    stats.work_bytes,
+                    budget.max_work_bytes,
+                    input()
+                ),
+            ))
+        } else {
+            None
+        }
+    }
+}
+
+/// The item limb's charge ([`item_charge`]) of every input a walk from
+/// `subject` can reach, summed in the walk's own order, against
+/// [`DoorBudget::max_item_work`]. Beside it the work's charge and each input's
+/// script memory, from the same census.
+///
+/// THE LIMB NAMED is the first one passed in that order, whoever asks (at one
+/// input past more than one: the item limb, then the memory, then the work).
+/// A coin's era is no static limb: it is never named here, and never ends the
+/// pass.
+///
+/// WHERE THE PASS ENDS. `roots` false, for a caller that checks no root
+/// ([`WalkTrace`] says which): at that first breach, and no list is made.
+/// `roots` true: past the work or the memory limb there too, for a walk in
+/// order stops there; past the item limb alone it reads on until such a walk
+/// has stopped or every input was read, to learn which roots it asks.
+///
+/// THE PROOFS A BREACH LEAVES TO CHECK ([`OverLimb`]) are those a walk in this
+/// order reaches before the first input past the WORK or the MEMORY limb, or
+/// the first whose coin's ERA the door does not judge, that input's own source
+/// included; and every one it reaches when no input is. The item limb adds none
+/// and takes none away: no header is asked for because this pass read further
+/// than a walk would, and no proof goes unasked because it stopped sooner (the
+/// E592 fold's H1, read with the keeper's 2026-12-28 condition).
+///
+/// A PASS OF ITS OWN, before the walk and not beside `script_census`, so that
+/// no fault hides a limb: a body past one ANYWHERE in the reachable walk is
+/// answered by it, whatever the coin's era or a structural fault would have
+/// stopped earlier. [`static_part`] says what is read before it.
+///
+/// Its own load: one step a chunk of each reachable script, no parse and no
+/// copy. Up to a breach a lock of [`LONG_LOCK`] bytes or more is read once
+/// however many inputs spend it, a shorter one each time, and each reading is
+/// charged by the item limb. Past the item limb every lock is read once
+/// ([`Source::counts`]). A source it cannot find or lay out is left to the
+/// walk, which answers its own fault there.
+fn reachable_estimate(
+    beef_bytes: &[u8],
+    index: &DoorIndex,
+    subject: Hash32,
+    trusted: &HashSet<Hash32>,
+    budget: DoorBudget,
+    frame_bytes: u64,
+    roots: bool,
+) -> Result<WalkStats, OverLimb> {
+    let mut work = 0u64;
+    let mut estimate = Estimate {
+        stats: WalkStats {
+            memory_bytes: frame_bytes,
+            ..WalkStats::default()
+        },
+        frame_bytes,
+    };
+    let mut breach: Option<(DoorLimb, Hash32, String)> = None;
+    let (mut proven, mut proven_sources) = (Vec::new(), Vec::new());
+    // A walk in order has stopped: at the work or the memory limb, or at a
+    // coin whose era the door does not judge. Neither list grows after it; and
+    // neither is made at all for a caller that checks no root.
+    let mut stopped = !roots;
+    let mut sources: HashMap<Hash32, Source> = HashMap::new();
+    let mut long_locks: HashMap<(Hash32, u32), ItemCensus> = HashMap::new();
+    let mut seen = trusted.clone();
+    let mut queue: Vec<Hash32> = vec![subject];
+    'reach: while let Some(wire_txid) = queue.pop() {
+        if !seen.insert(wire_txid) {
+            continue;
+        }
+        // A proven transaction the walk reaches as a transaction: its root is
+        // checked, but only one a walk in order met before its stop.
+        if index.path_trusted(&wire_txid) {
+            if !stopped {
+                proven.push(display_hex(&wire_txid));
+            }
+            continue;
+        }
+        let Some(raw) = index.raw(beef_bytes, &wire_txid) else {
+            continue;
+        };
+        let Some(tx) = Layout::of(raw) else { continue };
+        for (vin, input) in tx.inputs.iter().enumerate() {
+            let source = match sources.entry(input.prev) {
+                Entry::Occupied(known) => known.into_mut(),
+                Entry::Vacant(new) => match Source::read(beef_bytes, index, &input.prev) {
+                    Some(source) => new.insert(source),
+                    None => continue,
+                },
+            };
+            queue.push(input.prev);
+            let vout = input.vout as usize;
+            let lock = source.outputs.get(vout);
+            let Some((_, lock)) = lock.and_then(|at| output_at(beef_bytes, *at)) else {
+                continue;
+            };
+            let unlocking = &raw[input.script.clone()];
+            // The source's own root, the stopping input's included; then the
+            // era, which the walk asks before any charge of the input.
+            if !stopped {
+                if source.proven && !source.named {
+                    source.named = true;
+                    proven_sources.push(display_hex(&input.prev));
+                }
+                stopped = era_decline(unlocking, lock, source.proven, source.pre_genesis).is_some();
+            }
+            note_input();
+            let named = || format!("input {vin} of {}", display_hex(&wire_txid));
+            let unlocking = ItemCensus::of(unlocking, budget.memory_limit);
+            // The item limb is the answer already: what is left to learn is
+            // where a walk in order stops.
+            if breach.is_some() {
+                let locking = source.counts(vout, lock, budget.memory_limit);
+                let passed = estimate.add(unlocking.work(), locking, raw.len(), budget, named);
+                stopped |= passed.is_some();
+                if stopped {
+                    break 'reach;
+                }
+                continue;
+            }
+            let read = || {
+                note_lock();
+                ItemCensus::of(lock, budget.memory_limit)
+            };
+            let locking = if lock.len() < LONG_LOCK {
+                read()
+            } else {
+                *long_locks
+                    .entry((input.prev, input.vout))
+                    .or_insert_with(read)
+            };
+            let older = estimate.add(unlocking.work(), locking.work(), raw.len(), budget, named);
+            stopped |= older.is_some();
+            work = work
+                .saturating_add(item_charge(&unlocking, &locking, budget.memory_limit))
+                .saturating_add(digest_charge(
+                    &unlocking,
+                    &locking,
+                    tx.inputs.len() + tx.outputs.len(),
+                ));
+            let passed = if work > budget.max_item_work {
+                Some((
+                    DoorLimb::Item,
+                    format!(
+                        "estimated item work {work} exceeds the door item budget of {} ({}: the \
+                         opcodes that touch an item's bytes or the stack's depth)",
+                        budget.max_item_work,
+                        named()
+                    ),
+                ))
+            } else {
+                older
+            };
+            breach = passed.map(|(limb, what)| (limb, wire_txid, what));
+            if breach.is_some() && stopped {
+                break 'reach;
+            }
+        }
+    }
+    // A walk that ran to its end answers for what it reached AS A TRANSACTION
+    // (`proven`): every non-trusted proven source was popped and named there,
+    // and a source among `trusted` an earlier walk of the same submit answered
+    // for. Only a walk that stopped leaves a proven source unreached as a
+    // transaction, and names it by `proven_sources`.
+    if !stopped {
+        proven_sources.clear();
+    }
+    if let Some((limb, at, what)) = breach {
+        return Err(OverLimb {
+            limb,
+            at,
+            what,
+            proven,
+            proven_sources,
+        });
+    }
+    estimate.stats.item_work = work;
+    Ok(estimate.stats)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1431,6 +2014,383 @@ mod tests {
         let mut longer = raw.clone();
         longer.push(0);
         assert!(Layout::of(&longer).is_none());
+    }
+
+    /// `n` transactions of exactly 64 bytes in a chain, each carried by a BUMP
+    /// its entry does not name (`named`: the last names that BUMP), under an
+    /// unproven subject.
+    fn chain_of_64s(n: usize, named: Option<u8>) -> (Vec<u8>, String) {
+        use bsv_rs::primitives::{sha256d, to_var_int};
+        let one = |prev: Hash32, lock: &[u8]| {
+            let mut raw = 2u32.to_le_bytes().to_vec();
+            raw.push(1);
+            raw.extend_from_slice(&prev);
+            raw.extend_from_slice(&[0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 1]);
+            raw.extend_from_slice(&1_000u64.to_le_bytes());
+            raw.push(lock.len() as u8);
+            raw.extend_from_slice(lock);
+            raw.extend_from_slice(&[0; 4]);
+            raw
+        };
+        let mut txs = vec![one([0xaa; 32], &[0x51])];
+        for _ in 0..n {
+            txs.push(one(sha256d(txs.last().expect("one")), &[0x51; 4]));
+        }
+        assert_eq!(txs[1].len(), AMBIGUOUS_MERKLE_LEAF_LEN);
+        let subject = one(sha256d(txs.last().expect("one")), &[0x51]);
+        let mut body = vec![0x01, 0x00, 0xbe, 0xef];
+        body.extend(to_var_int(txs.len() as u64));
+        for tx in &txs {
+            body.extend(to_var_int(800_000));
+            body.extend_from_slice(&[1, 1, 0, 2]);
+            body.extend_from_slice(&sha256d(tx));
+        }
+        body.extend(to_var_int(txs.len() as u64 + 1));
+        for (i, tx) in txs.iter().enumerate() {
+            body.extend_from_slice(tx);
+            match named {
+                Some(at) if i == n => body.extend_from_slice(&[1, at]),
+                _ if i == 0 => body.extend_from_slice(&[1, 0]),
+                _ => body.push(0),
+            }
+        }
+        body.extend_from_slice(&subject);
+        body.push(0);
+        (body, display_hex(&sha256d(&subject)))
+    }
+
+    /// A subject over `locks`, one proven source an entry, and over the same
+    /// coins again by `again` waiting acts that each spend them all.
+    fn over_locks(sources: &[&[&[u8]]], again: usize) -> (Vec<u8>, String) {
+        use bsv_rs::primitives::{sha256d, to_var_int};
+        let raw = |tag: u32, prevs: &[(Hash32, u32)], locks: &[&[u8]]| {
+            let mut raw = 2u32.to_le_bytes().to_vec();
+            raw.extend(to_var_int(prevs.len() as u64));
+            for (prev, vout) in prevs {
+                raw.extend_from_slice(prev);
+                raw.extend_from_slice(&vout.to_le_bytes());
+                raw.extend_from_slice(&[0, 0xff, 0xff, 0xff, 0xff]);
+            }
+            raw.extend(to_var_int(locks.len() as u64));
+            for lock in locks {
+                raw.extend_from_slice(&1_000u64.to_le_bytes());
+                raw.extend(to_var_int(lock.len() as u64));
+                raw.extend_from_slice(lock);
+            }
+            raw.extend_from_slice(&tag.to_le_bytes());
+            raw
+        };
+        let proven: Vec<_> = sources
+            .iter()
+            .zip(0u32..)
+            .map(|(locks, tag)| raw(tag, &[([0xaa; 32], tag)], locks))
+            .collect();
+        let coins: Vec<(Hash32, u32)> = proven
+            .iter()
+            .zip(sources)
+            .flat_map(|(tx, locks)| {
+                let id = sha256d(tx);
+                (0..locks.len() as u32).map(move |vout| (id, vout))
+            })
+            .collect();
+        let acts: Vec<_> = (0..again as u32)
+            .map(|tag| raw(tag, &coins, &[&[0x51]]))
+            .collect();
+        let prevs: Vec<_> = coins
+            .iter()
+            .copied()
+            .chain(acts.iter().map(|act| (sha256d(act), 0)))
+            .collect();
+        let subject = raw(0, &prevs, &[&[0x51]]);
+        let mut body = vec![0x01, 0x00, 0xbe, 0xef];
+        body.extend(to_var_int(proven.len() as u64));
+        for tx in &proven {
+            body.extend(to_var_int(800_000));
+            body.extend_from_slice(&[1, 1, 0, 2]);
+            body.extend_from_slice(&sha256d(tx));
+        }
+        body.extend(to_var_int((proven.len() + acts.len() + 1) as u64));
+        for (tx, at) in proven.iter().zip(0u8..) {
+            body.extend_from_slice(tx);
+            body.extend_from_slice(&[1, at]);
+        }
+        for tx in acts.iter().chain([&subject]) {
+            body.extend_from_slice(tx);
+            body.push(0);
+        }
+        (body, display_hex(&sha256d(&subject)))
+    }
+
+    /// A lock past the item limb by itself, inside the others.
+    fn item_lock() -> Vec<u8> {
+        use bsv_rs::script::op::{OP_0, OP_1, OP_CAT, OP_DROP, OP_NOT};
+        [vec![OP_0, OP_CAT], [OP_1, OP_NOT, OP_DROP].repeat(3_000)].concat()
+    }
+
+    /// `(inputs charged, locks read)` by the static passes `run` makes.
+    fn charged(run: impl FnOnce()) -> (usize, usize) {
+        CHARGED.with(|n| n.set((0, 0)));
+        run();
+        CHARGED.with(std::cell::Cell::get)
+    }
+
+    /// THE DOOR A STRANGER REACHES PAYS ONLY FOR WHAT IT USES: with no trace
+    /// taken, no input is read past the first static breach, whichever limb it
+    /// is; a caller that checks roots reads on past an item breach alone.
+    #[test]
+    fn item_the_pass_of_a_caller_that_checks_no_root_ends_at_the_first_breach() {
+        use bsv_rs::script::op::{OP_1, OP_NOP, OP_SHA256};
+        let work = vec![OP_SHA256; 600];
+        let memory = vec![OP_NOP; 120_000];
+        let one: &[u8] = &[OP_1];
+        for (name, first, limb, long) in [
+            ("item", item_lock(), DoorLimb::Item, 13),
+            ("work", work, DoorLimb::Work, 1),
+            ("memory", memory, DoorLimb::Memory, 1),
+        ] {
+            let (body, subject) = over_locks(&[&[&first], &[one; 12]], 0);
+            let past = |answer: Result<WalkStats, EngineError>| match answer {
+                Err(EngineError::ScriptWalkOverBudget { limb: named, .. }) => {
+                    assert_eq!(named, limb, "{name}");
+                }
+                other => panic!("{name}: {other:?}"),
+            };
+            let budget = DoorBudget::DEFAULT;
+            let read = charged(|| past(estimate(&body, &subject, budget)));
+            assert_eq!(read, (1, 1), "{name}: the estimate before a deferral");
+            let read = charged(|| past(walk(&body, &subject, budget)));
+            assert_eq!(read, (1, 1), "{name}: the gated door's walk");
+            let mut trace = WalkTrace::default();
+            let trusted = HashSet::new();
+            let read = charged(|| {
+                past(walk_trusting(
+                    &body,
+                    &subject,
+                    budget,
+                    &trusted,
+                    Some(&mut trace),
+                ));
+            });
+            assert_eq!(read.0, long, "{name}: a caller that checks roots");
+            assert!(!trace.proven_sources.is_empty() || !trace.proven.is_empty());
+        }
+    }
+
+    /// PAST THE ITEM LIMB EACH LOCK IS READ ONCE, whatever its length and
+    /// however many inputs spend it.
+    #[test]
+    fn item_past_the_item_limb_a_lock_is_read_once_for_all_its_spenders() {
+        use bsv_rs::script::op::{OP_1, OP_NOP};
+        let item = item_lock();
+        let short = vec![OP_NOP; 200];
+        for acts in [1usize, 5, 25] {
+            let (body, subject) =
+                over_locks(&[&[&item], &[&short, &[OP_1]], &[&[OP_1], &short]], acts);
+            let mut trace = WalkTrace::default();
+            let read = charged(|| {
+                let answer = walk_trusting(
+                    &body,
+                    &subject,
+                    DoorBudget::DEFAULT,
+                    &HashSet::new(),
+                    Some(&mut trace),
+                );
+                assert!(answer.is_err(), "past the item limb");
+            });
+            // Every input: the subject's five coins and its acts, the acts' five
+            // each. The first is the breach; then its lock once more, the four
+            // others, and the acts' own outputs.
+            assert_eq!(read, (5 + acts + 5 * acts, 1 + 5 + acts), "{acts} acts");
+        }
+    }
+
+    /// A KEPT COUNT IS THE LOCK'S IT WAS READ FROM: different locks at one
+    /// output of two sources, and at two outputs of one, each answer their own
+    /// census, the first time and every other; an empty lock and one whose
+    /// checks are past what is kept too.
+    #[test]
+    fn item_a_kept_count_is_never_another_locks() {
+        use bsv_rs::script::op::{OP_CHECKMULTISIG, OP_CHECKSIG, OP_NOP, OP_SHA256};
+        let locks: [[Vec<u8>; 3]; 2] = [
+            [vec![OP_SHA256; 3], vec![], vec![OP_CHECKSIG; 70]],
+            [vec![OP_NOP; 40], vec![OP_CHECKMULTISIG], vec![OP_SHA256; 9]],
+        ];
+        for limit in [DoorBudget::DEFAULT.memory_limit, usize::MAX] {
+            let slices: Vec<Vec<&[u8]>> = locks
+                .iter()
+                .map(|of| of.iter().map(Vec::as_slice).collect())
+                .collect();
+            let (body, _) = over_locks(&[&slices[0], &slices[1]], 0);
+            let index = DoorIndex::read(&body).expect("the body reads");
+            let mut sources: Vec<(Source, &[Vec<u8>; 3])> = index
+                .txs
+                .keys()
+                .filter(|txid| index.path_trusted(txid))
+                .map(|txid| {
+                    let source = Source::read(&body, &index, txid).expect("held");
+                    let first = output_at(&body, source.outputs[0]).expect("in place").1;
+                    let of = locks.iter().find(|of| of[0] == first).expect("its locks");
+                    (source, of)
+                })
+                .collect();
+            assert_eq!(sources.len(), 2);
+            for _ in 0..3 {
+                for vout in 0..3 {
+                    for (source, of) in &mut sources {
+                        let lock = output_at(&body, source.outputs[vout]).expect("in place").1;
+                        assert_eq!(lock, of[vout]);
+                        assert_eq!(
+                            source.counts(vout, lock, limit),
+                            ItemCensus::of(lock, limit).work()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// THE CLAIM QUESTION IS ANSWERED ONCE A WALK (lane DOOR-ITEM-LIMB-FOLD-2):
+    /// each 64-byte transaction a BUMP carries made the walk read the whole
+    /// body again. The passes over the body are counted, and do not grow with
+    /// the number of such transactions, whether an entry names a BUMP or not.
+    #[test]
+    fn item_the_walk_reads_the_body_once_whatever_its_64_byte_transactions() {
+        let passes = |n: usize, named: Option<u8>| {
+            let (body, subject) = chain_of_64s(n, named);
+            PASSES.with(|p| p.set(0));
+            let verdict = walk(&body, &subject, DoorBudget::DEFAULT);
+            (PASSES.with(std::cell::Cell::get), verdict)
+        };
+        for n in [50, 100, 200] {
+            let (read, verdict) = passes(n, None);
+            assert_eq!(verdict.expect("valid").inputs_executed, n + 1);
+            assert_eq!(read, 1, "{n}: no entry names a BUMP");
+            // The last names its own BUMP: judged as unproven, as before.
+            let (read, verdict) = passes(n, Some(n as u8));
+            assert_eq!(verdict.expect("valid").inputs_executed, n + 1);
+            assert_eq!(read, 2, "{n}: one names its own");
+            // It names another's: the bad proof claim, in its words.
+            let (read, verdict) = passes(n, Some(3));
+            match verdict {
+                Err(EngineError::ScriptWalkInconclusive { reason, .. }) => {
+                    assert!(reason.contains("its entry names BUMP 3, which"), "{reason}");
+                }
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(read, 2, "{n}: one names another's");
+        }
+        let started = std::time::Instant::now();
+        let (read, verdict) = passes(4_000, None);
+        let took = started.elapsed();
+        assert!(verdict.is_ok() && read == 1);
+        println!("4,000 of 64 bytes: {took:?}");
+        assert!(took.as_secs() < 1, "{took:?}");
+    }
+
+    /// [`take_true_claims`] against bsv-rs's own stream, asked once a claim as
+    /// the walk asked it before: bodies in each frame whose 64-byte entries
+    /// name any BUMP, with a BUMP of several leaves, a duplicate leaf, a hash
+    /// at a higher level, and a transaction two BUMPs carry.
+    #[test]
+    fn item_the_one_pass_answers_each_claim_as_the_stream_does() {
+        use bsv_rs::primitives::{sha256d, to_var_int};
+        fn asked(body: &[u8], txid: &Hash32) -> Option<u64> {
+            let (mut carrying, mut position, mut named) = (Vec::new(), 0u64, None);
+            let mut claims = ClaimAsWritten::new();
+            let mut stream = BeefStream::new(body);
+            loop {
+                let before = stream.offset();
+                let Ok(Some(element)) = stream.next_element() else {
+                    break;
+                };
+                let claim = claims.of(body, stream.version(), before, &element);
+                match element {
+                    Element::Bump(bump) => {
+                        if bump.proven().any(|h| h == txid) {
+                            carrying.push(position);
+                        }
+                        position += 1;
+                    }
+                    Element::Tx { txid: id, .. } if id == *txid => named = claim,
+                    _ => {}
+                }
+            }
+            named.filter(|n| !carrying.contains(n))
+        }
+        let mut seed = 0x5eed_u64;
+        let mut roll = |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) % n
+        };
+        let (mut kept, mut cleared) = (0, 0);
+        for round in 0..400u32 {
+            let txs: Vec<Vec<u8>> = (0..4u32)
+                .map(|i| {
+                    let mut raw = raw_tx(1, &[&[0x51; 4]]);
+                    raw[5..9].copy_from_slice(&(round * 4 + i).to_le_bytes());
+                    raw
+                })
+                .collect();
+            let ids: Vec<Hash32> = txs.iter().map(|raw| sha256d(raw)).collect();
+            assert_eq!(txs[0].len(), AMBIGUOUS_MERKLE_LEAF_LEN);
+            // BUMP 0 carries 0 and 1; BUMP 1 carries 1 (again) beside a
+            // duplicate; BUMP 2 carries 2 and holds 3 at level 1 alone; BUMP 3
+            // carries 3.
+            let mut bumps = Vec::new();
+            let mut bump = |levels: &[Vec<(u8, u8, Option<&Hash32>)>]| {
+                bumps.extend(to_var_int(800_000));
+                bumps.push(levels.len() as u8);
+                for level in levels {
+                    bumps.push(level.len() as u8);
+                    for (offset, flag, hash) in level {
+                        bumps.extend_from_slice(&[*offset, *flag]);
+                        bumps.extend_from_slice(hash.map_or(&[][..], |h| &h[..]));
+                    }
+                }
+            };
+            bump(&[vec![(0, 2, Some(&ids[0])), (1, 2, Some(&ids[1]))]]);
+            bump(&[vec![(0, 2, Some(&ids[1])), (1, 1, None)]]);
+            bump(&[
+                vec![(0, 2, Some(&ids[2])), (1, 0, Some(&[7; 32]))],
+                vec![(1, 0, Some(&ids[3]))],
+            ]);
+            bump(&[vec![(0, 2, Some(&ids[3]))]]);
+            let v1 = roll(2) == 0;
+            let mut body = Vec::new();
+            if roll(2) == 0 {
+                body.extend_from_slice(&[1, 1, 1, 1]);
+                body.extend_from_slice(&ids[3]);
+            }
+            body.extend_from_slice(if v1 {
+                &[0x01, 0x00, 0xbe, 0xef]
+            } else {
+                &[0x02, 0x00, 0xbe, 0xef]
+            });
+            body.push(4);
+            body.append(&mut bumps);
+            body.push(4);
+            for raw in &txs {
+                let claim = match roll(5) {
+                    4 => vec![0],
+                    named => vec![1, named as u8],
+                };
+                if v1 {
+                    body.extend_from_slice(raw);
+                    body.extend(claim);
+                } else {
+                    body.extend(claim);
+                    body.extend_from_slice(raw);
+                }
+            }
+            let index = DoorIndex::read(&body).expect("the stream reads it");
+            for id in &ids {
+                let one = asked(&body, id);
+                assert_eq!(index.misnamed.get(id).copied(), one, "round {round}");
+                kept += usize::from(one.is_some());
+                cleared += usize::from(one.is_none());
+            }
+        }
+        assert!(kept > 400 && cleared > 400, "{kept} false, {cleared} not");
     }
 
     /// THE VARINT IS BSV-RS'S (0.6.0, lane L2-migrate-engine): the door
@@ -1778,6 +2738,14 @@ mod tests {
         assert_eq!(table(size_of::<Hash32>()), 114);
         assert_eq!(table(size_of::<(Hash32, Box<[usize]>)>()), 168);
         assert_eq!(DOOR_CHARGES.kept_tx, 168 + 114 + 168);
+        // The static pass holds a wider bucket a source ([`Source`]) while the
+        // index has long done growing, and its `seen` and its sources do not
+        // grow at one moment: inside the same charge.
+        let settled = |bucket: usize| (16 * (bucket + 1)).div_ceil(7) as u64;
+        let index = settled(size_of::<(Hash32, Place)>());
+        let (seen, source) = (size_of::<Hash32>(), size_of::<(Hash32, Source)>());
+        assert!(index + settled(seen) + table(source) <= DOOR_CHARGES.kept_tx);
+        assert!(index + table(seen) + settled(source) <= DOOR_CHARGES.kept_tx);
         assert_eq!(DOOR_CHARGES.kept_proven, 114);
         assert_eq!(DOOR_CHARGES.kept_pre_genesis_proven, 114);
         assert_eq!(DOOR_CHARGES.kept_input, grown(size_of::<Hash32>()));
