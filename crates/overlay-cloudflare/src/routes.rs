@@ -2002,9 +2002,9 @@ async fn submit_parts(
         // interpreter would refuse used to be broadcast anyway and refused by
         // the network. With the policy on, the completed BEEF (sources merged
         // above) runs the reference's 'scripts only' walk
-        // (`Engine::verify_scripts_only`: scripts executed, proofs trusted, the
-        // tracker never asked — a lagging tracker must never read as a refused
-        // tx, the D1 rule) BEFORE any broadcast. ONLY the INTERPRETER's verdict
+        // (`Engine::verify_scripts_only_with_estimate`: scripts executed,
+        // proofs trusted, the tracker never asked — a lagging tracker must
+        // never read as a refused tx, the D1 rule) BEFORE any broadcast. ONLY the INTERPRETER's verdict
         // refuses (400 `code: script-refused`, counted, nothing broadcast); a
         // walk-structural fault is logged + counted and the network stays the
         // judge. The policy is READ off the derived action (a fourth read,
@@ -2022,7 +2022,9 @@ async fn submit_parts(
             // Workers Logs (gate MED-2). The bracket is kept for `wrangler
             // dev`, where the clock runs.
             let walk_started = js_sys::Date::now();
-            let verdict = engine.verify_scripts_only(&gated_beef, &subject_txid).await;
+            let verdict = engine
+                .verify_scripts_only_with_estimate(&gated_beef, &subject_txid)
+                .await;
             script_verify_ms = js_sys::Date::now() - walk_started;
             let count = |name: &'static str| counters.bump(name, 1);
             // Lane DOOR-ITEM-LIMB: past any limb of the door's budget the scripts were not checked in full, and
@@ -2042,21 +2044,18 @@ async fn submit_parts(
                 ));
             }
             match verdict {
-                Ok(stats) => {
-                    // The item figure is the estimate's (`DoorEstimate::item_work`), and a body that is walked was
-                    // never estimated apart (only one about to be deferred is), so the static reads are made once
-                    // more for it. They passed inside the walk over these very bytes, so they answer here.
-                    let item = engine
-                        .door_estimate(&gated_beef, &subject_txid)
-                        .map_or_else(|_| "unread".to_string(), |read| read.item_work.to_string());
+                Ok(overlay_engine::engine::DoorEstimate {
+                    stats, item_work, ..
+                }) => {
                     script_walk_desc = format!(
-                        "txs={} inputs={} bytes={} hash={} sig={} work={} item={item}",
+                        "txs={} inputs={} bytes={} hash={} sig={} work={} item={}",
                         stats.unproven_txs,
                         stats.inputs_executed,
                         stats.script_bytes,
                         stats.hash_ops,
                         stats.sig_ops,
-                        stats.work_bytes
+                        stats.work_bytes,
+                        item_work
                     );
                     worker::console_log!(
                         "POST /submit(broadcast-gated): door walk PASSED for {subject_txid} ({script_walk_desc}; bracket {script_verify_ms:.1} ms)"
@@ -6026,7 +6025,7 @@ mod tests {
     #[test]
     fn the_door_walk_precedes_the_broadcast_and_only_the_interpreter_refuses() {
         let src = code_only(include_str!("routes.rs"));
-        let walk = ["engine.verify_scripts_", "only("].concat();
+        let walk = [".verify_scripts_", "only_with_estimate("].concat();
         assert_eq!(
             src.matches(&walk).count(),
             1,
@@ -6652,7 +6651,7 @@ mod tests {
             1,
             "the deferral is the budget's one consequence"
         );
-        let walk = ["engine.verify_scripts_", "only("].concat();
+        let walk = [".verify_scripts_", "only_with_estimate("].concat();
         assert!(
             prod.find(&deferral).unwrap() < prod.find(&walk).unwrap(),
             "deferred before the door walk and the broadcast: the consumer runs both"

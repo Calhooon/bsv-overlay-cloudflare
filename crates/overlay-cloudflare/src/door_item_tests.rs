@@ -276,7 +276,7 @@ fn item_w_the_route_returns_before_any_deferral_or_broadcast() {
     let answer = "return gated_not_yet_answer(&stop, budget.resumed_mid_walk(), counters);";
     let first = at("engine.door_estimate(&gated_beef, &subject_txid);");
     let early = first + parts[first..].find(answer).unwrap();
-    let door = at("engine.verify_scripts_only(&gated_beef, &subject_txid).await");
+    let door = at(".verify_scripts_only_with_estimate(&gated_beef, &subject_txid)");
     let late = door + parts[door..].find(answer).unwrap();
     assert!(early - first < 300 && late - door < 900);
     assert!(parts[first..early].contains("gated_not_yet(&read, &subject_txid)"));
@@ -284,12 +284,29 @@ fn item_w_the_route_returns_before_any_deferral_or_broadcast() {
     for arm in [&parts[first..early], &parts[door..late]] {
         assert!(arm.contains("counters.reason(SubmitReason::WalkCouldNotRun);"));
     }
-    // A walk that passed prints the item figure of the estimate over the same
-    // bytes, its own statistics naming none.
-    let passed = &parts[late..at("door walk PASSED for {subject_txid}")];
-    assert!(passed.contains(".door_estimate(&gated_beef, &subject_txid)"));
-    assert!(passed.contains("read.item_work.to_string()"));
-    assert!(passed.contains("sig={} work={} item={item}\","));
+    // One walk, and the one estimate is the body's that is about to be
+    // deferred: a walk that passed prints its own item figure.
+    assert_eq!(parts.matches("verify_scripts_only").count(), 2);
+    assert_eq!(
+        parts.matches(".verify_scripts_only_with_estimate(").count(),
+        1
+    );
+    assert!(parts.contains("(`Engine::verify_scripts_only_with_estimate`:"));
+    assert_eq!(parts.matches("door_estimate(").count(), 1);
+    assert!(first < door);
+    let line = r#"door walk PASSED for {subject_txid} ({script_walk_desc}; bracket {script_verify_ms:.1} ms)""#;
+    let passed = &parts[late..at(line)];
+    assert!(passed.contains(
+        r#""txs={} inputs={} bytes={} hash={} sig={} work={} item={}",
+                        stats.unproven_txs,
+                        stats.inputs_executed,
+                        stats.script_bytes,
+                        stats.hash_ops,
+                        stats.sig_ops,
+                        stats.work_bytes,
+                        item_work
+                    );"#
+    ));
     // The first is asked of a body about to be deferred, where the door runs.
     let budget = at("WorkBudget::InRequest && !work.fits_request() {");
     assert!(budget < first && first - budget < 900);
@@ -682,6 +699,6 @@ fn item_w_a_refused_script_is_answered_before_it_is_deferred() {
     assert!(estimated < refused && refused < deferred);
     assert!(parts[refused..deferred]
         .contains("return script_refused_answer(&refusal, &gated_beef, env, ctx, counters);"));
-    let walked = parts.find("engine.verify_scripts_only(").unwrap();
+    let walked = parts.find(".verify_scripts_only_with_estimate(").unwrap();
     assert!(parts[walked..].contains("script_refused_answer("));
 }
