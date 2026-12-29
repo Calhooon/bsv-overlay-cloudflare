@@ -781,12 +781,30 @@ impl FormStop {
     }
 }
 
-/// [`FormStop`]'s response, logged.
+/// The most characters of an engine error [`counted_failure`] gives the log.
+pub(crate) const FAILED_WORDS_MAX: usize = 500;
+
+/// The engine's own submit ended in `e`: one of the unlisted form's two answers is counted, and the status is answered
+/// as the "(submit failed)" line names it, with the engine's words for the form (the transaction it names, and why),
+/// bounded. Any other error counts in no row of its own and is its bare status.
+pub(crate) fn counted_failure(e: &EngineError, counters: &SubmitCounters) -> String {
+    counters.unlisted_form(e);
+    let status = engine_error_status(e);
+    if crate::ops::unlisted_form_counter(e).is_none() {
+        return status.to_string();
+    }
+    let words: String = e.to_string().chars().take(FAILED_WORDS_MAX).collect();
+    format!("{status}: {words}")
+}
+
+/// [`FormStop`]'s response, logged and counted: the one answer of both places the gated arm asks.
 fn form_stop_answer(
     stop: &FormStop,
     earlier_run_posted: bool,
     fetched: &[(String, String)],
+    counters: &SubmitCounters,
 ) -> worker::Result<Response> {
+    counters.unlisted_form(&stop.error);
     let message = stop.message(earlier_run_posted, fetched);
     let answer = engine_error_answer(&stop.error, &message);
     worker::console_log!(
@@ -1831,7 +1849,7 @@ async fn submit_parts(
             Ok(Err(e)) => return invalid(&e),
             Err(stop) => {
                 counters.reason(SubmitReason::engine(&stop.error));
-                return form_stop_answer(&stop, budget.resumed_mid_walk(), &[]);
+                return form_stop_answer(&stop, budget.resumed_mid_walk(), &[], counters);
             }
         };
         let missing = read.missing_sources().to_vec();
@@ -1872,7 +1890,7 @@ async fn submit_parts(
                 Ok((_, Err(e))) => return invalid(&e),
                 Err(stop) => {
                     counters.reason(SubmitReason::engine(&stop.error));
-                    return form_stop_answer(&stop, budget.resumed_mid_walk(), &raws);
+                    return form_stop_answer(&stop, budget.resumed_mid_walk(), &raws, counters);
                 }
             }
         } else {
@@ -2768,7 +2786,7 @@ async fn submit_parts(
         }
         Err(e) => {
             counters.reason(SubmitReason::engine(&e));
-            let status = engine_error_status(&e);
+            let status = counted_failure(&e, counters);
             worker::console_log!("POST /submit -> {} (submit failed)", status);
             return engine_error_answer(&e, &e.to_string()).response();
         }
@@ -4819,6 +4837,11 @@ pub async fn admin_readmit(
             walk_not_now(env, &stop, "POST /admin/readmit", None).await
         }
         Err(e) => {
+            if let (Some(name), Ok(db)) =
+                (crate::ops::unlisted_form_counter(&e), env.d1("OVERLAY_DB"))
+            {
+                crate::ops::bump_counter(&db, name, 1).await;
+            }
             let status = engine_error_status(&e);
             worker::console_log!("POST /admin/readmit -> {status} (resubmit: {e})");
             engine_error_answer(&e, &e.to_string()).response()
