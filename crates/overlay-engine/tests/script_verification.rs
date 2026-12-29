@@ -1887,3 +1887,125 @@ async fn door_low_shapes_sit_under_a_quarter_of_the_work_budget() {
     let together = rows[0].2.work_bytes + rows[4].2.work_bytes;
     assert!(together < quarter, "{together}");
 }
+
+/// What the door charges LOW's every-hand shapes that put a SECOND ACT OVER AN
+/// UNPROVEN FIRST (lane DOOR-ITEM-LIMB-POLICY; the keeper's "held to" clause,
+/// "that product's honest scripts stay inside it, pinned"): a SETTLE over a
+/// JOIN with no block yet, and a REFUND over a JOIN with no block yet. Each is
+/// the real mainnet covenant spend (its real unlocking bytes) over the real
+/// pot lock, which this builds a JOIN to carry — two seats, each coin 40
+/// unproven P2PKH hops deep (the deepest the fleet's record names, as the work
+/// pin above). The JOIN has no block, so the door walks the covenant AND the
+/// whole unproven ancestry: the heaviest honest shape the item limb must leave
+/// room for. `door_estimate` is the static pass alone, no script run, so the
+/// covenant need not re-verify against the JOIN's outpoint; the item census
+/// reads the same real scripts either way. What
+/// each is held to is the pins' below.
+async fn low_second_acts() -> Vec<(&'static str, WalkStats)> {
+    const HOPS: usize = 40;
+    let engine = engine(None);
+    let key = PrivateKey::from_hex(&"11".repeat(32)).expect("a fixed key");
+
+    let mut rows = Vec::new();
+    for (name, funding_hex, spend_hex) in [
+        (
+            "a SETTLE over a JOIN with no block yet",
+            ENFORCED_FUNDING_HEX,
+            ENFORCED_SETTLE_HEX,
+        ),
+        (
+            "a REFUND over a JOIN with no block yet",
+            REFUND_FUNDING_HEX,
+            REFUND_HEX,
+        ),
+    ] {
+        // The real pot lock the JOIN creates (the covenant leg's funding
+        // output 0), carried by a JOIN with no block yet over two seats'
+        // coins 40 unproven hops deep.
+        let pot_lock = Transaction::from_hex(funding_hex.trim())
+            .expect("the real covenant funding")
+            .outputs[0]
+            .locking_script
+            .clone();
+        let mut join = Transaction::new();
+        for seat in 0..2 {
+            let tip = p2pkh_hop_chain(&key, HOPS, 10_000 + seat).await;
+            join.add_input_from_tx(tip, 0, P2PKH::unlock(&key, SignOutputs::All, false))
+                .unwrap();
+        }
+        join.outputs.push(TransactionOutput::new(19_000, pot_lock));
+        join.sign().await.expect("the JOIN signs");
+
+        // The real second act over the unproven JOIN: its single input spends
+        // the JOIN's pot, carrying the real covenant's own unlocking bytes
+        // (push-only), and it pays the real spend's outputs. Built fresh, so
+        // the subject's txid is its own and the JOIN is its source in the BEEF
+        // (a field-mutated, from_hex spend keeps its cached id and source).
+        let real = Transaction::from_hex(spend_hex.trim()).expect("the real second act");
+        assert_eq!(real.inputs.len(), 1, "the covenant spend is one input");
+        let unlock_bytes = real.inputs[0]
+            .unlocking_script
+            .as_ref()
+            .expect("the covenant unlock")
+            .to_binary();
+        let mut spend = Transaction::new();
+        spend
+            .add_input_from_tx(join, 0, P2PKH::unlock(&key, SignOutputs::All, false))
+            .unwrap();
+        spend.inputs[0].unlocking_script = Some(UnlockingScript::from_script(
+            Script::from_binary(&unlock_bytes).expect("the covenant unlock parses"),
+        ));
+        for out in &real.outputs {
+            spend.outputs.push(out.clone());
+        }
+        let beef = spend.to_beef(false).expect("the second act's BEEF");
+        let stats = engine
+            .door_estimate(&beef, &spend.id())
+            .expect("the static pass runs over the second act");
+        println!(
+            "door, LOW second act: {name}: body {} bytes, item {} = {:.2} % of the item \
+             budget, work {} = {:.2} % of its budget, memory {} = {:.2} % of its limb (two seats, \
+             {HOPS} hops each)",
+            beef.len(),
+            stats.item_work,
+            stats.item_work as f64 * 100.0 / DoorBudget::DEFAULT.max_item_work as f64,
+            stats.work_bytes,
+            stats.work_bytes as f64 * 100.0 / DoorBudget::DEFAULT.max_work_bytes as f64,
+            stats.memory_bytes,
+            stats.memory_bytes as f64 * 100.0 / DoorBudget::DEFAULT.max_memory_bytes as f64,
+        );
+        rows.push((name, stats));
+    }
+    rows
+}
+
+/// LOW's second acts ([`low_second_acts`]), every one under a QUARTER of the
+/// item budget: a later rate that breaks LOW's own hand reds here.
+#[tokio::test]
+async fn door_low_second_acts_sit_under_a_quarter_of_the_item_budget() {
+    let limit = DoorBudget::DEFAULT.max_item_work;
+    for (name, stats) in low_second_acts().await {
+        assert!(
+            stats.item_work < limit / 4,
+            "{name} is charged {} of an item budget of {limit}: STOP and report the figure, do \
+             not widen the margin",
+            stats.item_work,
+        );
+    }
+}
+
+/// The same bodies' WORK, every one under HALF of its budget: the JOIN with its
+/// hops and the covenant leg TOGETHER, where the work pin above holds each of
+/// them alone under a quarter.
+#[tokio::test]
+async fn door_low_second_acts_sit_under_half_of_the_work_budget() {
+    let limit = DoorBudget::DEFAULT.max_work_bytes;
+    for (name, stats) in low_second_acts().await {
+        assert!(
+            stats.work_bytes < limit / 2,
+            "{name} is charged {} of a work budget of {limit}: STOP and report the figure, do \
+             not widen the margin",
+            stats.work_bytes,
+        );
+    }
+}

@@ -361,6 +361,25 @@ pub fn settle(status: u16) -> Settle {
     }
 }
 
+/// PURE. What a run's whole answer does to its job: a corroboration that
+/// paused without advancing is queued again; a walk that could not run
+/// (`walk-could-not-run`, lane DOOR-ITEM-LIMB-FOLD) is the answer, though its
+/// status is a 503: the door read it from the bytes, so every later run of the
+/// same bytes answers the same. The poll serves it whole, with its `limb`,
+/// `retryable` and `retryAfterSecs`. Every other answer is [`settle`]'s.
+pub fn settle_answer(status: u16, body: &str) -> Settle {
+    if resume_point(status, body).is_some() {
+        return Settle::Again;
+    }
+    let never_ran = serde_json::from_str::<serde_json::Value>(body)
+        .is_ok_and(|v| v["code"] == crate::routes::WALK_NOT_NOW_CODE);
+    if never_ran {
+        Settle::Done
+    } else {
+        settle(status)
+    }
+}
+
 /// PURE. Is a job with this state, untouched since `updated_at`, still being
 /// worked (so a re-presentation names it and writes nothing)?
 pub fn job_open(state: &str, updated_at: i64, now: i64) -> bool {
@@ -1283,13 +1302,7 @@ pub async fn run_job(
             return;
         }
     }
-    // a paused answer that did not advance is no verdict: the job is queued again
-    let settled = if resume_point(status, &text).is_some() {
-        Settle::Again
-    } else {
-        settle(status)
-    };
-    match settled {
+    match settle_answer(status, &text) {
         Settle::Done => {
             worker::console_log!(
                 "NL-6c: job {reference} done ({status}) for {}",

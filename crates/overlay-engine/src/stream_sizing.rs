@@ -17,7 +17,8 @@
 //! thing costs ([`StreamCharges`]), and stops at the first element that takes
 //! the estimate past the caller's limit. The caller then does not open the
 //! stream. It is a BUDGET, never a refusal: what a caller does with a breach
-//! is its own (the script door answers "the network judges").
+//! is its own (the gated script door answers "not yet": nothing broadcast,
+//! admitted or queued).
 //!
 //! The estimate is an UPPER bound by construction, not a measurement: every
 //! growing buffer is charged three times its contents (a `Vec` that doubles
@@ -476,7 +477,7 @@ pub fn path_proof_limb(path: &[u8], max_proof_nodes: u64) -> Result<ProofFrame, 
 
 /// The subject a BRC-95 atomic prefix names, display hex, read from its 32
 /// bytes without a parse.
-fn atomic_subject(body: &[u8]) -> Option<String> {
+pub(crate) fn atomic_subject(body: &[u8]) -> Option<String> {
     let word = u32::from_le_bytes(body.get(..4)?.try_into().ok()?);
     if word != ATOMIC_BEEF {
         return None;

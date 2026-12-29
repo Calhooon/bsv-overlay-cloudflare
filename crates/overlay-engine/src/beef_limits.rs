@@ -34,9 +34,11 @@
 //! inputs (ts-stack@fb1b2da packages/overlays/overlay-express/src/OverlayExpress.ts
 //! 2655-2693; packages/overlays/overlay/src/Engine.ts 1711-1724).
 
+use std::collections::HashMap;
 use std::io::Read;
 
-use bsv_rs::transaction::beef_stream::{display_hex, Hash32, Step, StreamError};
+use bsv_rs::transaction::beef_stream::{display_hex, Bump, Hash32, Leaf, Node, Step, StreamError};
+use bsv_rs::transaction::MerklePathLeaf;
 use bsv_rs::transaction::{
     verify_stream_structure, Beef, BeefDecoder, BeefStream, Element, Headers, MerklePath,
     Transaction, Verdict,
@@ -295,9 +297,143 @@ pub fn structure_roots(bytes: &[u8]) -> Result<Vec<(u64, String)>, Refusal> {
 /// with one. The refusal is for invalid bytes and reads
 /// `invalid BEEF at byte <offset>: <kind and its data>`. `_door` names where
 /// the reader stands; nothing of it is consulted.
+///
+/// EACH MERKLE PATH IS WALKED ONCE, by the stream. bsv-rs's own reader of a
+/// path walks it twice more over hex strings, and enters each level-0 leaf in
+/// a table at every level of the path (65,000 leaves under a path of 64
+/// levels: four million entries), so at the proof limb's edge it cost ten
+/// times the stream. The paths are taken from the stream instead
+/// ([`path_as_the_sdk_reads_it`]) and bsv-rs reads the rest of the frame. A
+/// path its reader would not take, or would read otherwise, sends the whole
+/// body to `Beef::from_binary`, whose answer and words stand: this function
+/// answers for every body what the stream and then `Beef::from_binary`
+/// answer (the differential
+/// `parse_beef_answers_what_the_stream_then_the_sdk_answer`).
 pub fn parse_beef(bytes: &[u8], _door: &BeefLimits) -> bsv_rs::Result<Beef> {
-    read_beef(bytes).map_err(|refusal| refused(&refusal))?;
+    let mut paths: Option<Vec<MerklePath>> = Some(Vec::new());
+    let mut paths_end = None;
+    let read = fold_held(bytes, |element| {
+        if let Element::Bump(bump) = element {
+            paths_end = usize::try_from(bump.offset.saturating_add(bump.wire_len)).ok();
+            match (path_as_the_sdk_reads_it(bump), &mut paths) {
+                (Some(path), Some(paths)) => paths.push(path),
+                _ => paths = None,
+            }
+        }
+    })
+    .map_err(|refusal| refused(&refusal))?;
+    let head = if read.subject.is_some() {
+        ATOMIC_HEADER_BYTES + 4
+    } else {
+        4
+    };
+    if let (Some(paths), Some(end)) = (paths, paths_end) {
+        if let (Some(head), Some(rest)) = (bytes.get(..head), bytes.get(end..)) {
+            // The same frame with no path: a count of 0 in their place.
+            let bare = [head, &[0], rest].concat();
+            if let Ok(mut beef) = Beef::from_binary(&bare) {
+                beef.bumps = paths;
+                return Ok(beef);
+            }
+        }
+    }
+    #[cfg(test)]
+    WHOLE_READS.with(|n| n.set(n.get() + u64::from(read.bumps > 0)));
     Beef::from_binary(bytes)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The bodies with a path this thread handed whole to bsv-rs's reader.
+    static WHOLE_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// A path the stream read, as bsv-rs's own reader (`MerklePath::from_reader`)
+/// holds it: each level by offset, the hashes as display hex. `None` where
+/// that reader refuses a path the stream takes, or may read it otherwise:
+/// - a height or an offset past 32 bits, which it narrows by the target's
+///   word (refused on `wasm32`);
+/// - an offset given twice in one level;
+/// - a node paired with a duplicate on its LEFT that another node then needs
+///   ([`left_duplicate_below`]).
+///
+/// Everything else it checks (the walk to one root, a missing sibling, a node
+/// that disagrees, a flag, an offset outside its level) the stream checked.
+fn path_as_the_sdk_reads_it(bump: Bump) -> Option<MerklePath> {
+    if left_duplicate_below(&bump.levels) {
+        return None;
+    }
+    let block_height = u32::try_from(bump.block_height).ok()?;
+    let mut path = Vec::with_capacity(bump.levels.len());
+    for mut level in bump.levels {
+        level.sort_by_key(|leaf| leaf.offset);
+        if level
+            .windows(2)
+            .any(|pair| pair[0].offset == pair[1].offset)
+            || level
+                .last()
+                .is_some_and(|l| u32::try_from(l.offset).is_err())
+        {
+            return None;
+        }
+        path.push(
+            level
+                .iter()
+                .map(|leaf| match &leaf.node {
+                    Node::Hash(hash) => MerklePathLeaf {
+                        offset: leaf.offset,
+                        hash: Some(display_hex(hash)),
+                        txid: leaf.client,
+                        duplicate: false,
+                    },
+                    Node::Duplicate => MerklePathLeaf::new_duplicate(leaf.offset),
+                })
+                .collect(),
+        );
+    }
+    Some(MerklePath { block_height, path })
+}
+
+/// Whether some node of the path needs, as its sibling, a node COMPUTED with a
+/// duplicate on its left (a duplicate at an even offset): bsv-rs's path reader
+/// refuses that shape (`LeftDuplicateBelow`) and the stream takes it. The
+/// levels are the stream's, already walked to one root.
+fn left_duplicate_below(levels: &[Vec<Leaf>]) -> bool {
+    let left = |leaf: &Leaf| leaf.node == Node::Duplicate && leaf.offset.is_multiple_of(2);
+    if !levels.iter().flatten().any(left) {
+        return false;
+    }
+    // Each node a level-0 hash climbs through, and whether it is whole.
+    let mut needed: HashMap<u64, bool> = levels
+        .first()
+        .into_iter()
+        .flatten()
+        .filter(|leaf| leaf.node != Node::Duplicate)
+        .map(|leaf| (leaf.offset, true))
+        .collect();
+    for leaves in levels {
+        let given: HashMap<u64, bool> = leaves
+            .iter()
+            .map(|leaf| (leaf.offset, leaf.node != Node::Duplicate))
+            .collect();
+        let mut above: HashMap<u64, bool> = HashMap::with_capacity(needed.len());
+        for (&offset, &whole) in &needed {
+            let sibling = offset ^ 1;
+            let mut whole = whole || given.get(&offset) == Some(&true);
+            match given.get(&sibling) {
+                Some(true) => {}
+                Some(false) => whole &= sibling % 2 == 1,
+                None if needed.get(&sibling) == Some(&false) => return true,
+                None => {}
+            }
+            above
+                .entry(offset / 2)
+                .and_modify(|w| *w &= whole)
+                .or_insert(whole);
+        }
+        needed = above;
+    }
+    false
 }
 
 /// The subject a read names: the explicit txid, then the atomic txid, then,
@@ -941,6 +1077,7 @@ mod door_shapes;
 mod door_pin {
     use super::door_shapes as shapes;
     use super::*;
+    use bsv_rs::primitives::to_var_int;
 
     /// `0200BEEF`, one BUMP at height 800,000 whose tree-height byte is 65.
     fn tree_height_65() -> Vec<u8> {
@@ -948,6 +1085,226 @@ mod door_pin {
         bin.extend_from_slice(&[0xfe, 0x00, 0x35, 0x0c, 0x00]);
         bin.push(65);
         bin
+    }
+
+    /// What a reader answers of `bytes`: its refusal's words, or the whole
+    /// body as it holds it.
+    fn answer(read: bsv_rs::Result<Beef>) -> Result<String, String> {
+        read.map_err(|e| e.to_string()).map(|beef| {
+            for entry in &beef.txs {
+                assert!(beef.find_txid(&entry.txid()).is_some(), "the index");
+            }
+            format!(
+                "{} {:?} {:?} {:?}",
+                beef.version, beef.atomic_txid, beef.bumps, beef.txs
+            )
+        })
+    }
+
+    /// A deterministic xorshift.
+    fn next(rng: &mut u64) -> u64 {
+        *rng ^= *rng << 13;
+        *rng ^= *rng >> 7;
+        *rng ^= *rng << 17;
+        *rng
+    }
+
+    /// One path the stream takes, most of the time: random leaves at level 0,
+    /// each missing sibling given as a hash or as a duplicate (on either side),
+    /// and now and then a node no walk needs, an offset given twice, or an
+    /// offset past 32 bits.
+    fn random_path(rng: &mut u64, proves: Option<Hash32>) -> Vec<u8> {
+        let height = 1 + (next(rng) % 7) as usize;
+        let tall = next(rng).is_multiple_of(9);
+        let levels = if tall { 40 } else { height };
+        let base = if tall && next(rng).is_multiple_of(2) {
+            1u64 << 33
+        } else {
+            0
+        };
+        let hash = |rng: &mut u64| -> Hash32 {
+            let mut h = [0u8; 32];
+            h[..8].copy_from_slice(&next(rng).to_le_bytes());
+            h
+        };
+        let mut nodes: Vec<(u64, Hash32)> = Vec::new();
+        for _ in 0..=(next(rng) % 6) {
+            let offset = base + next(rng) % (1 << height);
+            if nodes.iter().all(|(o, _)| *o != offset) {
+                nodes.push((offset, hash(rng)));
+            }
+        }
+        if let Some(txid) = proves {
+            nodes[0].1 = txid;
+        }
+        let mut out = to_var_int(800_000 + next(rng) % 3);
+        out.push(levels as u8);
+        for level in 0..levels {
+            let mut given: Vec<(u64, u8, Hash32)> = Vec::new();
+            if level == 0 {
+                given.extend(
+                    nodes
+                        .iter()
+                        .map(|(o, h)| (*o, 2 * (next(rng) % 2) as u8, *h)),
+                );
+            }
+            let mut above: Vec<(u64, Hash32)> = Vec::new();
+            for &(offset, node) in &nodes {
+                let sibling = offset ^ 1;
+                let other = match nodes.iter().find(|(o, _)| *o == sibling) {
+                    Some((_, h)) => Some(*h),
+                    None if next(rng).is_multiple_of(if sibling % 2 == 0 { 9 } else { 3 }) => {
+                        given.push((sibling, 1, [0; 32]));
+                        None
+                    }
+                    None => {
+                        let h = hash(rng);
+                        given.push((sibling, 0, h));
+                        Some(h)
+                    }
+                };
+                let other = other.unwrap_or(node);
+                let pair = if offset % 2 == 0 {
+                    [node, other].concat()
+                } else {
+                    [other, node].concat()
+                };
+                if above.iter().all(|(o, _)| *o != offset / 2) {
+                    above.push((offset / 2, bsv_rs::primitives::sha256d(&pair)));
+                }
+            }
+            match next(rng) % 40 {
+                0 if !given.is_empty() => given.push(given[0]),
+                1 => given.push(((base >> level) + 1 + next(rng) % 4, 0, [level as u8; 32])),
+                _ => {}
+            }
+            if next(rng).is_multiple_of(2) {
+                given.reverse();
+            }
+            out.extend(to_var_int(given.len() as u64));
+            for (offset, flag, h) in given {
+                out.extend(to_var_int(offset));
+                out.push(flag);
+                if flag != 1 {
+                    out.extend_from_slice(&h);
+                }
+            }
+            nodes = above;
+        }
+        out
+    }
+
+    /// One pass, and the same answer: over generated bodies (V1, V2 and the
+    /// atomic frame; no path to four, among them every shape bsv-rs's path
+    /// reader refuses and the stream takes) and their mutations, `parse_beef`
+    /// holds what the stream's answer and then `Beef::from_binary` hold, words
+    /// and order included; and natively every body with a path it hands whole
+    /// to `Beef::from_binary` is one that reader refuses, or one with an
+    /// offset past 32 bits.
+    #[test]
+    fn parse_beef_answers_what_the_stream_then_the_sdk_answer() {
+        let mut rng = 0x0dd0_1234_5678_9abc_u64;
+        let (mut read, mut refused_by_the_sdk, mut refused_by_the_stream) = (0, 0, 0);
+        let mut taken_whole = 0;
+        let mut kinds: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
+        for round in 0..2_000u32 {
+            let tx = |prev: [u8; 32], salt: u32| {
+                let mut raw = 1u32.to_le_bytes().to_vec();
+                raw.push(1);
+                raw.extend_from_slice(&prev);
+                raw.extend_from_slice(&salt.to_le_bytes());
+                raw.extend_from_slice(&[0, 0xff, 0xff, 0xff, 0xff, 1]);
+                raw.extend_from_slice(&1_000u64.to_le_bytes());
+                raw.extend_from_slice(&[1, 0x51, 0, 0, 0, 0]);
+                raw
+            };
+            let parent = tx([0xaa; 32], round);
+            let id = bsv_rs::primitives::sha256d(&parent);
+            let child = tx(id, 0);
+            let paths = next(&mut rng) % 5;
+            let v2 = next(&mut rng).is_multiple_of(2);
+            let mut body = Vec::new();
+            if next(&mut rng).is_multiple_of(3) {
+                body.extend_from_slice(&[1, 1, 1, 1]);
+                body.extend_from_slice(&bsv_rs::primitives::sha256d(&child));
+            }
+            body.extend_from_slice(&[1 + u8::from(v2), 0, 0xbe, 0xef, paths as u8]);
+            for at in 0..paths {
+                body.extend(random_path(&mut rng, (at == 0).then_some(id)));
+            }
+            body.push(2);
+            let claim = u8::from(paths > 0);
+            if v2 {
+                body.push(claim);
+                body.extend(vec![0; usize::from(claim)]);
+                body.extend_from_slice(&parent);
+                body.push(0);
+                body.extend_from_slice(&child);
+            } else {
+                body.extend_from_slice(&parent);
+                body.push(claim);
+                body.extend(vec![0; usize::from(claim)]);
+                body.extend_from_slice(&child);
+                body.push(0);
+            }
+            for mutation in 0..4 {
+                let mut bytes = body.clone();
+                if mutation > 0 {
+                    let at = next(&mut rng) as usize % bytes.len();
+                    match next(&mut rng) % 3 {
+                        0 => bytes[at] ^= 1 << (next(&mut rng) % 8),
+                        1 => bytes.insert(at, bytes[at]),
+                        _ => bytes[at] = (next(&mut rng) % 4) as u8,
+                    }
+                }
+                let wide = {
+                    let mut wide = false;
+                    let _ = fold_held(&bytes, |element| {
+                        if let Element::Bump(bump) = element {
+                            wide |= u32::try_from(bump.block_height).is_err()
+                                || bump
+                                    .levels
+                                    .iter()
+                                    .flatten()
+                                    .any(|leaf| u32::try_from(leaf.offset).is_err());
+                        }
+                    });
+                    wide
+                };
+                let stream = read_beef(&bytes);
+                let expected = answer(
+                    stream
+                        .clone()
+                        .map_err(|refusal| refused(&refusal))
+                        .and_then(|_| Beef::from_binary(&bytes)),
+                );
+                let before = WHOLE_READS.with(std::cell::Cell::get);
+                let got = answer(parse_beef(&bytes, &ENGINE_BEEF_LIMITS));
+                assert_eq!(got, expected, "{}", hex::encode(&bytes));
+                let whole = WHOLE_READS.with(std::cell::Cell::get) > before;
+                taken_whole += u32::from(whole);
+                match (&stream, &expected) {
+                    (Err(_), _) => refused_by_the_stream += 1,
+                    (Ok(_), Err(words)) => {
+                        refused_by_the_sdk += 1;
+                        let kind = words
+                            .split(|c: char| c.is_ascii_digit())
+                            .next()
+                            .unwrap_or_default();
+                        *kinds.entry(kind.to_string()).or_default() += 1;
+                    }
+                    (Ok(_), Ok(_)) => {
+                        read += 1;
+                        assert!(!whole || wide, "read twice: {}", hex::encode(&bytes));
+                    }
+                }
+            }
+        }
+        println!(
+            "parse_beef: {read} read, {refused_by_the_stream} refused by the stream, \
+             {refused_by_the_sdk} by bsv-rs's reader alone; {taken_whole} handed to it whole; {kinds:?}"
+        );
+        assert!(read > 2_000 && refused_by_the_stream > 1_000 && refused_by_the_sdk > 200);
     }
 
     #[test]
