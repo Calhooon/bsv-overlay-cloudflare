@@ -1157,15 +1157,17 @@ pub struct WalkStats {
     pub subject_judged: bool,
 }
 
-/// What [`Engine::door_estimate`] answers for a body inside every limb: what
-/// a walk of it would be charged, read from its bytes with no script run.
+/// What a body inside every limb is charged, the item limb's figure beside the
+/// [`WalkStats`]: by [`Engine::door_estimate`], read from its bytes with no
+/// script run, or by [`Engine::verify_scripts_only_with_estimate`], beside the
+/// walk that ran.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DoorEstimate {
-    /// The counts and the charges under the work and the memory limb, as a
-    /// walk to the end would report them. Nothing was executed, so
-    /// `unproven_txs` and `inputs_executed` are 0 and `subject_judged` is
-    /// `false`.
+    /// The counts and the charges under the work and the memory limb: a
+    /// walk's own, or, from [`Engine::door_estimate`], as a walk to the end
+    /// would report them. There nothing was executed, so `unproven_txs` and
+    /// `inputs_executed` are 0 and `subject_judged` is `false`.
     pub stats: WalkStats,
     /// The item estimate charged against the budget
     /// ([`DoorBudget::max_item_work`]), made over every reachable input.
@@ -1691,6 +1693,22 @@ impl Engine {
         subject_txid: &str,
     ) -> Result<WalkStats, EngineError> {
         crate::script_door::walk(beef_bytes, subject_txid, self.walk_budget)
+            .map(|walked| walked.stats)
+    }
+
+    /// [`Engine::verify_scripts_only`], the same walk under the same budget
+    /// with the same errors, answering a [`DoorEstimate`]: the walk's own
+    /// statistics as `stats`, and as `item_work` the item estimate it was
+    /// charged before a script ran. One pass: the static part is made once,
+    /// inside the walk, so a caller that wants the figure of a body it walks
+    /// needs no [`Engine::door_estimate`] of it.
+    #[allow(clippy::unused_async, reason = "the twin of `verify_scripts_only`")]
+    pub async fn verify_scripts_only_with_estimate(
+        &self,
+        beef_bytes: &[u8],
+        subject_txid: &str,
+    ) -> Result<DoorEstimate, EngineError> {
+        crate::script_door::walk(beef_bytes, subject_txid, self.walk_budget)
     }
 
     /// Whether `beef_bytes` holds an unproven transaction of the form of
@@ -1742,7 +1760,7 @@ impl Engine {
         subject_txid: &str,
         budget: DoorBudget,
     ) -> Result<WalkStats, EngineError> {
-        crate::script_door::walk(beef_bytes, subject_txid, budget)
+        crate::script_door::walk(beef_bytes, subject_txid, budget).map(|walked| walked.stats)
     }
 
     // ========================================================================

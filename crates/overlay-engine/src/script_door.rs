@@ -956,7 +956,7 @@ pub(crate) fn walk(
     beef_bytes: &[u8],
     subject_txid: &str,
     budget: DoorBudget,
-) -> Result<WalkStats, EngineError> {
+) -> Result<DoorEstimate, EngineError> {
     walk_trusting(beef_bytes, subject_txid, budget, &HashSet::new(), None)
 }
 
@@ -1198,20 +1198,21 @@ pub(crate) fn estimate(
 /// submit passed over: neither checked nor descended), and recording what it
 /// reached in `trace` for a caller that checks roots. The door trusts nothing; the engine's submit trusts
 /// what a carried predecessor's landing already walked (the E1D delta fold,
-/// L4). One walker for both (bsv-low #592).
+/// L4). One walker for both (bsv-low #592). It answers the walk's own
+/// statistics and the item figure its one [`static_part`] was judged by.
 pub(crate) fn walk_trusting(
     beef_bytes: &[u8],
     subject_txid: &str,
     budget: DoorBudget,
     trusted: &HashSet<String>,
     mut trace: Option<&mut WalkTrace>,
-) -> Result<WalkStats, EngineError> {
+) -> Result<DoorEstimate, EngineError> {
     let StaticPart {
         memory_bytes: frame_bytes,
         index,
         subject,
         trusted: mut seen,
-        ..
+        estimate: DoorEstimate { item_work, .. },
     } = static_part(
         beef_bytes,
         subject_txid,
@@ -1549,7 +1550,7 @@ pub(crate) fn walk_trusting(
             ));
         }
     }
-    Ok(stats)
+    Ok(DoorEstimate { stats, item_work })
 }
 
 /// The first unlocking script that is not push-only among the transactions
@@ -2150,14 +2151,14 @@ mod tests {
             ("memory", memory, DoorLimb::Memory, 1),
         ] {
             let (body, subject) = over_locks(&[&[&first], &[one; 12]], 0);
-            let past = |answer: Result<WalkStats, EngineError>| match answer {
+            let past = |answer: Result<DoorEstimate, EngineError>| match answer {
                 Err(EngineError::ScriptWalkOverBudget { limb: named, .. }) => {
                     assert_eq!(named, limb, "{name}");
                 }
                 other => panic!("{name}: {other:?}"),
             };
             let budget = DoorBudget::DEFAULT;
-            let read = charged(|| past(estimate(&body, &subject, budget).map(|read| read.stats)));
+            let read = charged(|| past(estimate(&body, &subject, budget)));
             assert_eq!(read, (1, 1), "{name}: the estimate before a deferral");
             let read = charged(|| past(walk(&body, &subject, budget)));
             assert_eq!(read, (1, 1), "{name}: the gated door's walk");
@@ -2175,6 +2176,37 @@ mod tests {
             assert_eq!(read.0, long, "{name}: a caller that checks roots");
             assert!(!trace.proven_sources.is_empty() || !trace.proven.is_empty());
         }
+    }
+
+    /// ONE STATIC PART A CALL: a walk to its end that answers its item figure
+    /// reads and charges what the estimate alone does, once.
+    #[cfg(feature = "memory-storage")]
+    #[test]
+    fn item_a_walk_answers_its_item_figure_from_its_one_static_part() {
+        use bsv_rs::script::op::OP_1;
+        let one: &[u8] = &[OP_1];
+        let (body, subject) = over_locks(&[&[one; 3]], 0);
+        let engine = crate::builder::EngineBuilder::new(Box::new(
+            crate::storage::memory::MemoryStorage::new(),
+        ))
+        .build();
+        let mut figures = Vec::new();
+        let read = charged(|| {
+            figures.push(engine.door_estimate(&body, &subject).expect("inside"));
+        });
+        assert_eq!(read, (3, 3), "the static part alone");
+        let walked = charged(|| {
+            figures.push(
+                tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .expect("a runtime")
+                    .block_on(engine.verify_scripts_only_with_estimate(&body, &subject))
+                    .expect("walked"),
+            );
+        });
+        assert_eq!(walked, read, "the walk's");
+        assert!(figures[1].stats.subject_judged);
+        assert_eq!(figures[1].item_work, figures[0].item_work);
     }
 
     /// PAST THE ITEM LIMB EACH LOCK IS READ ONCE, whatever its length and
@@ -2264,11 +2296,11 @@ mod tests {
         };
         for n in [50, 100, 200] {
             let (read, verdict) = passes(n, None);
-            assert_eq!(verdict.expect("valid").inputs_executed, n + 1);
+            assert_eq!(verdict.expect("valid").stats.inputs_executed, n + 1);
             assert_eq!(read, 1, "{n}: no entry names a BUMP");
             // The last names its own BUMP: judged as unproven, as before.
             let (read, verdict) = passes(n, Some(n as u8));
-            assert_eq!(verdict.expect("valid").inputs_executed, n + 1);
+            assert_eq!(verdict.expect("valid").stats.inputs_executed, n + 1);
             assert_eq!(read, 2, "{n}: one names its own");
             // It names another's: the bad proof claim, in its words.
             let (read, verdict) = passes(n, Some(3));

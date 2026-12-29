@@ -42,6 +42,9 @@ use bsv_rs::transaction::{
     MerklePath, MerklePathLeaf, Transaction, TransactionInput, TransactionOutput,
 };
 
+#[path = "support/door_walk.rs"]
+mod door_walk;
+
 // ── The counting allocator ──────────────────────────────────────────────
 
 static LIVE: AtomicUsize = AtomicUsize::new(0);
@@ -255,6 +258,7 @@ fn e585_d1_a_a_2mb_transaction_with_300_unproven_inputs_is_walked() {
             .await;
         let took = started.elapsed();
         let peak = peak_over(at_entry);
+        door_walk::the_same_walk(&engine, &body.beef, &body.subject_txid, &verdict).await;
 
         let stats = verdict.expect("a valid BEEF is walked whatever its size and its counts");
         assert!(stats.subject_judged, "{stats:?}");
@@ -326,6 +330,7 @@ fn e585_d1_b_260_signed_inputs_over_66_unproven_transactions_are_walked() {
             .verify_scripts_only(&body.beef, &body.subject_txid)
             .await;
         let peak = peak_over(at_entry);
+        door_walk::the_same_walk(&engine, &body.beef, &body.subject_txid, &verdict).await;
 
         let stats = verdict.expect("260 valid signatures are 260 valid spends");
         assert!(stats.subject_judged, "{stats:?}");

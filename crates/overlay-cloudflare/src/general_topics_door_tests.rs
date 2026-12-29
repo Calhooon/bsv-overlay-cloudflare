@@ -159,6 +159,11 @@ async fn hold(topic: &str, what: &str, tx: &Transaction, holds: Holds) {
         .door_estimate(&beef, &tx.id())
         .expect("walked, so inside every static limb")
         .item_work;
+    let read = engine
+        .verify_scripts_only_with_estimate(&beef, &tx.id())
+        .await
+        .expect("the same walk");
+    assert_eq!((read.stats, read.item_work), (stats, item_work), "{topic}");
     let proof = budget.proof_limb(&beef).expect("inside the proof limb");
     assert!(proof.read, "{topic}, {what}: the frame is read to its end");
 
