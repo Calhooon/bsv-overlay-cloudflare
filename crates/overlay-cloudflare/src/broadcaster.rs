@@ -186,7 +186,7 @@ pub enum ArcOutcome {
     /// re-checks / #371 latch / reconcile, and money views stay gated on it.
     ///
     /// From [`arc_verdict`] and [`corroborator_verdict`] it is a RECEIPT: the
-    /// answer's free text reads "already known" ([`already_known`]) and no
+    /// answer's free text reads "already known" (`already_known`) and no
     /// typed status word says so. A receipt is no accept and no refusal, and
     /// it names no broadcaster for the `network_seen` latch.
     AcceptedPending(String),
@@ -559,9 +559,9 @@ pub async fn broadcast_tx_hex_gated(
 /// - `Ok(Accepted)` — a REAL network accept: `txStatus` ≥ SEEN_ON_NETWORK
 ///   (SEEN/SEEN_MULTIPLE/MINED/IMMUTABLE);
 /// - `Ok(AcceptedPending)` — a RECEIPT: free text that reads "already known"
-///   ([`already_known`]) in a non-2xx answer or beside a typed refusal. It
+///   (`already_known`) in a non-2xx answer or beside a typed refusal. It
 ///   names no latch; where Arcade accepted the bytes the subject is admitted
-///   pending, everywhere else it decides nothing ([`receipt_decides_nothing`]);
+///   pending, everywhere else it decides nothing (`receipt_decides_nothing`);
 /// - `Ok(Rejected)` — a definitive per-tx refusal: 2xx error `txStatus`
 ///   (REJECTED/DOUBLE_SPEND_ATTEMPTED/INVALID/MALFORMED) or HTTP 460–479;
 /// - `Err` — transport trouble OR an INCONCLUSIVE answer (sub-SEEN status,
