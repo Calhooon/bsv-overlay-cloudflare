@@ -303,7 +303,7 @@ pub fn structure_roots(bytes: &[u8]) -> Result<Vec<(u64, String)>, Refusal> {
 /// a table at every level of the path (65,000 leaves under a path of 64
 /// levels: four million entries), so at the proof limb's edge it cost ten
 /// times the stream. The paths are taken from the stream instead
-/// ([`path_as_the_sdk_reads_it`]) and bsv-rs reads the rest of the frame. A
+/// (`path_as_the_sdk_reads_it`) and bsv-rs reads the rest of the frame. A
 /// path its reader would not take, or would read otherwise, sends the whole
 /// body to `Beef::from_binary`, whose answer and words stand: this function
 /// answers for every body what the stream and then `Beef::from_binary`
